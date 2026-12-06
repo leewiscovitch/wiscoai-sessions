@@ -1,18 +1,26 @@
 #!/usr/bin/env bash
-# lanex: lanes, claims and the board for several sessions on one repo. This part: things and claims.
+# lanex: lanes, claims and the board for several sessions on one repo. This part: things, claims, lanes, the board.
 #
 # Usage:
+#   lanex open <lane> --repo <path> [--task "<text>"] [--model <m>] [--needs "<text>"]
+#                                                               worktree <path>-<lane> on branch <lane>; prints its path
+#   lanex state [<lane>] running|waiting|stopped ["<note>"]     set the lane's state, note and time
+#   lanex show [<lane>]                                         the lane's values, claims, commits not on main, newest log
+#   lanex                                                       the board: every lane, then the free things
 #   lanex claim <thing> [--lane <lane>] [--for "<text>"]        claim one thing
 #   lanex claim --any <pool> [--lane <lane>] [--for "<text>"]   claim the first free thing of the pool, print its name
 #   lanex release <thing>                                       free a claim, from any lane
 #   lanex list                                                  "<thing>  free" or "<thing>  <lane>  <since>  <for>"
 # State: ${LANEX_HOME:-$HOME/.local/state/lanex}: `things` (one line each: <thing> <pool>...), `claims/<thing>`
-# (lane=, for=, since= in UTC). --lane defaults to $LANEX_LANE; with neither, exit 2.
+# (lane=, for=, since= in UTC), `lanes/<lane>` (repo= worktree= branch= task= model= needs= state= note= since=).
+# The lane a command means, when not given: $LANEX_LANE, else the lane whose worktree is the current folder or
+# above it, else exit 2 ("which lane?"): it never guesses.
 # Exit codes: 0 done, 1 refused (held, none free, not held), 2 usage or an unknown name, 3 its own state failed.
 # Rules carried: a session claims before it touches a host or tool, so two sessions never use one at once (the claim
 #   is one create-or-fail write, no check-then-write); a claim is never taken over and never expires, so a session
 #   that died still shows what it held, with its age; only `release` deletes a claim, from any lane, so the owner
-#   or a later session can free it.
+#   or a later session can free it; a lane is found, never guessed, so a session in the wrong folder is stopped,
+#   not given another lane's claims; the board shows every lane and every claim in one place, so nobody has to ask.
 set -u
 
 home=${LANEX_HOME:-$HOME/.local/state/lanex}
@@ -30,7 +38,7 @@ valid() { [[ $1 =~ $name_re ]]; }
 need_home() {
   [ -d "$home" ] || die 3 "state folder $home does not exist"
   [ -r "$home/things" ] || die 3 "$home/things cannot be read"
-  mkdir -p "$home/claims" || die 3 "cannot make $home/claims"
+  mkdir -p "$home/claims" "$home/lanes" || die 3 "cannot make the folders in $home"
 }
 
 # known <thing>: is it in `things`?
@@ -46,8 +54,36 @@ try_claim() {
   ) 2>/dev/null
 }
 
+# kv <file> <key>: a value from a key=value file
+kv() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
+
 # field <thing> <key>: a value from a claim file
-field() { sed -n "s/^$2=//p" "$home/claims/$1" 2>/dev/null | head -n 1; }
+field() { kv "$home/claims/$1" "$2"; }
+
+# lane_from_folder: the lane whose worktree holds the current folder, or nothing
+lane_from_folder() {
+  local f w here
+  here=$(pwd -P)
+  for f in "$home"/lanes/*; do
+    [ -f "$f" ] || continue
+    w=$(kv "$f" worktree)
+    [ -n "$w" ] || continue
+    w=$(cd "$w" 2>/dev/null && pwd -P) || continue
+    case $here/ in "$w"/*) basename "$f"; return 0 ;; esac
+  done
+  return 1
+}
+
+# resolve_lane <given>: the given name, else $LANEX_LANE, else the folder's; exit 2 when none
+resolve_lane() {
+  local lane=${1:-${LANEX_LANE:-}}
+  if [ -z "$lane" ] && [ -d "$home/lanes" ]; then
+    lane=$(lane_from_folder) || lane=''
+  fi
+  [ -n "$lane" ] || die 2 "which lane? --lane <name>"
+  valid "$lane" || die 2 "bad lane name '$lane'"
+  echo "$lane"
+}
 
 print_holder() { # print_holder <thing>
   local f
@@ -74,9 +110,8 @@ cmd_claim() {
     [ -n "$thing" ] || die 2 "usage: lanex claim <thing> | --any <pool> [--lane <lane>] [--for \"<text>\"]"
     valid "$thing" || die 2 "bad thing name '$thing'"
   fi
-  [ -n "$lane" ] || die 2 "which lane? --lane <name>"
-  valid "$lane" || die 2 "bad lane name '$lane'"
   need_home
+  lane=$(resolve_lane "$lane") || exit $?
   if [ -n "$pool" ]; then
     local t members
     members=$(awk -v p="$pool" '{ for (i = 2; i <= NF; i++) if ($i == p) print $1 }' "$home/things")
@@ -130,12 +165,162 @@ cmd_list() {
   done < "$home/things"
 }
 
-[ $# -ge 1 ] || die 2 "usage: lanex claim|release|list ..."
+# write_lane <lane> <repo> <worktree> <task> <model> <needs> <state> <note> <since>: the lane file, all at once
+write_lane() {
+  local f="$home/lanes/$1" t
+  t=$(mktemp "$home/lanes/.new.XXXXXX") || die 3 "cannot write in $home/lanes"
+  printf 'repo=%s\nworktree=%s\nbranch=%s\ntask=%s\nmodel=%s\nneeds=%s\nstate=%s\nnote=%s\nsince=%s\n' \
+    "$2" "$3" "$1" "$4" "$5" "$6" "$7" "$8" "$9" > "$t" || die 3 "cannot write $f"
+  mv "$t" "$f" || die 3 "cannot write $f"
+}
+
+oneline() { local v=${1//$'\n'/ }; echo "$v"; }
+
+cmd_open() {
+  local lane='' repo='' task='' model='' needs=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --repo) [ $# -ge 2 ] || die 2 "--repo needs a path"; repo=$2; shift 2 ;;
+      --task) [ $# -ge 2 ] || die 2 "--task needs a text"; task=$2; shift 2 ;;
+      --model) [ $# -ge 2 ] || die 2 "--model needs a name"; model=$2; shift 2 ;;
+      --needs) [ $# -ge 2 ] || die 2 "--needs needs a text"; needs=$2; shift 2 ;;
+      -*) die 2 "unknown option $1" ;;
+      *) [ -z "$lane" ] || die 2 "one lane at a time"; lane=$1; shift ;;
+    esac
+  done
+  [ -n "$lane" ] && [ -n "$repo" ] || die 2 'usage: lanex open <lane> --repo <path> [--task "<text>"] [--model <m>] [--needs "<text>"]'
+  valid "$lane" || die 2 "bad lane name '$lane'"
+  [ -d "$repo/.git" ] || die 2 "$repo is not a git repo's main checkout"
+  repo=$(cd "$repo" && pwd -P) || die 2 "cannot enter $repo"
+  need_home
+  local wt="$repo-$lane"
+  [ ! -e "$home/lanes/$lane" ] || { echo "lanex: lane $lane exists" >&2; exit 1; }
+  git -C "$repo" show-ref --verify --quiet "refs/heads/$lane" && { echo "lanex: branch $lane exists" >&2; exit 1; }
+  [ ! -e "$wt" ] || { echo "lanex: $wt exists" >&2; exit 1; }
+  git -C "$repo" worktree add -q "$wt" -b "$lane" main >&2 || die 3 "git worktree add failed"
+  write_lane "$lane" "$repo" "$wt" "$(oneline "$task")" "$(oneline "$model")" "$(oneline "$needs")" stopped "" "$(date -u +%FT%TZ)"
+  if [ -x "$repo/.lanex/open" ]; then
+    "$repo/.lanex/open" "$wt" >&2 || die 3 ".lanex/open failed in $wt"
+  fi
+  echo "$wt"
+}
+
+# existing_lane <lane>: exit 2 unless its file exists
+existing_lane() { [ -f "$home/lanes/$1" ] || die 2 "unknown lane '$1'"; }
+
+cmd_state() {
+  local lane='' st note=''
+  case ${1:-} in
+    running | waiting | stopped) ;;
+    *) [ $# -ge 1 ] && { lane=$1; shift; } ;;
+  esac
+  st=${1:-}
+  [ -n "$st" ] || die 2 'usage: lanex state [<lane>] running|waiting|stopped ["<note>"]'
+  case $st in running | waiting | stopped) ;; *) die 2 "bad state '$st'" ;; esac
+  [ $# -le 2 ] || die 2 "too many arguments"
+  note=$(oneline "${2:-}")
+  need_home
+  lane=$(resolve_lane "$lane") || exit $?
+  existing_lane "$lane"
+  local f="$home/lanes/$lane"
+  write_lane "$lane" "$(kv "$f" repo)" "$(kv "$f" worktree)" "$(kv "$f" task)" "$(kv "$f" model)" \
+    "$(kv "$f" needs)" "$st" "$note" "$(date -u +%FT%TZ)"
+}
+
+cmd_show() {
+  [ $# -le 1 ] || die 2 "usage: lanex show [<lane>]"
+  need_home
+  local lane f t wt repo newest
+  lane=$(resolve_lane "${1:-}") || exit $?
+  existing_lane "$lane"
+  f="$home/lanes/$lane"
+  cat "$f"
+  echo "claims:"
+  while read -r t _; do
+    [ -n "$t" ] && [ -e "$home/claims/$t" ] && [ "$(field "$t" lane)" = "$lane" ] && print_holder "$t"
+  done < "$home/things"
+  wt=$(kv "$f" worktree)
+  repo=$(kv "$f" repo)
+  echo "commits not on main:"
+  git -C "$repo" log --oneline "main..$lane" 2>/dev/null
+  echo "newest log entry:"
+  newest=$(printf '%s\n' "$wt"/docs/log/*-"$lane"-*.md | sort | tail -n 1)
+  [ -e "$newest" ] || newest=''
+
+  echo "${newest:--}"
+  return 0
+}
+
+cmd_board() {
+  need_home
+  local f l t c free='' i
+  local -a lanes=() tasks=() hosts=() models=() states=() sinces=() notes=()
+  declare -A held=() forof=()
+  while read -r t _; do
+    [ -n "$t" ] || continue
+    if [ -e "$home/claims/$t" ]; then
+      c=$(field "$t" lane)
+      held[$c]="${held[$c]:+${held[$c]},}$t"
+      [ -n "${forof[$c]:-}" ] || forof[$c]=$(field "$t" for)
+    else
+      free="${free:+$free, }$t"
+    fi
+  done < "$home/things"
+  declare -A seen=()
+  for f in "$home"/lanes/*; do
+    [ -f "$f" ] || continue
+    l=$(basename "$f")
+    seen[$l]=1
+    lanes+=("$l")
+    tasks+=("$(kv "$f" task)")
+    hosts+=("${held[$l]:--}")
+    models+=("$(kv "$f" model)")
+    states+=("$(kv "$f" state)")
+    sinces+=("$(kv "$f" since)")
+    notes+=("$(kv "$f" note)")
+  done
+  for l in $(printf '%s\n' "${!held[@]}" | sort); do
+    [ -n "$l" ] && [ -z "${seen[$l]:-}" ] || continue
+    lanes+=("$l")
+    tasks+=("${forof[$l]}")
+    hosts+=("${held[$l]}")
+    models+=("-")
+    states+=("held")
+    sinces+=("")
+    notes+=("")
+  done
+  local -a w=(4 4 4 5 5)
+  for i in "${!lanes[@]}"; do
+    [ -n "${tasks[$i]}" ] || tasks[i]="-"
+    [ -n "${models[$i]}" ] || models[i]="-"
+    [ "${#lanes[$i]}" -gt "${w[0]}" ] && w[0]=${#lanes[$i]}
+    [ "${#tasks[$i]}" -gt "${w[1]}" ] && w[1]=${#tasks[$i]}
+    [ "${#hosts[$i]}" -gt "${w[2]}" ] && w[2]=${#hosts[$i]}
+    [ "${#models[$i]}" -gt "${w[3]}" ] && w[3]=${#models[$i]}
+    [ "${#states[$i]}" -gt "${w[4]}" ] && w[4]=${#states[$i]}
+  done
+  printf '%-*s  %-*s  %-*s  %-*s  %-*s  %-11s  %s\n' "${w[0]}" LANE "${w[1]}" TASK "${w[2]}" HOST \
+    "${w[3]}" MODEL "${w[4]}" STATE SINCE NOTE
+  local s
+  for i in "${!lanes[@]}"; do
+    s=""
+    [ -z "${sinces[$i]}" ] || s=$(date -d "${sinces[$i]}" +'%m-%d %H:%M' 2>/dev/null)
+    printf '%-*s  %-*s  %-*s  %-*s  %-*s  %-11s  %s\n' "${w[0]}" "${lanes[$i]}" "${w[1]}" "${tasks[$i]}" \
+      "${w[2]}" "${hosts[$i]}" "${w[3]}" "${models[$i]}" "${w[4]}" "${states[$i]}" "$s" "${notes[$i]}"
+  done
+  echo
+  echo "free: ${free:--}"
+}
+
+[ $# -ge 1 ] || { cmd_board; exit 0; }
 cmd=$1
 shift
 case $cmd in
   claim) cmd_claim "$@" ;;
   release) cmd_release "$@" ;;
   list) cmd_list "$@" ;;
+  open) cmd_open "$@" ;;
+  state) cmd_state "$@" ;;
+  show) cmd_show "$@" ;;
   *) die 2 "unknown command '$cmd'" ;;
 esac
