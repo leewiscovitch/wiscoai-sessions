@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# lanex: lanes, claims and the board for several sessions on one repo. This part: things and claims.
+#
+# Usage:
+#   lanex claim <thing> [--lane <lane>] [--for "<text>"]        claim one thing
+#   lanex claim --any <pool> [--lane <lane>] [--for "<text>"]   claim the first free thing of the pool, print its name
+#   lanex release <thing>                                       free a claim, from any lane
+#   lanex list                                                  "<thing>  free" or "<thing>  <lane>  <since>  <for>"
+# State: ${LANEX_HOME:-$HOME/.local/state/lanex}: `things` (one line each: <thing> <pool>...), `claims/<thing>`
+# (lane=, for=, since= in UTC). --lane defaults to $LANEX_LANE; with neither, exit 2.
+# Exit codes: 0 done, 1 refused (held, none free, not held), 2 usage or an unknown name, 3 its own state failed.
+# Rules carried: a session claims before it touches a host or tool, so two sessions never use one at once (the claim
+#   is one create-or-fail write, no check-then-write); a claim is never taken over and never expires, so a session
+#   that died still shows what it held, with its age; only `release` deletes a claim, from any lane, so the owner
+#   or a later session can free it.
+set -u
+
+home=${LANEX_HOME:-$HOME/.local/state/lanex}
+name_re='^[a-z0-9][a-z0-9-]*$'
+
+die() { # die <code> <message>
+  local code=$1
+  shift
+  echo "lanex: $*" >&2
+  exit "$code"
+}
+
+valid() { [[ $1 =~ $name_re ]]; }
+
+need_home() {
+  [ -d "$home" ] || die 3 "state folder $home does not exist"
+  [ -r "$home/things" ] || die 3 "$home/things cannot be read"
+  mkdir -p "$home/claims" || die 3 "cannot make $home/claims"
+}
+
+# known <thing>: is it in `things`?
+known() { awk -v t="$1" '$1 == t { f = 1 } END { exit !f }' "$home/things"; }
+
+# try_claim <thing> <lane> <for>: create the claim file or fail; no check first
+try_claim() {
+  local thing=$1 lane=$2 text=$3 since
+  since=$(date -u +%FT%TZ)
+  (
+    set -o noclobber
+    printf 'lane=%s\nfor=%s\nsince=%s\n' "$lane" "$text" "$since" > "$home/claims/$thing"
+  ) 2>/dev/null
+}
+
+# field <thing> <key>: a value from a claim file
+field() { sed -n "s/^$2=//p" "$home/claims/$1" 2>/dev/null | head -n 1; }
+
+print_holder() { # print_holder <thing>
+  local f
+  f=$(field "$1" for)
+  printf '%s is held by %s since %s for %s\n' "$1" "$(field "$1" lane)" "$(field "$1" since)" "${f:--}"
+}
+
+cmd_claim() {
+  local thing='' pool='' lane=${LANEX_LANE:-} text=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --lane) [ $# -ge 2 ] || die 2 "--lane needs a name"; lane=$2; shift 2 ;;
+      --for) [ $# -ge 2 ] || die 2 "--for needs a text"; text=$2; shift 2 ;;
+      --any) [ $# -ge 2 ] || die 2 "--any needs a pool"; pool=$2; shift 2 ;;
+      -*) die 2 "unknown option $1" ;;
+      *) [ -z "$thing" ] || die 2 "one thing at a time"; thing=$1; shift ;;
+    esac
+  done
+  text=${text//$'\n'/ }
+  if [ -n "$pool" ]; then
+    [ -z "$thing" ] || die 2 "a thing or --any <pool>, not both"
+    valid "$pool" || die 2 "bad pool name '$pool'"
+  else
+    [ -n "$thing" ] || die 2 "usage: lanex claim <thing> | --any <pool> [--lane <lane>] [--for \"<text>\"]"
+    valid "$thing" || die 2 "bad thing name '$thing'"
+  fi
+  [ -n "$lane" ] || die 2 "which lane? --lane <name>"
+  valid "$lane" || die 2 "bad lane name '$lane'"
+  need_home
+  if [ -n "$pool" ]; then
+    local t members
+    members=$(awk -v p="$pool" '{ for (i = 2; i <= NF; i++) if ($i == p) print $1 }' "$home/things")
+    [ -n "$members" ] || die 2 "unknown pool '$pool'"
+    for t in $members; do
+      if try_claim "$t" "$lane" "$text"; then
+        echo "$t"
+        exit 0
+      fi
+    done
+    echo "lanex: no free thing in pool $pool" >&2
+    exit 1
+  fi
+  known "$thing" || die 2 "unknown thing '$thing'"
+  if try_claim "$thing" "$lane" "$text"; then
+    exit 0
+  fi
+  [ -e "$home/claims/$thing" ] || die 3 "cannot write $home/claims/$thing"
+  print_holder "$thing"
+  exit 1
+}
+
+cmd_release() {
+  [ $# -eq 1 ] || die 2 "usage: lanex release <thing>"
+  valid "$1" || die 2 "bad thing name '$1'"
+  need_home
+  known "$1" || die 2 "unknown thing '$1'"
+  [ -e "$home/claims/$1" ] || { echo "lanex: $1 was not held" >&2; exit 1; }
+  rm -f "$home/claims/$1" || die 3 "cannot remove the claim of $1"
+}
+
+cmd_list() {
+  need_home
+  local t w=0 lane since text
+  while read -r t _; do
+    [ -n "$t" ] && [ "${#t}" -gt "$w" ] && w=${#t}
+  done < "$home/things"
+  while read -r t _; do
+    [ -n "$t" ] || continue
+    if [ -s "$home/claims/$t" ]; then
+      lane=$(field "$t" lane)
+      since=$(field "$t" since)
+      text=$(field "$t" for)
+      printf '%-*s  %s  %s  %s\n' "$w" "$t" "$lane" "$since" "${text:--}"
+    elif [ -e "$home/claims/$t" ]; then
+      # created a moment ago by a claim still writing it: held, details not there yet
+      printf '%-*s  %s  %s  %s\n' "$w" "$t" "?" "?" "-"
+    else
+      printf '%-*s  free\n' "$w" "$t"
+    fi
+  done < "$home/things"
+}
+
+[ $# -ge 1 ] || die 2 "usage: lanex claim|release|list ..."
+cmd=$1
+shift
+case $cmd in
+  claim) cmd_claim "$@" ;;
+  release) cmd_release "$@" ;;
+  list) cmd_list "$@" ;;
+  *) die 2 "unknown command '$cmd'" ;;
+esac
