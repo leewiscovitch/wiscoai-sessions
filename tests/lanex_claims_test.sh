@@ -22,8 +22,8 @@ fresh() {
   unset LANEX_LANE
   printf 'host-a pool1\nhost-b pool1\ntool-x tools\n' > "$LANEX_HOME/things"
 }
-cleanup() { [ "${#homes[@]}" -gt 0 ] && rm -rf "${homes[@]}"; }
 # shellcheck disable=SC2329  # run by the trap
+cleanup() { [ "${#homes[@]}" -gt 0 ] && rm -rf "${homes[@]}"; }
 trap cleanup EXIT
 
 # claim_and_list
