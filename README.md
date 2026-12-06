@@ -1,0 +1,90 @@
+# wiscoai-sessions
+
+How a set of AI coding sessions (Claude Code) work on the same projects: the rules they are given, the hooks that
+keep their notes in step between machines, and `lanex`, which lets several sessions work on one repo at once
+without colliding (lanes and claims, still to come). Plain markdown and bash, written for any project; no value of
+any one lab in it.
+
+## Files
+
+| Path | What it is |
+|---|---|
+| `rules/sessions.md` `handover.md` `models.md` `working.md` `memory.md` (`lanes.md` to come) | the rule files a host's `CLAUDE.md` imports |
+| `bin/lanex` (to come) | lanes, claims, the board (one file) |
+| `hooks/memory-sync` | keeps the notes' folder in step between machines (`SessionStart`, `SessionEnd`) |
+| `template/` (to come) | a new project's start: `AGENTS.md`, `docs/log/.gitkeep`, `.lanex/check` |
+| `test`, `tests/*_test.sh` | the runner and one file per part |
+| `AGENTS.md`, `CLAUDE.md` (`@AGENTS.md`), `README.md`, `docs/log/` | its own instructions and log |
+
+## How a host gets it
+
+Clone it beside your projects, in the folder your sessions start in:
+
+```
+git clone https://github.com/leewiscovitch/wiscoai-sessions.git
+```
+
+and import the rule files, then your projects' own, from that folder's `CLAUDE.md`:
+
+```
+@wiscoai-sessions/rules/sessions.md
+@wiscoai-sessions/rules/handover.md
+@wiscoai-sessions/rules/models.md
+@wiscoai-sessions/rules/working.md
+@wiscoai-sessions/rules/memory.md
+@<project>/AGENTS.md
+```
+
+The files are read from disk when a session starts. A wrong path fails silently, so ask a new session which
+instruction files it was given.
+
+### Sharing the notes between machines
+
+Claude Code keeps memory notes in a folder per project on each machine. To give every machine the same notes:
+
+1. Make a **private** repository of your own for them (the notes are about you; never a public repo) and clone it
+   on each machine, e.g. to `/home/you/memory`. Each machine needs push access to it.
+2. Point Claude Code at the clone and run `hooks/memory-sync` as two hooks, in a settings file for the machine
+   (`~/.claude/settings.json`, or the managed settings file, `/etc/claude-code/managed-settings.json` on Linux;
+   `autoMemoryDirectory` is ignored in a project's own settings). Absolute paths:
+
+   ```json
+   {
+     "autoMemoryDirectory": "/home/you/memory",
+     "hooks": {
+       "SessionStart": [{ "hooks": [{ "type": "command",
+         "command": "/home/you/wiscoai-sessions/hooks/memory-sync start /home/you/memory" }] }],
+       "SessionEnd": [{ "hooks": [{ "type": "command",
+         "command": "/home/you/wiscoai-sessions/hooks/memory-sync end /home/you/memory" }] }]
+     }
+   }
+   ```
+
+3. Import `rules/memory.md`, so sessions know what belongs in a note.
+
+`start` commits what a session left, pulls and pushes, prints the index lines its pull added (a hook's output
+reaches the session), and fast-forwards this repo's clone in the background when nothing is being worked on in it;
+`end` commits, pulls and pushes. Both always exit 0 and give up on the network after `MEMORY_SYNC_TIMEOUT` seconds
+(default 5). Nothing is ever reset or force-pushed; a conflict leaves the local notes committed and tells the next
+session one line starting `memory-sync: notes out of sync`. Point the setting at the clone only once it exists.
+
+## What your project's own file must say
+
+- **The owner's name**: the rules speak of "the owner"
+- **The log's path**, if not `docs/log.md`
+- **The places work runs**, if more than one, and which task runs where
+
+Your project's file wins where the two differ.
+
+## Updating
+
+Hosts follow `main`: `git -C wiscoai-sessions pull` (the hook does it at every session start). A running session
+keeps what it loaded; the next one picks up the change.
+
+## Tests
+
+`./test` runs every `tests/*_test.sh`; exit 0 only if all pass.
+
+## Licence
+
+MIT, see `LICENSE`.

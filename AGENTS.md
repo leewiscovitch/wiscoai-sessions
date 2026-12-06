@@ -1,0 +1,19 @@
+# wiscoai-sessions: instructions for AI agents and humans
+
+How the owner's AI sessions work: the rule files a host's `CLAUDE.md` imports (`rules/`), the hooks (`hooks/`), and
+`lanex` (lanes and claims, from the lanes plan's Tasks 2 to 4). It replaces the older rules repo, which stays
+read-only; this repo follows its own rules.
+
+- **Read the log first**: `docs/log/`, one file per entry, named `<UTC date>-<HHMM>-<lane>-<slug>.md`. The newest
+  three entries are the last three names of `ls docs/log/`. A session adds a new file; it never edits an old one
+- **No value of any lab.** The repo is public and shared by every project that adopts it: no host name, address,
+  user or repo name of the owner's but this repo's own. "The owner", not a name; neutral examples.
+  `tests/no_lab_values_test.sh` guards it; `tests/rules_test.sh` guards the rule files (their key phrases, at most
+  1200 words, nothing of one project)
+- **`./test` before every commit**: it runs every `tests/*_test.sh` and must exit 0. `shellcheck` on every script
+- **Every script's head** says what it does, its usage, its exit codes, and which rule it carries and why. bash
+  only, two-space indents
+- **`hooks/memory-sync`** keeps a folder of memory notes (a git clone) in step between machines, as the
+  `SessionStart` and `SessionEnd` hooks, and fast-forwards this repo's clone in the background when it is clean.
+  Its offline test: `tests/memory_sync_test.sh`
+- Hosts follow `main`: every push reaches their next session. Keep `main` working
