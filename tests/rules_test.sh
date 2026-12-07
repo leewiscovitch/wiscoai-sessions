@@ -7,11 +7,12 @@ cd "$(dirname "$0")/.." || exit 1
 rules=(rules/sessions.md rules/handover.md rules/models.md rules/working.md rules/memory.md rules/lanes.md)
 template=(template/AGENTS.md template/docs/log/.gitkeep template/.lanex/check)
 start=rules/handover-start.md   # not imported: read only by a closing session that can start sessions; counted apart
+coord=rules/coordinator.md      # not imported: read by the coordinator session; counted apart
 fail=0
 miss() { echo "MISS: $*"; fail=1; }
 
 # 1. The files exist
-for f in "${rules[@]}" "$start" "${template[@]}" README.md LICENSE; do
+for f in "${rules[@]}" "$start" "$coord" "${template[@]}" README.md LICENSE; do
   [ -f "$f" ] || miss "$f does not exist"
 done
 [ ! -f template/.lanex/check ] || [ -x template/.lanex/check ] || miss "template/.lanex/check is not executable"
@@ -20,14 +21,15 @@ done
 #    text.
 words='Lee|wiscolabx|wisco[a-z0-9]+|tofu|[Aa]nsible|Proxmox|admin'
 texts='10\.42\.|192\.168\.'
-for f in "${rules[@]}" "$start" "${template[@]}" hooks/*; do
+for f in "${rules[@]}" "$start" "$coord" "${template[@]}" hooks/*; do
   [ -f "$f" ] || continue
   grep -nwE "$words" "$f" | sed "s|^|MISS: $f names something lab-specific: |" | grep . && fail=1
   grep -nE "$texts" "$f" | sed "s|^|MISS: $f names a lab address: |" | grep . && fail=1
 done
 
 # 3. At most 1625 words, the six files together (1200 for the first five, raised by what lanes.md and the lanes'
-#    lines in the others added, then by the hand-over start's bullet). handover-start.md: at most 560, apart
+#    lines in the others added, then by the hand-over start's bullet). handover-start.md: at most 560, apart;
+#    coordinator.md: at most 720, apart (its two commands and the board's routine, 692 when written)
 present=()
 for f in "${rules[@]}"; do [ -f "$f" ] && present+=("$f"); done
 if [ "${#present[@]}" -gt 0 ]; then
@@ -38,6 +40,10 @@ fi
 if [ -f "$start" ]; then
   m=$(wc -w < "$start")
   [ "$m" -le 560 ] || miss "$start holds $m words (at most 560)"
+fi
+if [ -f "$coord" ]; then
+  c=$(wc -w < "$coord")
+  [ "$c" -le 720 ] || miss "$coord holds $c words (at most 720)"
 fi
 
 # 4. Each rule is still in its file
@@ -54,6 +60,8 @@ check rules/handover.md 'Every hand-over names the model' 'fenced code block' 'A
   'say so and stop' 'in lane' 'handover-start.md'
 check "$start" 'Nothing open first' '90 seconds' 'Not now' 'archive nothing' 'does not return' 'lanex state' \
   'approval follows' 'started you'
+check "$coord" 'standard first message' 'send_message' 'lanex state <lane> open' '300k tokens' \
+  "Let's talk about" 'End recorded' "Let's work on" 'environment_id' 'Report back' 'approve / edit / cancel'
 check rules/models.md 'A model per task' 'Model: sonnet|opus|fable' 'Needs:' 'One model per session' 'only where they pay'
 check rules/working.md 'Automate, and explain' 'comes with its commands' 'The CLI comes first' 'drift' \
   'secrets in plain text' 'Never let a command hang' 'Kill by name or pattern'

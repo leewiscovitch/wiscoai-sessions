@@ -10,7 +10,8 @@ read-only; this repo follows its own rules.
   user or repo name of the owner's but this repo's own. "The owner", not a name; neutral examples.
   `tests/no_lab_values_test.sh` guards it; `tests/rules_test.sh` guards the rule files and `template/` (their key
   phrases, the six rule files at most 1625 words, nothing of one project). `rules/handover-start.md` is a seventh
-  file, not imported (a closing session that can start sessions reads it): at most 560 words, counted apart
+  file, not imported (a closing session that can start sessions reads it): at most 560 words, counted apart;
+  `rules/coordinator.md` an eighth, not imported (the coordinator session reads it): at most 720, apart
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`./test` before every commit**: it runs every `tests/*_test.sh` and must exit 0. `shellcheck` on every script

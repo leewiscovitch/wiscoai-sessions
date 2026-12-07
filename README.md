@@ -11,6 +11,7 @@ any one lab in it.
 |---|---|
 | `rules/sessions.md` `handover.md` `models.md` `working.md` `memory.md` `lanes.md` | the rule files a host's `CLAUDE.md` imports (`handover.md` with an offer to start the next session) |
 | `rules/handover-start.md` | how a closing session starts its successor and archives itself; **not imported**: read only at closing, by a session that can start sessions |
+| `rules/coordinator.md` | the one session the owner drives lanes through: the board, starting lanes, reports, tidying, its own hand-over, and the owner's two commands ("let's talk about", "let's work on ... on ..."); **not imported**: read by the coordinator |
 | `bin/lanex` | lanes, claims, the board, merge and close (one file; usage in its head) |
 | `hooks/memory-sync` | keeps the notes' folder in step between machines (`SessionStart`, `SessionEnd`) |
 | `template/` | a new project's start: `AGENTS.md`, `docs/log/.gitkeep`, `.lanex/check` |
