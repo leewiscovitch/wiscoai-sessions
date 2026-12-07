@@ -10,7 +10,8 @@ How work carries over between sessions: the log, the commits, one writer per wor
   file.
 - **The repo is the memory** for the work: sessions and agents share nothing else about it (the memory notes,
   `memory.md`, are only for how the owner works). Every work session ends with changes committed and pushed, a
-  short entry at the top of the log (done / next), and the docs updated to match.
+  short entry at the top of the log (done / next), and the docs updated to match. A finding goes into the
+  repo when found, not at the end.
 - **Fresh sessions over long ones.** Start a new session per task; the repo and the log carry the context.
   A session working on one task of a plan reads that task and the plan's status notes, not the whole plan; of the
   big docs, the section it needs.
