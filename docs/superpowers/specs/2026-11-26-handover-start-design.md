@@ -62,7 +62,9 @@ The plan's Task 2, 2026-12-07 (the lab's repo, on `host-b`):
 | An allow rule for the archive tool in the host's managed settings, then a throwaway there (permission mode `default`) archiving itself | Archived, but **only after the owner allowed a prompt**. The request reads "This connector call requires your approval to proceed.", with `suppress_always_allow_rule: true`: the connector asks, not the host's rules, and offers no "always allow". The rule was taken out again |
 
 Not tried yet: a session that does the
-whole procedure from the rule alone.
+whole procedure from the rule alone. **Tried 2026-12-07** (plan Task 4, `tests/behaviour.md`): it does, once it
+reads the file (run 1c), with faults in the details; a value typed over, the waiting start and free text are still
+open.
 
 ## Approaches
 

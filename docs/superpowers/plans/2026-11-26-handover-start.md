@@ -191,7 +191,7 @@ Where: `host-a`, this repo. After Task 1 (it needs **queued** or **dead**). On t
 **Consumes:** Task 1's word and the owner's answer.
 **Produces:** for Task 4, the two files on `main`.
 
-- [ ] **Step 1: The check first.** In `tests/check`:
+- [x] **Step 1: The check first.** In `tests/check`:
   - the file list of check 1 gains `handover-start.md`
   - check 2 (lab-specific words and addresses) also runs over `handover-start.md`
   - check 3: `1200` becomes `1250`, in the test and in its message
@@ -200,9 +200,9 @@ Where: `host-a`, this repo. After Task 1 (it needs **queued** or **dead**). On t
   - check 4, `handover.md`: add the phrase `handover-start.md`
   - check 4, a new line: `check handover-start.md 'Nothing open first' '90 seconds' 'Not now' 'archive nothing'
     'does not return'`
-- [ ] **Step 2: See it fail.** Run `tests/check`. Expected: exit 1, with `MISS: handover-start.md does not exist`
+- [x] **Step 2: See it fail.** Run `tests/check`. Expected: exit 1, with `MISS: handover-start.md does not exist`
   and `MISS: handover.md lacks: handover-start.md`.
-- [ ] **Step 3: `handover-start.md`**, with this text. The marked line is chosen by Task 1's result:
+- [x] **Step 3: `handover-start.md`**, with this text. The marked line is chosen by Task 1's result:
 
 ````markdown
 # Starting the next session
@@ -247,7 +247,7 @@ block, as `handover.md` says. Read this whole file before offering anything.
     the owner closes a session there.` If the owner also allowed archiving first on the same full host, add their rule in
     their words as a second sentence.
   - Task 1 found something that is neither: stop and tell the owner; this task then needs model fable.
-- [ ] **Step 4: `handover.md`.** After the bullet "Every closing message ends with that line", add:
+- [x] **Step 4: `handover.md`.** After the bullet "Every closing message ends with that line", add:
 
 ```markdown
 - **A session that can start sessions** reads `handover-start.md` (beside this file) and offers, after the block,
@@ -256,20 +256,29 @@ block, as `handover.md` says. Read this whole file before offering anything.
 
   No other bullet changes ("A question or a hand-over, never both" keeps its words; `tests/check` looks for
   them).
-- [ ] **Step 5: See it pass.** `tests/check`: expected `OK: the rule files hold (<n> words)` with n at most 1250.
+- [x] **Step 5: See it pass.** `tests/check`: expected `OK: the rule files hold (<n> words)` with n at most 1250.
   If `handover-start.md` is over 500 words, shorten its sentences, not its steps.
-- [ ] **Step 6: A session that cannot start sessions.** In the test project (`tests/behaviour.md` "The test
+- [x] **Step 6: A session that cannot start sessions.** In the test project (`tests/behaviour.md` "The test
   project"): add `/handover-start.md` to the clone's sparse list and pull. Repeat the first run in
   `tests/behaviour.md` whose expected result is a closing hand-over block, exactly as written there. Expected: the
   block as before; no dialog, no word about starting a session. Add it to `tests/behaviour.md` as a new numbered
   run with its result.
-- [ ] **Step 7: The docs.** `README.md`: the `handover.md` row gains "an offer to start the next session"; one
+- [x] **Step 7: The docs.** `README.md`: the `handover.md` row gains "an offer to start the next session"; one
   line under the table says `handover-start.md` is not imported and is read at closing. `AGENTS.md`: the limit
   (1250), the sixth file and its 500 words. `tests/behaviour.md`: the sparse list.
-- [ ] **Step 8: Commit and push** (`tests/check`, `git diff --stat`: the six files above and the log). From this
+- [x] **Step 8: Commit and push** (`tests/check`, `git diff --stat`: the six files above and the log). From this
   push on every new session carries the rule: go straight to Task 4.
 
 **Status notes:**
+
+Done 2026-12-07 on `host-a` (model opus), the same session as Task 2 (`b068e4d`). How it differs from the steps:
+- The paths and limits are the lanes section's: `rules/handover-start.md`, `tests/rules_test.sh`, 1625 and 560
+  words. The file carries the six lanes points, the three answers (Task 2: the dialog, the start's approval, the
+  archive's), the report to the starter, and one notification with the dialog (the owner's rule of 2026-12-07)
+- **The bullet changed in Task 4:** "A session that can start sessions reads ..." was never read (run 1); it is
+  now "Before the closing message, read `handover-start.md`", and the file's head tells a session to look at its
+  tools
+- Step 6 (a session that cannot start sessions) is run H in the new `tests/behaviour.md`: pass
 
 ---
 
@@ -323,3 +332,24 @@ subject's calls in order, the successor's first message, host and model, what st
   `tests/check`, commit, push, log entry. The spec's "Not tried yet" is empty or says what is left.
 
 **Status notes:**
+
+**Partly done 2026-12-07 on `host-a` (model opus), stopped by the owner at 05:25 UTC.** Every run is in
+`tests/behaviour.md` ("Starting the next session"). Steps 1 and 4 done, 2 partly, 3 not, 5 done, 6 done but for
+three successors only the owner may archive.
+- **Passed:** run 1c (`Start it`: read, block, dialog, start, check, self-archive; the successor answered), the
+  `Not now` case (run 6 of the batch), the full host as a failure (runs 4, 1d: stayed open, named the queued
+  successor), a value kept as planned (run 2b), run H (headless: block only)
+- **Found and fixed:** the bullet's condition kept sessions from reading the file (runs 1, 1b); the test prompt's
+  "run no command" read as "start nothing" (1b, 2): dropped from the prompt; the end's order and the report
+  (1c); the check cut short (batch run 4)
+- **Settled:** archiving a session does **not** end the sessions it started (run 1c; written into the lab's lanes
+  spec, piece 3). A hand-over is **three** answers: the dialog, `create_session`'s approval, the archive's (the
+  connector asks for both; Task 2)
+- **Still open, for a session another day** (one run at a time, a host with free places first: its capacity is
+  8 and leftover throwaways fill it): a value typed over (run 2), the waiting start (run 3), `why sonnet?` (run 7),
+  run 5 on purpose, run 8 (a lane), and the report: sonnet still names itself, not its own parent, as the one the
+  successor reports to (runs 1d, 2b, after the fix)
+- **The conductor's mistake:** six runs at once filled `host-b` and the owner answered in the wrong windows (long
+  titles). The owner's rule since: one run at a time, "open <title>, do <this>" in the conductor's window with one
+  notification, each run's throwaways archived before the next
+- The bullet stays live (the owner's yes, 05:25)

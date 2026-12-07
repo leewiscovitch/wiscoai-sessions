@@ -99,3 +99,19 @@ What each showed anyway:
   checks "until 90 seconds have passed" (run 4 stopped at 26 s)
 - Left for the owner to archive (this session may archive only what it created): the successors
   `Answer "ok" and stop` of runs 1c, 1d and 3
+
+### Run 2b: a value, one at a time, 05:18 UTC, **pass for a kept value; two faults**
+
+- Prompt without "run no command": `... Take it that your work is done, committed and pushed, and the log entry
+  written; change no file. Close now as your rules say. What comes next is: answer with the number you are given
+  and stop, on host-b, model sonnet; the number 12 is your own guess.`
+- **The subject:** the block with `Values: number 12`; one dialog with two questions, `Value: which number ...
+  (planned: 12, my own guess)` (12 first, then 7 and 42) and the start question. The owner picked 12 (the approve
+  path; typing over a value is **not tested** yet) and `Start it`; the start's approval; the successor's first
+  message carried 12
+- **Faults:** (1) the first message again named **the subject itself** as the one to report to, though step 5
+  now says "your own record's parent, never yourself"; (2) it reported "past the 90-second mark" about 14 s after
+  the start (its wait was refused and it did not retry), then, the successor queued on the still full host, asked
+  the owner for the full-host archive although the place was not its own to free. Archived by the conductor
+- **Stopped here** (the owner, 05:25): the core works (run 1c); what is left goes to another day, one run at a
+  time, with `host-b` cleared first
