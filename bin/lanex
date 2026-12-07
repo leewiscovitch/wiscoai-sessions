@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lanex: lanes, claims and the board for several sessions on one repo. This part: things, claims, lanes, the board.
+# lanex: lanes, claims and the board for several sessions on one repo: things, claims, lanes, merge and close.
 #
 # Usage:
 #   lanex open <lane> --repo <path> [--task "<text>"] [--model <m>] [--needs "<text>"]
@@ -11,16 +11,23 @@
 #   lanex claim --any <pool> [--lane <lane>] [--for "<text>"]   claim the first free thing of the pool, print its name
 #   lanex release <thing>                                       free a claim, from any lane
 #   lanex list                                                  "<thing>  free" or "<thing>  <lane>  <since>  <for>"
+#   lanex merge [<lane>]       rebase the lane onto origin/main (no origin: main), run its .lanex/check, push it to
+#                              main, fast-forward the main checkout; refused when either side is dirty
+#   lanex close [<lane>]       remove the worktree, the branch and the lane; refused, each reason named, while it
+#                              holds a claim, is dirty or has commits not on main; run from outside the worktree
+#   lanex log <slug> [--lane <lane>]   print <worktree>/docs/log/<UTC date>-<HHMM>-<lane>-<slug>.md (makes the folder)
 # State: ${LANEX_HOME:-$HOME/.local/state/lanex}: `things` (one line each: <thing> <pool>...), `claims/<thing>`
 # (lane=, for=, since= in UTC), `lanes/<lane>` (repo= worktree= branch= task= model= needs= state= note= since=).
 # The lane a command means, when not given: $LANEX_LANE, else the lane whose worktree is the current folder or
 # above it, else exit 2 ("which lane?"): it never guesses.
-# Exit codes: 0 done, 1 refused (held, none free, not held), 2 usage or an unknown name, 3 its own state failed.
+# Exit codes: 0 done, 1 refused (held, none free, not held, dirty, unmerged, a conflict, a failed check), 2 usage or an unknown name, 3 its own state failed.
 # Rules carried: a session claims before it touches a host or tool, so two sessions never use one at once (the claim
 #   is one create-or-fail write, no check-then-write); a claim is never taken over and never expires, so a session
 #   that died still shows what it held, with its age; only `release` deletes a claim, from any lane, so the owner
 #   or a later session can free it; a lane is found, never guessed, so a session in the wrong folder is stopped,
-#   not given another lane's claims; the board shows every lane and every claim in one place, so nobody has to ask.
+#   not given another lane's claims; the board shows every lane and every claim in one place, so nobody has to ask;
+#   a lane reaches main only rebased, checked and fast-forward (a conflict is aborted, never half-done), so main
+#   stays working for every host that follows it; a lane is closed only when nothing in it would be lost.
 set -u
 
 home=${LANEX_HOME:-$HOME/.local/state/lanex}
@@ -312,6 +319,132 @@ cmd_board() {
   echo "free: ${free:--}"
 }
 
+# lane_paths <lane>: sets repo and wt from the lane's file
+lane_paths() {
+  existing_lane "$1"
+  repo=$(kv "$home/lanes/$1" repo)
+  wt=$(kv "$home/lanes/$1" worktree)
+  [ -n "$repo" ] && [ -d "$repo/.git" ] || die 3 "lane $1: its repo '$repo' is not a main checkout"
+}
+
+# dirty <dir>: prints its changed and untracked files, one per line; empty when clean
+dirty() { git -C "$1" status --porcelain --untracked-files=all 2>/dev/null | cut -c4-; }
+
+# lane_arg <args...>: the lane from [<lane>] or --lane <lane>, resolved; exit 2 on anything else
+lane_arg() {
+  local lane=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --lane) [ $# -ge 2 ] || die 2 "--lane needs a name"; lane=$2; shift 2 ;;
+      -*) die 2 "unknown option $1" ;;
+      *) [ -z "$lane" ] || die 2 "one lane at a time"; lane=$1; shift ;;
+    esac
+  done
+  resolve_lane "$lane"
+}
+
+cmd_merge() {
+  need_home
+  local lane repo wt base files old has_origin=''
+  lane=$(lane_arg "$@") || exit $?
+  lane_paths "$lane"
+  [ -d "$wt" ] || die 3 "lane $lane: its worktree $wt is missing"
+  [ "$(git -C "$wt" branch --show-current)" = "$lane" ] || { echo "lanex: $wt is not on branch $lane" >&2; exit 1; }
+  files=$(dirty "$wt")
+  [ -z "$files" ] || { printf 'lanex: the lane is dirty, commit or remove first:\n%s\n' "$files" >&2; exit 1; }
+  local cur
+  cur=$(git -C "$repo" branch --show-current)
+  [ "$cur" = main ] || { echo "lanex: the main checkout $repo is on '${cur:-a detached HEAD}', not main" >&2; exit 1; }
+  files=$(dirty "$repo")
+  [ -z "$files" ] || { printf 'lanex: the main checkout %s is dirty:\n%s\n' "$repo" "$files" >&2; exit 1; }
+  base=main
+  if git -C "$repo" remote get-url origin > /dev/null 2>&1; then
+    has_origin=1
+    git -C "$repo" fetch -q origin >&2 || die 3 "git fetch failed"
+    base=origin/main
+    # main must not hold commits origin lacks: the lane, rebased onto origin/main, would leave them out
+    git -C "$repo" merge-base --is-ancestor main origin/main ||
+      { echo "lanex: main in $repo has unpushed commits; push or drop them first" >&2; exit 1; }
+  fi
+  old=$(git -C "$wt" rev-parse HEAD) || die 3 "cannot read the lane's HEAD"
+  if ! git -C "$wt" rebase -q "$base" > /dev/null 2>&1; then
+    files=$(git -C "$wt" diff --name-only --diff-filter=U)
+    git -C "$wt" rebase --abort > /dev/null 2>&1
+    [ "$(git -C "$wt" rev-parse HEAD)" = "$old" ] || die 3 "the rebase was aborted but the lane is not at $old: look at $wt"
+    printf 'lanex: the rebase onto %s conflicts, nothing changed; in:\n%s\n' "$base" "${files:--}" >&2
+    exit 1
+  fi
+  if git -C "$repo" merge-base --is-ancestor "$lane" "$base"; then
+    [ -z "$has_origin" ] || git -C "$repo" merge -q --ff-only origin/main >&2 ||
+      die 3 "the main checkout could not fast-forward to origin/main"
+    echo "lanex: nothing to merge, $lane is on $base; the main checkout is at it" >&2
+    exit 0
+  fi
+  if [ -x "$wt/.lanex/check" ]; then
+    (cd "$wt" && ./.lanex/check) >&2 || { echo "lanex: .lanex/check failed, nothing merged" >&2; exit 1; }
+  fi
+  if [ -n "$has_origin" ]; then
+    # push first: refused when main moved meanwhile, and the main checkout is then left as it was
+    git -C "$repo" push -q origin "$lane:main" >&2 ||
+      { echo "lanex: the push of $lane to main was refused (main moved?); run lanex merge again" >&2; exit 1; }
+  fi
+  git -C "$repo" merge -q --ff-only "$lane" >&2 || die 3 "the main checkout could not fast-forward to $lane"
+  echo "lanex: $lane merged into main${has_origin:+ and pushed}"
+}
+
+cmd_close() {
+  need_home
+  local lane repo wt t why='' files here w
+  lane=$(lane_arg "$@") || exit $?
+  lane_paths "$lane"
+  if [ -d "$wt" ]; then
+    here=$(pwd -P)
+    w=$(cd "$wt" && pwd -P)
+    case $here/ in "$w"/*) echo "lanex: run close from outside $wt" >&2; exit 1 ;; esac
+  fi
+  while read -r t _; do
+    [ -n "$t" ] && [ -e "$home/claims/$t" ] && [ "$(field "$t" lane)" = "$lane" ] &&
+      why+="claim held: $t (lanex release $t)"$'\n'
+  done < "$home/things"
+  if [ -d "$wt" ]; then
+    files=$(dirty "$wt")
+    [ -z "$files" ] || why+="dirty: ${files//$'\n'/, }"$'\n'
+  fi
+  if git -C "$repo" show-ref --verify --quiet "refs/heads/$lane"; then
+    t=$(git -C "$repo" rev-list --count "main..$lane") || die 3 "git rev-list failed"
+    [ "$t" -eq 0 ] || why+="unmerged: $t commit(s) of $lane not on main (lanex merge $lane)"$'\n'
+  fi
+  [ -z "$why" ] || { printf 'lanex: lane %s not closed:\n%s' "$lane" "$why" >&2; exit 1; }
+  if [ -d "$wt" ]; then
+    git -C "$repo" worktree remove "$wt" >&2 || die 3 "git worktree remove $wt failed"
+  else
+    git -C "$repo" worktree prune >&2
+  fi
+  if git -C "$repo" show-ref --verify --quiet "refs/heads/$lane"; then
+    git -C "$repo" branch -q -d "$lane" >&2 || die 3 "git branch -d $lane failed"
+  fi
+  rm -f "$home/lanes/$lane" || die 3 "cannot remove the lane file of $lane"
+}
+
+cmd_log() {
+  local slug='' lane=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --lane) [ $# -ge 2 ] || die 2 "--lane needs a name"; lane=$2; shift 2 ;;
+      -*) die 2 "unknown option $1" ;;
+      *) [ -z "$slug" ] || die 2 "one slug"; slug=$1; shift ;;
+    esac
+  done
+  [ -n "$slug" ] || die 2 "usage: lanex log <slug> [--lane <lane>]"
+  valid "$slug" || die 2 "bad slug '$slug'"
+  need_home
+  local repo wt
+  lane=$(resolve_lane "$lane") || exit $?
+  lane_paths "$lane"
+  mkdir -p "$wt/docs/log" || die 3 "cannot make $wt/docs/log"
+  echo "$wt/docs/log/$(date -u +%F-%H%M)-$lane-$slug.md"
+}
+
 [ $# -ge 1 ] || { cmd_board; exit 0; }
 cmd=$1
 shift
@@ -322,5 +455,8 @@ case $cmd in
   open) cmd_open "$@" ;;
   state) cmd_state "$@" ;;
   show) cmd_show "$@" ;;
+  merge) cmd_merge "$@" ;;
+  close) cmd_close "$@" ;;
+  log) cmd_log "$@" ;;
   *) die 2 "unknown command '$cmd'" ;;
 esac

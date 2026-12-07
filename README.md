@@ -2,7 +2,7 @@
 
 How a set of AI coding sessions (Claude Code) work on the same projects: the rules they are given, the hooks that
 keep their notes in step between machines, and `lanex`, which lets several sessions work on one repo at once
-without colliding (lanes and claims, still to come). Plain markdown and bash, written for any project; no value of
+without colliding (lanes and claims). Plain markdown and bash, written for any project; no value of
 any one lab in it.
 
 ## Files
@@ -10,7 +10,7 @@ any one lab in it.
 | Path | What it is |
 |---|---|
 | `rules/sessions.md` `handover.md` `models.md` `working.md` `memory.md` (`lanes.md` to come) | the rule files a host's `CLAUDE.md` imports |
-| `bin/lanex` (to come) | lanes, claims, the board (one file) |
+| `bin/lanex` | lanes, claims, the board, merge and close (one file; usage in its head) |
 | `hooks/memory-sync` | keeps the notes' folder in step between machines (`SessionStart`, `SessionEnd`) |
 | `template/` (to come) | a new project's start: `AGENTS.md`, `docs/log/.gitkeep`, `.lanex/check` |
 | `test`, `tests/*_test.sh` | the runner and one file per part |
