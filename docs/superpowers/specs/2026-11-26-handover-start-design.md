@@ -215,3 +215,19 @@ steps 4 to 6. Nothing of it is built here.
   first lanes were run by hand (lanes Task 9), so run 8 tests something already used.
 
 My calls: all six points, the 560 and 1625 words, keeping the bullet out until the live runs, run 8, the order.
+
+### The owner's answers (2026-12-07, in the lanes Task 9 session)
+
+- **Wanted:** a finished session starts the next one itself and archives itself (his words: "the archiving and
+  starting the next sessions is good/wanted"). This is a yes to the design's aim, not yet to each of the six points
+  above, which still wait for his read
+- **Every question or prompt to the owner, not only the hand-over's, is structured with three ways out: approve as
+  is, edit, cancel** (his words: "any questions/prompts to be structured with an option to approve as is, allow
+  for editing, or straight up canceling"). For the hand-over's dialog that is `Start it` (approve), a value typed
+  over or free text (edit), `Not now` (cancel); `Start it, wait for me` stays as a second approve. For any other
+  question: the session's proposal as the first option (approve), the dialog's free text or a named "change
+  it" option (edit), and a cancel that leaves things as they are
+- Seen the same night (lanes Task 9): sessions started by `create_session` from a coordinator are separate
+  processes under the host's Remote Control service; whether archiving the starter takes them with it is not
+  tested. A successor started by the old session is its child in claude.ai's list, so the old session archiving
+  itself is the case to test first (Task 4)
