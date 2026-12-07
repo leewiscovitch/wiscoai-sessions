@@ -4,6 +4,11 @@
 #                                    the pull added (the session read MEMORY.md before this hook ran); update the
 #                                    rules in the background (the session has read them already too)
 #   memory-sync end <memory-dir>     (SessionEnd)   commit, pull, push
+# MEMORY.md is built, never edited: before each commit and again after the pull, it is written from the notes'
+# frontmatter, one line `- [<name>](<file>) — <description>` per *.md but MEMORY.md, sorted by file name; a MEMORY.md
+# that differs is replaced, one that matches is left alone. Rule it carries: three sessions ending close together
+# must not conflict on one hand-edited index. (A conflict on MEMORY.md itself during the rebase is settled in
+# favour of the local copy by a merge driver, and the rebuild after the pull makes it right.)
 # Promises: exits 0 always; never slow (every network step under MEMORY_SYNC_TIMEOUT seconds, default 5); never
 # loses a note (no reset, no clean, no forced push: on a conflict the local commits stay and `start` prints one line
 # beginning "memory-sync: notes out of sync"). A hook's stdout goes into the session: besides that line, only the
@@ -19,6 +24,31 @@ host=$(hostname -s 2>/dev/null || hostname)
 net() { timeout -k 1 "$T" git -C "$dir" "$@" >/dev/null 2>&1; }
 # A local step, silent
 g() { git -C "$dir" "$@" >/dev/null 2>&1; }
+
+# MEMORY.md from the notes: sorted by file name, `name:` and `description:` from the frontmatter (no name: the file's
+# name without .md; no description: the line ends at the closing parenthesis). Writes only when it differs
+build_index() {
+  local f new
+  new=$(cd "$dir" 2>/dev/null && for f in *.md; do
+    [ -f "$f" ] && [ "$f" != MEMORY.md ] && echo "$f"
+  done | LC_ALL=C sort | while IFS= read -r f; do
+    awk -v file="$f" '
+      function trim(x) { sub(/^[ \t]+/, "", x); sub(/[ \t\r]+$/, "", x); return x }
+      NR == 1 { if ($0 ~ /^---[ \t\r]*$/) { fm = 1; next } else { exit } }
+      fm && /^---[ \t\r]*$/ { exit }
+      fm && /^name:/ && name == "" { name = trim(substr($0, 6)) }
+      fm && /^description:/ && desc == "" { desc = trim(substr($0, 13)) }
+      END {
+        if (name == "") { name = file; sub(/\.md$/, "", name) }
+        printf "- [%s](%s)", name, file
+        if (desc != "") printf " \342\200\224 %s", desc
+        printf "\n"
+      }' "$dir/$f"
+  done)
+  [ -n "$new" ] || [ -f "$dir/MEMORY.md" ] || return 0
+  [ -z "$new" ] || new=$new$'\n'
+  [ "$(cat "$dir/MEMORY.md" 2>/dev/null; echo x)" = "$new"x ] || printf '%s' "$new" > "$dir/MEMORY.md"
+}
 
 # A rebase left by a run that was killed: abort it first (it restores the commits it was replaying)
 abort_rebase() {
@@ -45,7 +75,7 @@ sync() {
   net fetch -q origin || return 2
   if git -C "$dir" rev-parse -q --verify '@{upstream}' >/dev/null 2>&1; then
     # The rebase is local and runs without a timeout, so a slow network can't leave it half done
-    if ! g -c core.editor=true rebase -q '@{upstream}'; then
+    if ! g -c core.editor=true -c merge.memoryindex.driver=true rebase -q '@{upstream}'; then
       g rebase --abort
       return 1
     fi
@@ -59,9 +89,9 @@ sync() {
 }
 
 # The lines of MEMORY.md that came in between two commits, after a header line; nothing when there are none
-new_index_lines() { # <old commit>
+new_index_lines() { # <old commit> <commit after the pull>
   local added
-  added=$(git -C "$dir" diff --no-color --no-ext-diff -U0 "$1" HEAD -- MEMORY.md 2>/dev/null \
+  added=$(git -C "$dir" diff --no-color --no-ext-diff -U0 "$1" "$2" -- MEMORY.md 2>/dev/null \
     | sed -n '/^+++ /d; s/^+//p')
   [ -n "$added" ] || return 0
   echo "memory-sync: lines added to MEMORY.md since this session loaded it:"
@@ -93,12 +123,26 @@ main() {
     exec 9>"$gitdir/memory-sync.lock"
     if flock -w "$T" 9; then
       abort_rebase
+      mkdir -p "$gitdir/info"
+      grep -qsx 'MEMORY.md merge=memoryindex' "$gitdir/info/attributes" \
+        || echo 'MEMORY.md merge=memoryindex' >> "$gitdir/info/attributes"
+      build_index
       commit_all
       before=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null) || before=
       sync || rc=$?
+      pulled=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null) || pulled=
+      # The pull may have brought notes: the index is rebuilt and, when it changed, committed and pushed
+      if [ "$rc" -eq 0 ]; then
+        build_index
+        if [ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]; then
+          commit_all
+          sync || rc=$?
+          [ "$rc" -ne 3 ] || { rc=0; sync || rc=$?; }
+        fi
+      fi
       # One retry when another host pushed between our fetch and our push
       [ "$rc" -ne 3 ] || { rc=0; sync || rc=$?; }
-      [ "$mode" != start ] || [ -z "$before" ] || new_index_lines "$before"
+      [ "$mode" != start ] || [ -z "$before" ] || new_index_lines "$before" "${pulled:-HEAD}"
       if [ "$rc" -eq 1 ] && [ "$mode" = start ]; then
         echo "memory-sync: notes out of sync on $host in $dir: the local notes are committed but conflict with" \
           "the remote's; nothing was lost. Tell the owner; to merge by hand: git -C $dir pull --rebase"
