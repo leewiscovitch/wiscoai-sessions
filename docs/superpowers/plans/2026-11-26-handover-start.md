@@ -126,7 +126,7 @@ repo. It can run any time after Task 1; until it is done a hand-over costs a sec
 The owner approved this task on 2026-11-26, knowing what the rule allows ("yes, I approve of all (even task 2)"). The
 session in the lab's repo still says it in one sentence before it applies anything.
 
-- [ ] **Step 1:** Give the owner this block to paste into a fresh session on `host-a`, model opus:
+- [x] **Step 1:** Give the owner this block to paste into a fresh session on `host-a`, model opus:
 
 ````markdown
 Task from the rules repo (plan `docs/superpowers/plans/2026-11-26-handover-start.md`, Task 2; the design is
@@ -152,10 +152,28 @@ Report back for the plan's status notes: the rule as written and in which file, 
 commit.
 ````
 
-- [ ] **Step 2:** Write what came back under "Status notes" here; add a row to the spec's table; shorten "Not
+- [x] **Step 2:** Write what came back under "Status notes" here; add a row to the spec's table; shorten "Not
   tried yet". Commit, push.
 
 **Status notes:**
+
+Done 2026-12-07 on `host-a` (model opus), by the session that took up the design's lanes points, not by a pasted
+block; in the lab's repo, a lane of its own, closed afterwards with nothing merged. **Result: the rule does not
+work; a hand-over stays two answers** (the start, then the archive's approval).
+- The rule as written: `permissions.allow: ["mcp__claude-code-remote__archive_session"]` in the managed settings
+  file the lab's role writes for every session on a host. Dry run first (one change), the owner's yes in one
+  sentence, then the real run on `host-b` only
+- The proof: a throwaway on `host-b`, model sonnet, permission mode `default` (so auto mode could not let the call
+  through and hide the answer), told to archive itself. It did, about 25 s after it was created, **but only after
+  the owner allowed a prompt**. Its events show the request: `can_use_tool` for the tool, reason "This connector
+  call requires your approval to proceed.", `suppress_always_allow_rule: true`. The approval belongs to the
+  connector (the remote sessions' tools), not to the host's permission rules, and it offers no "always allow"
+- Taken out again (the plan's rule): the role's change reverted, `host-b` run again, its settings back to what
+  `main` gives. Nothing of it is in the lab's repo
+- For Tasks 3 and 4: the dialog's `Start it` is the first answer, the archive's approval the second, at the very end.
+  Task 3 adds it to `handover-start.md` step 8: before the archive call the session tells the owner one approval
+  follows, and that it is the last. Whether auto mode changes it: in
+  Task 1 the session in auto mode saw no prompt, and the owner still got them; so it does not
 
 ---
 

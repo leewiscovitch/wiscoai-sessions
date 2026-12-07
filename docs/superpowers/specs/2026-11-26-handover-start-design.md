@@ -55,7 +55,13 @@ The open tests, later the same day (plan Task 1, session on `host-a`, the host a
 | Archiving a session that never started (pending on the full host, archived after 60 s) | The call works and the session reads `archived` at once; its events end with an `end_session` request, reason `archived`. A slot freed right after: in five minutes it never ran a turn |
 | Archiving the throwaways (five calls) | the owner got permission prompts, without remembering for which; the session saw none (auto mode) |
 
-Not tried yet: whether an allow rule in a host's settings silences the archive prompt; a session that does the
+The plan's Task 2, 2026-12-07 (the lab's repo, on `host-b`):
+
+| Tried | Seen |
+|---|---|
+| An allow rule for the archive tool in the host's managed settings, then a throwaway there (permission mode `default`) archiving itself | Archived, but **only after the owner allowed a prompt**. The request reads "This connector call requires your approval to proceed.", with `suppress_always_allow_rule: true`: the connector asks, not the host's rules, and offers no "always allow". The rule was taken out again |
+
+Not tried yet: a session that does the
 whole procedure from the rule alone.
 
 ## Approaches
@@ -120,7 +126,9 @@ second button, and that `Not now` leaves the session open.
 
 ### The archive prompt (another repo)
 
-Until a host allows the archive call, a hand-over is two answers: the start, then the permission. Allowing it is
+Until a host allows the archive call, a hand-over is two answers: the start, then the permission. **Tried on
+2026-12-07 (plan Task 2): an allow rule does not silence it**; the approval is the connector's. A hand-over is two
+answers until the connector offers a way to allow it. Allowing it is
 a change to the hosts' settings in the role that manages them, in the lab's repo, made by a session there. This repo
 only notes it. Whether an allow rule silences this prompt is not proven.
 
