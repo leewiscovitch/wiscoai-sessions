@@ -6,11 +6,12 @@ cd "$(dirname "$0")/.." || exit 1
 
 rules=(rules/sessions.md rules/handover.md rules/models.md rules/working.md rules/memory.md rules/lanes.md)
 template=(template/AGENTS.md template/docs/log/.gitkeep template/.lanex/check)
+start=rules/handover-start.md   # not imported: read only by a closing session that can start sessions; counted apart
 fail=0
 miss() { echo "MISS: $*"; fail=1; }
 
 # 1. The files exist
-for f in "${rules[@]}" "${template[@]}" README.md LICENSE; do
+for f in "${rules[@]}" "$start" "${template[@]}" README.md LICENSE; do
   [ -f "$f" ] || miss "$f does not exist"
 done
 [ ! -f template/.lanex/check ] || [ -x template/.lanex/check ] || miss "template/.lanex/check is not executable"
@@ -19,20 +20,24 @@ done
 #    text.
 words='Lee|wiscolabx|wisco[a-z0-9]+|tofu|[Aa]nsible|Proxmox|admin'
 texts='10\.42\.|192\.168\.'
-for f in "${rules[@]}" "${template[@]}" hooks/*; do
+for f in "${rules[@]}" "$start" "${template[@]}" hooks/*; do
   [ -f "$f" ] || continue
   grep -nwE "$words" "$f" | sed "s|^|MISS: $f names something lab-specific: |" | grep . && fail=1
   grep -nE "$texts" "$f" | sed "s|^|MISS: $f names a lab address: |" | grep . && fail=1
 done
 
-# 3. At most 1575 words, the six files together (1200 for the first five, raised by what lanes.md and the lanes'
-#    lines in the others added)
+# 3. At most 1625 words, the six files together (1200 for the first five, raised by what lanes.md and the lanes'
+#    lines in the others added, then by the hand-over start's bullet). handover-start.md: at most 560, apart
 present=()
 for f in "${rules[@]}"; do [ -f "$f" ] && present+=("$f"); done
 if [ "${#present[@]}" -gt 0 ]; then
   n=$(cat "${present[@]}" | wc -w)
-  limit=1575
+  limit=1625
   [ "$n" -le "$limit" ] || miss "the rule files hold $n words (at most $limit)"
+fi
+if [ -f "$start" ]; then
+  m=$(wc -w < "$start")
+  [ "$m" -le 560 ] || miss "$start holds $m words (at most 560)"
 fi
 
 # 4. Each rule is still in its file
@@ -46,7 +51,9 @@ check() {
 check rules/sessions.md 'The repo is the memory' 'newest three entries' 'Fresh sessions over long ones' \
   'One writer per worktree' 'one file per entry' 'new entry at the top' 'Force-push'
 check rules/handover.md 'Every hand-over names the model' 'fenced code block' 'A question or a hand-over, never both' \
-  'say so and stop' 'in lane'
+  'say so and stop' 'in lane' 'handover-start.md'
+check "$start" 'Nothing open first' '90 seconds' 'Not now' 'archive nothing' 'does not return' 'lanex state' \
+  'approval follows' 'started you'
 check rules/models.md 'A model per task' 'Model: sonnet|opus|fable' 'Needs:' 'One model per session' 'only where they pay'
 check rules/working.md 'Automate, and explain' 'comes with its commands' 'The CLI comes first' 'drift' \
   'secrets in plain text' 'Never let a command hang' 'Kill by name or pattern'

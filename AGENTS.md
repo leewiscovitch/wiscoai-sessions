@@ -9,9 +9,10 @@ read-only; this repo follows its own rules.
 - **No value of any lab.** The repo is public and shared by every project that adopts it: no host name, address,
   user or repo name of the owner's but this repo's own. "The owner", not a name; neutral examples.
   `tests/no_lab_values_test.sh` guards it; `tests/rules_test.sh` guards the rule files and `template/` (their key
-  phrases, the six rule files at most 1575 words, nothing of one project)
+  phrases, the six rule files at most 1625 words, nothing of one project). `rules/handover-start.md` is a seventh
+  file, not imported (a closing session that can start sessions reads it): at most 560 words, counted apart
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
-  of 2026-11-26, its plan with Task 1 done) is there; its design's last section lines it up with lanes
+  of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`./test` before every commit**: it runs every `tests/*_test.sh` and must exit 0. `shellcheck` on every script
 - **Every script's head** says what it does, its usage, its exit codes, and which rule it carries and why. bash
   only, two-space indents

@@ -9,7 +9,8 @@ any one lab in it.
 
 | Path | What it is |
 |---|---|
-| `rules/sessions.md` `handover.md` `models.md` `working.md` `memory.md` `lanes.md` | the rule files a host's `CLAUDE.md` imports |
+| `rules/sessions.md` `handover.md` `models.md` `working.md` `memory.md` `lanes.md` | the rule files a host's `CLAUDE.md` imports (`handover.md` with an offer to start the next session) |
+| `rules/handover-start.md` | how a closing session starts its successor and archives itself; **not imported**: read only at closing, by a session that can start sessions |
 | `bin/lanex` | lanes, claims, the board, merge and close (one file; usage in its head) |
 | `hooks/memory-sync` | keeps the notes' folder in step between machines (`SessionStart`, `SessionEnd`) |
 | `template/` | a new project's start: `AGENTS.md`, `docs/log/.gitkeep`, `.lanex/check` |
