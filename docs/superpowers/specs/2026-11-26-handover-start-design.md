@@ -229,8 +229,12 @@ My calls: all six points, the 560 and 1625 words, keeping the bullet out until t
   it" option (edit), and a cancel that leaves things as they are
 - **A session reports to both** (his words: "reports to both I think?"): the closing message in its own window, for
   the owner, and one line to the session that started it (the coordinator, by `send_message`), when one did
-- **Open (his words: "when I'm needed needs to be clarified"):** which moments wait for the owner and which a
-  session decides alone; to be settled with him before the plan's Task 3
+- **When the owner is needed** (asked "when I'm needed needs to be clarified"; the session's proposal, approved as
+  is): a session waits only for (1) anything that wipes or cannot be undone (a wipe, a tofu apply, deleting data),
+  (2) the owner's hands or eyes on a machine, (3) a choice its plan leaves open, (4) anything outside its plan,
+  (5) spending money or API credit, (6) starting the next session, as one approve / edit / cancel question.
+  Everything inside its plan it does alone: tests, merges, deploys to hosts it holds, a host put back on `main`,
+  releases, its log. While it waits: `lanex state <lane> waiting "<the question>"`
 - Seen the same night (lanes Task 9): sessions started by `create_session` from a coordinator are separate
   processes under the host's Remote Control service; whether archiving the starter takes them with it is not
   tested. A successor started by the old session is its child in claude.ai's list, so the old session archiving
