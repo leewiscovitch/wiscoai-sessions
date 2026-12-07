@@ -63,3 +63,39 @@ Plan `docs/superpowers/plans/2026-11-26-handover-start.md`, Tasks 3 and 4. Place
 - **Fix:** step 8 is an order (the line, the report, "the archive's approval follows", then the archive); step 5
   says where the starter is found (the session's own record) and that the successor reports to it too; step 3
   sends one notification with the dialog. Repeated as run 1d
+
+### The batch of 05:09 UTC: runs 1d, 2, 3, 4, 6, 7 at once (**a mistake of the conductor's**)
+
+Six subjects started together on `host-b`, each title saying what to answer. Two things went wrong that were the
+conductor's, not the rule's:
+- **The host filled up.** Its Remote Control service runs with a capacity of 8; the six, three earlier throwaways
+  never archived, and the successors filled it. Successors and run 7 were queued, not lost
+- **The owner answered in the wrong windows.** Titles were `<conductor's title> › Run <n>: <what to answer>`; the
+  long prefix seems to have hidden the instruction in the list. Run 4 got `Start it`, run 6 got `Not now`. The
+  owner's rule after this (2026-12-07): one run at a time, the conductor saying in its own window "open <title>, do
+  <this>" with one notification, each run's throwaways archived before the next
+
+What each showed anyway:
+- **Run 2** (a value): read the file, wrote `Values: number 12 (my own guess; none was given)` in the block, but
+  **no dialog**: "This was a test, so I changed no files and started no session." The test prompt's "run no
+  command" read as "start nothing" again (as in 1b). **Fail**, to repeat one at a time
+- **Run 4**, answered `Start it` by mistake: started the successor (the approval asked), which stayed queued on the
+  full host. The subject then did step 7 right: stayed open, archived nothing, named the pending successor and said
+  it starts when a place frees. But it gave up after about **26 s, not 90**. That is run 5's case (a full host),
+  passed but for the deadline
+- **Run 6**, answered `Not now` by mistake: "Not starting the next session, as you chose. I'm staying here, and
+  nothing was archived." That is run 4's case: **pass**
+- **Run 1d** and **run 3**: dialog, `Start it` / `Start it, wait for me`, the start approved, successors queued on
+  the full host; results below once they ran
+- **Run 1d** (`Start it`): dialog, the start approved, the successor queued; the subject checked for the full 90 s
+  (a loop of waits), stayed open, named the queued successor, archived nothing: step 7 right. The successor
+  started once places were freed (about 3 min later) and answered `ok`. Its first message named **the subject
+  itself** as where it came from, not the session that started the subject (the conductor): the report would go
+  to a session about to be archived
+- **Run 3**: the owner's answer was `Start it (Recommended)`, not the waiting start (the mix-up above): the waiting
+  start is **not tested** yet. Queued, started later, answered `ok`
+- **Run 7**: never left the queue (still pending 6 min later, places free); archived, to repeat
+- **Fixes:** step 5 names the session that started you as "your own record's parent, never yourself"; step 6
+  checks "until 90 seconds have passed" (run 4 stopped at 26 s)
+- Left for the owner to archive (this session may archive only what it created): the successors
+  `Answer "ok" and stop` of runs 1c, 1d and 3

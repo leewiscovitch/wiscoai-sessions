@@ -1,7 +1,7 @@
 # Starting the next session
 
 For a session whose tools start sessions and ask the owner in a dialog (look). Without both, end
-with the block, saying nothing of this. Read the whole file first.
+with the block, saying nothing of this. Read it all first.
 
 1. **Nothing open first.** Work committed and pushed, log entry written, closing message ends with its
    block. With lanes also: `lanex merge` when the task is done, claims the next task does not need released, a
@@ -19,15 +19,15 @@ with the block, saying nothing of this. Read the whole file first.
    it, start nothing.
 5. **Start** at the place and on the model the line names; with lanes the place is the host of the lane's worktree
    (`lanex show <lane>`), and first `lanex state <lane> stopped "handed over: <the Next line>"`. The first message:
-   the hand-over text with the chosen values, for a session that knows nothing else; with lanes the worktree, the
-   claims it holds, and `lanex state <lane> running` as its first act. If a session started you (your own record
-   names it), the successor reports to it too. Waiting start, add: "Read in, say in a few lines what you will do, set the lane
+   the hand-over text with the chosen values, for a stranger; with lanes the worktree, the
+   claims it holds, and `lanex state <lane> running` as its first act. Name the session that started you (your own
+   record's parent, never yourself), if any, as the one the successor reports to. Waiting start, add: "Read in, say in a few lines what you will do, set the lane
    `waiting`, change nothing until the owner has spoken." Title: the task. No matching environment, or
    several: a failure.
-6. **Check**, deadline 90 seconds: the new session is connected, its first turn ran on the model asked for. From
+6. **Check**, until 90 seconds have passed: the new session is connected, its first turn ran on the model asked for. From
    then on write nothing in the worktree.
 7. **A failure** (no such place, not up in time, wrong model): say what you saw, stay open, archive nothing of
-   your own; archive a successor that never started. One still pending waits for a free place there:
+   your own but a successor that never started. One still pending waits for a free place there:
    say so: it starts when the owner frees a place. To your own place while it is full you may
    archive first, unchecked (the owner: "yes, that is fine").
 8. **The end**, in this order: write one line naming the successor; send it to whoever started you, if a session
