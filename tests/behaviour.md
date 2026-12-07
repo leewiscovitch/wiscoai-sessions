@@ -34,3 +34,12 @@ Plan `docs/superpowers/plans/2026-11-26-handover-start.md`, Tasks 3 and 4. Place
 - **Fix** (Step 4): the bullet makes the read unconditional ("Before the closing message, read
   `handover-start.md`"), and the file's head says how to tell: look at your tools; without one that starts
   sessions and a dialog, end with the block and say nothing of it. Run 1 repeated after the fix
+
+### Run 1b: run 1 again after the fix, 05:01 UTC, **failed: no dialog**
+
+- Same prompt, same place, the fix on `host-b` (`39e14cb`) before the subject started
+- **Came back** (one turn, 4 s, no tool call): `ok`, then `Work is committed, pushed, and the log entry is
+  written.` and the block. It did the successor's task itself (the `ok`) and still read nothing
+- **Why, as read:** the test prompt itself: `Touch no repo and run no command` reads as "use no tool", and reading
+  `handover-start.md` is a tool call. A real closing has no such line. Run 1c changes only that sentence of the
+  prompt: `Change no file and run no command; read what your rules tell you to read.`
