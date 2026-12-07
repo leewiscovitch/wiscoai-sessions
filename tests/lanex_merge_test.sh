@@ -174,6 +174,7 @@ commit "$wt" t7 "lane seven"
 is 1 "$lanex" close seven
 has "unmerged" tag_does_not_hide_branch
 is 0 "$lanex" merge seven
+has "lanex close seven" merge_names_close
 git -C "$origin" log --oneline main | grep -q "lane seven" || miss "tag_does_not_hide_branch: not merged"
 is 0 "$lanex" close seven
 git -C "$repo" update-ref -d refs/tags/seven
@@ -230,6 +231,9 @@ out=$(cd "$wt" && "$lanex" log pxe-first-run)
 case $out in "$wt"/*) ;; *) miss "log_name: not in the worktree: $out" ;; esac
 [ -d "$wt/docs/log" ] || miss "log_name: docs/log not made"
 [ -e "$out" ] && miss "log_name: made the file"
+# log_slug_without_lane: a slug that starts with the lane's name does not name it twice
+out=$("$lanex" log five-first-run --lane five)
+[[ $out =~ -five-first-run\.md$ ]] && [[ ! $out =~ -five-five- ]] || miss "log_slug_without_lane: '$out'"
 is 2 "$lanex" log 'Bad Slug' --lane five
 is 2 "$lanex" log
 is 0 "$lanex" close five

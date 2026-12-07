@@ -45,6 +45,9 @@ is 2 "$lanex" open nolane --repo "$tmp"
 is 2 "$lanex" open nolane --repo "$wt"
 [ -e "$LANEX_HOME/lanes/nolane" ] && miss "open: a refused open left a lane file"
 
+# open_state: a new lane shows it has no session yet, not "stopped"
+"$lanex" | grep -Eq '^pxe .* open ' || miss "open_state: the board does not show pxe as open"
+
 # open_runs_repo_hook
 [ -e "$wt/opened" ] || miss "open: .lanex/open did not run"
 

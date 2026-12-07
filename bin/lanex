@@ -3,7 +3,7 @@
 #
 # Usage:
 #   lanex open <lane> --repo <path> [--task "<text>"] [--model <m>] [--needs "<text>"]
-#                                                               worktree <path>-<lane> on branch <lane>; prints its path
+#                                                               worktree <path>-<lane> on branch <lane>, state open (no session yet); prints its path
 #   lanex state [<lane>] running|waiting|stopped ["<note>"]     set the lane's state, note and time
 #   lanex show [<lane>]                                         the lane's values, claims, commits not on main, newest log
 #   lanex                                                       the board: every lane, then the free things
@@ -17,7 +17,8 @@
 #                              holds a claim, is dirty, holds ignored files, is off its branch or mid-rebase, or has
 #                              commits not on main; run from outside the worktree. Ignored files matching a line of the
 #                              main checkout's .lanex/disposable (globs: what .lanex/open makes) are removed with it
-#   lanex log <slug> [--lane <lane>]   print <worktree>/docs/log/<UTC date>-<HHMM>-<lane>-<slug>.md (makes the folder)
+#   lanex log <slug> [--lane <lane>]   print <worktree>/docs/log/<UTC date>-<HHMM>-<lane>-<slug>.md (makes the folder;
+#                              a slug starting with "<lane>-" loses it, so the lane is not named twice)
 # State: ${LANEX_HOME:-$HOME/.local/state/lanex}: `things` (one line each: <thing> <pool>...), `claims/<thing>`
 # (lane=, for=, since= in UTC), `lanes/<lane>` (repo= worktree= branch= task= model= needs= state= note= since=).
 # The lane a command means, when not given: $LANEX_LANE, else the lane whose worktree is the current folder or
@@ -217,7 +218,7 @@ cmd_open() {
   git -C "$repo" show-ref --verify --quiet "refs/heads/$lane" && { echo "lanex: branch $lane exists" >&2; exit 1; }
   [ ! -e "$wt" ] || { echo "lanex: $wt exists" >&2; exit 1; }
   git -C "$repo" worktree add -q "$wt" -b "$lane" main >&2 || die 3 "git worktree add failed"
-  write_lane "$lane" "$repo" "$wt" "$(oneline "$task")" "$(oneline "$model")" "$(oneline "$needs")" stopped "" "$(date -u +%FT%TZ)"
+  write_lane "$lane" "$repo" "$wt" "$(oneline "$task")" "$(oneline "$model")" "$(oneline "$needs")" open "no session yet" "$(date -u +%FT%TZ)"
   if [ -x "$repo/.lanex/open" ]; then
     "$repo/.lanex/open" "$wt" >&2 || die 3 ".lanex/open failed in $wt"
   fi
@@ -403,7 +404,7 @@ cmd_merge() {
       { echo "lanex: the push of $lane to main was refused (main moved?); run lanex merge again" >&2; exit 1; }
   fi
   git -C "$repo" merge -q --ff-only "refs/heads/$lane" >&2 || die 3 "the main checkout could not fast-forward to $lane"
-  echo "lanex: $lane merged into main${has_origin:+ and pushed}"
+  echo "lanex: $lane merged into main${has_origin:+ and pushed}; once the lane is done: cd $repo && lanex close $lane"
 }
 
 cmd_close() {
@@ -465,6 +466,7 @@ cmd_log() {
   need_home
   local repo wt
   lane=$(resolve_lane "$lane") || exit $?
+  slug=${slug#"$lane"-} # the file name holds the lane already
   lane_paths "$lane"
   mkdir -p "$wt/docs/log" || die 3 "cannot make $wt/docs/log"
   echo "$wt/docs/log/$(date -u +%F-%H%M)-$lane-$slug.md"
