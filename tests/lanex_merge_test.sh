@@ -126,6 +126,47 @@ has "host-a" "close_refuses claim"
 "$lanex" release host-a
 is 0 "$lanex" close three
 
+# close_refuses_elsewhere: commits on a detached HEAD would be on no branch
+wt=$("$lanex" open six --repo "$repo")
+git -C "$wt" checkout -q --detach
+commit "$wt" d "detached work"
+is 1 "$lanex" close six
+has "elsewhere" close_refuses_elsewhere
+[ -d "$wt" ] || miss "close_refuses_elsewhere: worktree gone"
+git -C "$wt" checkout -q six
+
+# close_refuses_ignored: an ignored .env would vanish
+echo .env > "$wt/.gitignore"
+git -C "$wt" add .gitignore
+git -C "$wt" commit -q -m ignore
+git -C "$wt" reset -q --hard origin/main
+echo secret > "$wt/.env"
+is 1 "$lanex" close six
+has ".env" close_refuses_ignored
+rm "$wt/.env"
+is 0 "$lanex" close six
+
+# tag_does_not_hide_branch: a tag named like the lane
+wt=$("$lanex" open seven --repo "$repo")
+git -C "$repo" update-ref refs/tags/seven main
+commit "$wt" t7 "lane seven"
+is 1 "$lanex" close seven
+has "unmerged" tag_does_not_hide_branch
+is 0 "$lanex" merge seven
+git -C "$origin" log --oneline main | grep -q "lane seven" || miss "tag_does_not_hide_branch: not merged"
+is 0 "$lanex" close seven
+git -C "$repo" update-ref -d refs/tags/seven
+
+# lane_file_points_elsewhere: worktree= naming another lane's folder is refused, nothing removed
+wa=$("$lanex" open eight --repo "$repo")
+wb=$("$lanex" open nine --repo "$repo")
+sed -i "s|^worktree=.*|worktree=$wb|" "$LANEX_HOME/lanes/eight"
+is 3 "$lanex" close eight
+[ -d "$wb" ] || miss "lane_file_points_elsewhere: removed another lane's worktree"
+sed -i "s|^worktree=.*|worktree=$wa|" "$LANEX_HOME/lanes/eight"
+is 0 "$lanex" close eight
+is 0 "$lanex" close nine
+
 # merge_main_dirty
 wt=$("$lanex" open four --repo "$repo")
 commit "$wt" k "lane four"

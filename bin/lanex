@@ -14,7 +14,8 @@
 #   lanex merge [<lane>]       rebase the lane onto origin/main (no origin: main), run its .lanex/check, push it to
 #                              main, fast-forward the main checkout; refused when either side is dirty
 #   lanex close [<lane>]       remove the worktree, the branch and the lane; refused, each reason named, while it
-#                              holds a claim, is dirty or has commits not on main; run from outside the worktree
+#                              holds a claim, is dirty, holds ignored files, is off its branch or mid-rebase, or has
+#                              commits not on main; run from outside the worktree
 #   lanex log <slug> [--lane <lane>]   print <worktree>/docs/log/<UTC date>-<HHMM>-<lane>-<slug>.md (makes the folder)
 # State: ${LANEX_HOME:-$HOME/.local/state/lanex}: `things` (one line each: <thing> <pool>...), `claims/<thing>`
 # (lane=, for=, since= in UTC), `lanes/<lane>` (repo= worktree= branch= task= model= needs= state= note= since=).
@@ -249,7 +250,7 @@ cmd_show() {
   wt=$(kv "$f" worktree)
   repo=$(kv "$f" repo)
   echo "commits not on main:"
-  git -C "$repo" log --oneline "main..$lane" 2>/dev/null
+  git -C "$repo" log --oneline "main..refs/heads/$lane" 2>/dev/null
   echo "newest log entry:"
   newest=$(printf '%s\n' "$wt"/docs/log/*-"$lane"-*.md | sort | tail -n 1)
   [ -e "$newest" ] || newest=''
@@ -325,6 +326,8 @@ lane_paths() {
   repo=$(kv "$home/lanes/$1" repo)
   wt=$(kv "$home/lanes/$1" worktree)
   [ -n "$repo" ] && [ -d "$repo/.git" ] || die 3 "lane $1: its repo '$repo' is not a main checkout"
+  # never trust worktree= alone: a hand-edited file could name another lane's folder
+  [ "$wt" = "$repo-$1" ] || die 3 "lane $1: its worktree= is '$wt', not $repo-$1; fix $home/lanes/$1 by hand"
 }
 
 # dirty <dir>: prints its changed and untracked files, one per line; empty when clean
@@ -374,7 +377,7 @@ cmd_merge() {
     printf 'lanex: the rebase onto %s conflicts, nothing changed; in:\n%s\n' "$base" "${files:--}" >&2
     exit 1
   fi
-  if git -C "$repo" merge-base --is-ancestor "$lane" "$base"; then
+  if git -C "$repo" merge-base --is-ancestor "refs/heads/$lane" "$base"; then
     [ -z "$has_origin" ] || git -C "$repo" merge -q --ff-only origin/main >&2 ||
       die 3 "the main checkout could not fast-forward to origin/main"
     echo "lanex: nothing to merge, $lane is on $base; the main checkout is at it" >&2
@@ -385,10 +388,10 @@ cmd_merge() {
   fi
   if [ -n "$has_origin" ]; then
     # push first: refused when main moved meanwhile, and the main checkout is then left as it was
-    git -C "$repo" push -q origin "$lane:main" >&2 ||
+    git -C "$repo" push -q origin "refs/heads/$lane:refs/heads/main" >&2 ||
       { echo "lanex: the push of $lane to main was refused (main moved?); run lanex merge again" >&2; exit 1; }
   fi
-  git -C "$repo" merge -q --ff-only "$lane" >&2 || die 3 "the main checkout could not fast-forward to $lane"
+  git -C "$repo" merge -q --ff-only "refs/heads/$lane" >&2 || die 3 "the main checkout could not fast-forward to $lane"
   echo "lanex: $lane merged into main${has_origin:+ and pushed}"
 }
 
@@ -409,9 +412,18 @@ cmd_close() {
   if [ -d "$wt" ]; then
     files=$(dirty "$wt")
     [ -z "$files" ] || why+="dirty: ${files//$'\n'/, }"$'\n'
+    # commits made on a detached HEAD or another branch are on no lane branch: removing the worktree loses them
+    [ "$(git -C "$wt" symbolic-ref -q HEAD)" = "refs/heads/$lane" ] ||
+      why+="elsewhere: $wt is not on branch $lane (git -C $wt switch $lane)"$'\n'
+    for t in rebase-merge rebase-apply MERGE_HEAD; do
+      [ ! -e "$(git -C "$wt" rev-parse --git-path "$t")" ] || why+="unfinished: a ${t%%-*} stopped in $wt"$'\n'
+    done
+    # ignored files (.env, keys, build output) are deleted by worktree remove without a word
+    files=$(git -C "$wt" status --porcelain --ignored=matching 2>/dev/null | sed -n 's/^!! //p')
+    [ -z "$files" ] || why+="ignored files that close would delete: ${files//$'\n'/, }"$'\n'
   fi
   if git -C "$repo" show-ref --verify --quiet "refs/heads/$lane"; then
-    t=$(git -C "$repo" rev-list --count "main..$lane") || die 3 "git rev-list failed"
+    t=$(git -C "$repo" rev-list --count "main..refs/heads/$lane") || die 3 "git rev-list failed"
     [ "$t" -eq 0 ] || why+="unmerged: $t commit(s) of $lane not on main (lanex merge $lane)"$'\n'
   fi
   [ -z "$why" ] || { printf 'lanex: lane %s not closed:\n%s' "$lane" "$why" >&2; exit 1; }
