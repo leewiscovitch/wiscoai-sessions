@@ -89,7 +89,7 @@ template/                 hooks' settings lines, the timer's units, `.lanex/firs
 
 ### Task 1: The contract and the hooks as read
 
-Model: fable · Lane: lanex-tool · Needs: nothing
+Model: fable · Lane: lanex-design · Needs: nothing
 
 **Files:** Create `docs/lanex/format.md`, `docs/lanex/commands.md`, `docs/lanex/hooks.md`
 
@@ -116,7 +116,7 @@ Model: fable · Lane: lanex-tool · Needs: nothing
 
 ### Task 2: The store
 
-Model: opus · Lane: lanex-tool · After: Task 1 · Needs: nothing (a Go toolchain on the host that develops; the
+Model: opus · Lane: lanex-design · After: Task 1 · Needs: nothing (a Go toolchain on the host that develops; the
 adopting project installs it, pinned to the version `go.mod` names)
 
 **Files:** Create `go.mod`, `cmd/lanex/main.go`, `internal/gitx/gitx.go`, `internal/board/{board,kv,write}.go`
@@ -153,7 +153,7 @@ and their `_test.go`, `tests/go/lib.sh`, `tests/go/store_test.sh`; Modify `test`
 
 ### Task 3: The old commands on the store
 
-Model: opus · Lane: lanex-tool · After: Task 2 · Needs: nothing
+Model: opus · Lane: lanex-design · After: Task 2 · Needs: nothing
 
 **Files:** Create `internal/lanes/{claims,lanes,merge,close,resolve}.go`, `tests/go/{claims,lanes,merge}_test.sh`
 
@@ -176,7 +176,7 @@ Model: opus · Lane: lanex-tool · After: Task 2 · Needs: nothing
 
 ### Task 4: The board
 
-Model: sonnet · Lane: lanex-tool · After: Task 3 · Needs: nothing
+Model: sonnet · Lane: lanex-design · After: Task 3 · Needs: nothing
 
 **Files:** Create `internal/view/{board,fit,json}.go`, `internal/view/fit_test.go`, `tests/go/board_test.sh`
 
@@ -197,7 +197,7 @@ Model: sonnet · Lane: lanex-tool · After: Task 3 · Needs: nothing
 
 ### Task 5: The session reports itself
 
-Model: opus · Lane: lanex-tool · After: Task 3 · Needs: nothing
+Model: opus · Lane: lanex-design · After: Task 3 · Needs: nothing
 
 **Files:** Create `internal/hook/{hook,pending}.go`, `tests/go/hook_test.sh`, `template/hooks-settings.json`
 (the settings' lines of `hooks.md`, calling `lanex hook <event>`)
@@ -220,7 +220,7 @@ start|ask|prompt|turn-end|end` reading the event's JSON on stdin; `lanex ask "<q
 
 ### Task 6: Alive or not
 
-Model: opus · Lane: lanex-tool · After: Task 5 · Needs: nothing
+Model: opus · Lane: lanex-design · After: Task 5 · Needs: nothing
 
 **Files:** Create `internal/beat/beat.go`, `tests/go/beat_test.sh`, `template/lanex-beat.{service,timer}`
 
@@ -240,7 +240,7 @@ host); in `Snapshot`: each host's beat and `Silent(host) (since time.Time, ok bo
 
 ### Task 7: The release and the launcher
 
-Model: sonnet · Lane: lanex-tool · After: Task 2 · Needs: the owner's yes before the first tag is pushed (a
+Model: sonnet · Lane: lanex-design · After: Task 2 · Needs: the owner's yes before the first tag is pushed (a
 public release)
 
 **Files:** Create `bin/lanex-launch`, `version`, `checksums`, `.github/workflows/{test,release}.yml`,
@@ -262,7 +262,7 @@ network and an older binary there: runs the newest one there and says so on stde
 
 ### Task 8: Moving over, in code
 
-Model: opus · Lane: lanex-tool · After: Task 4, Task 6 · Needs: nothing
+Model: opus · Lane: lanex-design · After: Task 4, Task 6 · Needs: nothing
 
 **Files:** Create `internal/board/{migrate,doctor,primary}.go`, `tests/go/migrate_test.sh`; Modify
 `rules/lanes.md`, `rules/handover-start.md`, `template/`
@@ -280,7 +280,7 @@ Model: opus · Lane: lanex-tool · After: Task 4, Task 6 · Needs: nothing
 
 ### Task 9: The switch
 
-Model: opus · Lane: lanex-tool · After: Task 7, Task 8 · Needs: the owner there; every lane of every repo
+Model: opus · Lane: lanex-design · After: Task 7, Task 8 · Needs: the owner there; every lane of every repo
 stopped or closed (his moment); the adopting project's own lane for its side
 
 - [ ] **Step 1:** The adopting project's side, as a block for a session there (this repo holds no value of it):
@@ -303,7 +303,7 @@ stopped or closed (his moment); the adopting project's own lane for its side
 
 ### Task 10: `queue`, `hold`, `unhold` and the reasons
 
-Model: sonnet · Lane: lanex-tool · After: Task 9 · Needs: nothing
+Model: sonnet · Lane: lanex-design · After: Task 9 · Needs: nothing
 
 **Files:** Create `internal/queue/{queue,reason}.go`, `reason_test.go`, `tests/queue_test.sh`
 
@@ -319,7 +319,7 @@ Model: sonnet · Lane: lanex-tool · After: Task 9 · Needs: nothing
 
 ### Task 11: `start` and `finish`
 
-Model: opus · Lane: lanex-tool · After: Task 10 · Needs: nothing
+Model: opus · Lane: lanex-design · After: Task 10 · Needs: nothing
 
 **Files:** Create `internal/lanes/{start,finish,message}.go`, `tests/life_test.sh`,
 `template/.lanex/{first-message,prolog,epilog}`
@@ -363,7 +363,7 @@ Model: opus · Lane: lanex-ui · After: Task 10 · Needs: the owner for a look a
 
 ### Task 13: Lending, passing, reserving, the owner as a thing
 
-Model: opus · Lane: lanex-tool · After: Task 11 · Needs: nothing
+Model: opus · Lane: lanex-design · After: Task 11 · Needs: nothing
 
 **Files:** Create `internal/lanes/{lend,reserve}.go`, `tests/lend_test.sh`
 
@@ -379,7 +379,7 @@ Model: opus · Lane: lanex-tool · After: Task 11 · Needs: nothing
 
 ### Task 14: The budget and the report
 
-Model: sonnet · Lane: lanex-tool · After: Task 11 · Needs: nothing
+Model: sonnet · Lane: lanex-design · After: Task 11 · Needs: nothing
 
 **Files:** Create `internal/queue/budget.go`, `internal/view/report.go`, `tests/report_test.sh`; Modify
 `internal/hook/hook.go` (`turn-end`)
@@ -393,7 +393,7 @@ Model: sonnet · Lane: lanex-tool · After: Task 11 · Needs: nothing
 
 ### Task 15: `next` and the limits
 
-Model: sonnet · Lane: lanex-tool · After: Task 13 · Needs: nothing
+Model: sonnet · Lane: lanex-design · After: Task 13 · Needs: nothing
 
 **Files:** Create `internal/queue/{next,limits}.go`, `next_test.go`, `tests/next_test.sh`
 
@@ -412,7 +412,7 @@ Model: sonnet · Lane: lanex-tool · After: Task 13 · Needs: nothing
 
 ### Task 16: Plans as job specs
 
-Model: sonnet · Lane: lanex-tool · After: Task 15 · Needs: nothing
+Model: sonnet · Lane: lanex-design · After: Task 15 · Needs: nothing
 
 **Files:** Create `internal/queue/plan.go`, `plan_test.go`, `tests/plan_test.sh`; Modify `rules/models.md`
 (the lines `After:`, `Lane:`, `Budget:`, inside the limit), `template/`
@@ -425,7 +425,7 @@ Model: sonnet · Lane: lanex-tool · After: Task 15 · Needs: nothing
   changes nothing; `finish` in a lane with a next task sets `task_id=`, the model and the needs to that task's;
   a plan with no `Model:` on an open task: exit 2, naming the task
 - [ ] **Step 2 to 4:** fail, implement, pass, commit, merge. This plan itself must queue cleanly: `lanex plan
-  docs/superpowers/plans/2026-12-07-lanex-tool.md` lists `lanex-tool` and `lanex-ui`
+  docs/superpowers/plans/2026-12-07-lanex-tool.md` lists `lanex-design` and `lanex-ui`
 
 ### Task 17: The starter's trial
 
@@ -444,7 +444,7 @@ host
 
 ### Task 18: `tick`
 
-Model: opus · Lane: lanex-tool · After: Task 16, Task 17 · Needs: the owner's yes to turn it on; the adopting
+Model: opus · Lane: lanex-design · After: Task 16, Task 17 · Needs: the owner's yes to turn it on; the adopting
 project's lane for the timer
 
 **Files:** Create `internal/queue/tick.go`, `tests/tick_test.sh`, `template/lanex-tick.{service,timer}`
@@ -460,7 +460,7 @@ project's lane for the timer
 
 ### Task 19: Arrays
 
-Model: sonnet · Lane: lanex-tool · After: Task 15 · Needs: nothing
+Model: sonnet · Lane: lanex-design · After: Task 15 · Needs: nothing
 
 **Files:** Modify `internal/queue/queue.go`, `internal/view/board.go`; Create `tests/array_test.sh`
 
