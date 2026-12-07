@@ -4,7 +4,8 @@
 # Usage:
 #   lanex open <lane> --repo <path> [--task "<text>"] [--model <m>] [--needs "<text>"]
 #                                                               worktree <path>-<lane> on branch <lane>, state open (no session yet); prints its path
-#   lanex state [<lane>] running|waiting|stopped ["<note>"]     set the lane's state, note and time
+#   lanex state [<lane>] open|running|waiting|stopped ["<note>"]  set the lane's state, note and time (open with a
+#                              note: queued work, its condition in the note, no session yet)
 #   lanex show [<lane>]                                         the lane's values, claims, commits not on main, newest log
 #   lanex                                                       the board: every lane, then the free things
 #   lanex claim <thing> [--lane <lane>] [--for "<text>"]        claim one thing
@@ -231,12 +232,12 @@ existing_lane() { [ -f "$home/lanes/$1" ] || die 2 "unknown lane '$1'"; }
 cmd_state() {
   local lane='' st note=''
   case ${1:-} in
-    running | waiting | stopped) ;;
+    open | running | waiting | stopped) ;;
     *) [ $# -ge 1 ] && { lane=$1; shift; } ;;
   esac
   st=${1:-}
-  [ -n "$st" ] || die 2 'usage: lanex state [<lane>] running|waiting|stopped ["<note>"]'
-  case $st in running | waiting | stopped) ;; *) die 2 "bad state '$st'" ;; esac
+  [ -n "$st" ] || die 2 'usage: lanex state [<lane>] open|running|waiting|stopped ["<note>"]'
+  case $st in open | running | waiting | stopped) ;; *) die 2 "bad state '$st'" ;; esac
   [ $# -le 2 ] || die 2 "too many arguments"
   note=$(oneline "${2:-}")
   need_home

@@ -73,6 +73,10 @@ is 2 bash -c "cd '$repo' && '$lanex' state waiting x"
 "$lanex" | grep -Eq '^free: tool-x$' || miss "board: free line wrong"
 (cd "$wt" && "$lanex" state running) || miss "state from the folder failed"
 "$lanex" | grep -Eq '^pxe .* running ' || miss "state_from_folder: not running"
+# state_open_queued: a lane queued ahead of time keeps state open with its condition in the note
+"$lanex" state pxe open "after lane x" || miss "state open failed"
+"$lanex" | grep -Eq '^pxe .* open .*after lane x' || miss "state_open_queued: not shown as open with its note"
+"$lanex" state pxe running > /dev/null
 is 2 "$lanex" state pxe flying
 is 2 "$lanex" state nolane running
 
