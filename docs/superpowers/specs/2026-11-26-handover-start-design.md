@@ -3,7 +3,7 @@
 2026-11-26, worked out with the owner in a session on `host-a` (model fable). Status: approved by the owner on
 2026-11-26 (with its plan); moved here from the older rules repo on 2026-12-07, with neutral names (`host-a`: the
 main host, limited to four sessions then; `host-b`: a second host) and the last section, "Lined up with lanes",
-whose calls wait for the owner's yes.
+whose calls the owner approved on 2026-12-07.
 
 ## Why
 
@@ -151,8 +151,9 @@ plan says it cannot run is answered, and nothing is started. A live run for it b
 
 Written in the session that did the lanes plan's Task 6 (model fable), so `rules/handover.md` and this design say
 the same thing. Lanes (`rules/lanes.md`, `bin/lanex`) came after this design and change what a hand-over line
-holds and what "the place" is. **Every call here is the session's, not the owner's**: the owner says yes or
-changes them before the plan's Tasks 3 and 4 are carried out.
+holds and what "the place" is. The calls were the session's; **the owner approved all of them as is on
+2026-12-07** (each of the six points, then the rest together, one approve / edit / cancel question each; "The
+owner's answers" below).
 
 ### What does not change
 
@@ -239,3 +240,8 @@ My calls: all six points, the 560 and 1625 words, keeping the bullet out until t
   processes under the host's Remote Control service; whether archiving the starter takes them with it is not
   tested. A successor started by the old session is its child in claude.ai's list, so the old session archiving
   itself is the case to test first (Task 4)
+- **The six points of "What lanes change in the procedure", approved as is** (2026-12-07, in the session that
+  carried out the plan's Task 2; asked one at a time, each with approve as is / edit / cancel, the session's
+  wording as the first option): 1 the place, 2 claims, 3 what the next task needs, 4 the lane's state, 5 one writer,
+  6 a lane that ends. **And the rest, as one question, approved as is:** the 1625 and 560 words, the bullet kept
+  out until the day of the live runs, run 8, the order (Task 2, then Tasks 3 and 4 on one day)
