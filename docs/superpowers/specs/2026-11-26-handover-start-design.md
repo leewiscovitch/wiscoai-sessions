@@ -236,6 +236,10 @@ My calls: all six points, the 560 and 1625 words, keeping the bullet out until t
   (5) spending money or API credit, (6) starting the next session, as one approve / edit / cancel question.
   Everything inside its plan it does alone: tests, merges, deploys to hosts it holds, a host put back on `main`,
   releases, its log. While it waits: `lanex state <lane> waiting "<the question>"`
+- **Notifying the owner** (proposal approved as is, after row 9's own throwaway child showed its prompt buried
+  under row 9 in the list): a session that stops for him sends one push notification "<its title>: <the question>"
+  and sets its lane `waiting`; a helper session is titled after its parent ("<parent> › <what>"); a coordinator
+  asked "which one waits?" checks every session, grandchildren too
 - Seen the same night (lanes Task 9): sessions started by `create_session` from a coordinator are separate
   processes under the host's Remote Control service; whether archiving the starter takes them with it is not
   tested. A successor started by the old session is its child in claude.ai's list, so the old session archiving
