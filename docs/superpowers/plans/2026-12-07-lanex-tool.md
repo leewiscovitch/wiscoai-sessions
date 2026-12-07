@@ -95,24 +95,24 @@ Model: fable · Lane: lanex-design · Needs: nothing
 
 **Produces:** the three documents every later task builds to. No code.
 
-- [ ] **Step 1:** Read the session program's hooks documentation (not from memory). Into `hooks.md`: each event
+- [x] **Step 1:** Read the session program's hooks documentation (not from memory). Into `hooks.md`: each event
   the spec's table "The session reports itself" needs (a session starts, a tool is about to run and which tool
   is the question dialog, the owner sends a message, a turn ends, the session ends), its name, the fields of its
   input (the session's id, the folder, the question's text, the path of the transcript), what a hook's exit
   code and output do, and where the cost so far can be read (the event's input, the transcript, a status line's
   input). An event or field that does not exist is written down as missing, with what the spec says then
   (`lanex ask`, `lanex state`, `lanex spent`)
-- [ ] **Step 2:** `format.md` from the spec's "The board repo", "States", "Alive or not", "Lending": every file
+- [x] **Step 2:** `format.md` from the spec's "The board repo", "States", "Alive or not", "Lending": every file
   and key with its meaning and who writes it; `format` holds `1`; the write step in numbered steps; the commit
   subjects (`<verb> <lane> [<thing>]`) as a complete list, one per command that writes; the commit's author as
   `<lane>@<host>`; `refs/beats/<host>` and what its blob holds (`time=`, `boot=`, `lanes=` space-separated);
   `$LANEX_HOME`'s own files (`board/`, `remotes`, `repos`, `starter`, `pending`, `bin/`)
-- [ ] **Step 3:** `commands.md`: the nine old commands copied from `bin/lanex`'s head and messages (run each
+- [x] **Step 3:** `commands.md`: the nine old commands copied from `bin/lanex`'s head and messages (run each
   against a throw-away `LANEX_HOME` and copy what it prints); then every new command of the spec with its
   arguments, its output's exact form and its exit codes: `setup`, `queue`, `plan`, `hold`, `unhold`, `start`,
   `finish`, `ask`, `hook`, `beat`, `lend`, `return`, `pass`, `reserve`, `unreserve`, `spent`, `report`, `next`,
   `tick`, `ui`, `migrate`, `doctor`, `primary`, `thing add|rm`, the board's `--wide` and `--json` (its keys)
-- [ ] **Step 4:** `./test`; commit; merge; the log entry names what `hooks.md` found missing
+- [x] **Step 4:** `./test`; commit; merge; the log entry names what `hooks.md` found missing
 
 ### Task 2: The store
 
@@ -480,4 +480,41 @@ Model: sonnet · Lane: lanex-design · After: Task 15 · Needs: nothing
 
 ## Status notes
 
-(none yet)
+### Task 1 (2026-12-07, fable): the contract, merged
+
+`docs/lanex/format.md`, `commands.md`, `hooks.md`. The hooks documentation was read whole (the hooks page and the
+status line's), not recalled. What later tasks must know; each is this task's call unless the spec says it:
+
+- **Where the spec disagrees with itself, the contract decides.** A reason reads `needs host-a: held by two` and
+  `needs host-a: reserved for one from 18:00` (the spec's board example; its "States" text has brackets). The
+  spec's example board lists a `lost` lane after the queued ones, against its own order line: the order line
+  stands. Tasks 4, 10 and 13: the test strings follow `commands.md`
+- **Task 5, events** (`hooks.md`): `CwdChanged` also calls `hook start` (a session started above its lane and
+  told to `cd` there has no lane at `SessionStart`); the dialog's answer is `PostToolUse` / `PostToolUseFailure`
+  on `AskUserQuestion`, not `UserPromptSubmit`, both call `hook prompt`; `StopFailure` calls `turn-end`;
+  `SessionEnd` with reason `clear` writes nothing; `SessionEnd` has 1.5 s unless the hook's `timeout` raises it
+  (the settings give 5). The lane is found by `session=` first, then by the input's `cwd`. An input with
+  `agent_id` (a subagent) is ignored but for `ask`
+- **Task 5, to try and write into `hooks.md`:** the session's process id is not documented (the hook's parent,
+  else the nearest ancestor that is the session program, else no `pid=`); whether `agent_id` is absent in the
+  main session; whether a dismissed dialog fires `PostToolUseFailure`; whether `idle_prompt` fires after an
+  interrupt (no event does: the lane reads `running` until the next one)
+- **Task 14, the cost:** no hook's input has it. The status line's input has `cost.total_cost_usd` at list
+  price. The contract is `lanex spent`; `lanex hook status` (the status line's command, keeps the cost in
+  `$LANEX_HOME/cost/<session id>`, passes its input on to the owner's own status line) is the stand-in to try.
+  Not known: whether a status line runs in a session without a terminal. Task 14's test "a cost in its input"
+  becomes "a cost in the session's cost file"
+- **Added to the spec's list, small:** `lanex limit [<key> [<value>]]` (the spec has the file and no command;
+  Tasks 10 and 15 need to set limits); `queue --where <host>` (the spec has `where=` and no way to set it);
+  `close --gone` (a lane of a dead host: the record only); the key `started=` (the two minutes of "never
+  started" need a time that the hooks' `start` removes); `$LANEX_HOME/lock` (two sessions of one host share the
+  clone), `messages/<lane>`, `cost/`
+- **`start` is one commit for the lane and its claims** (not a commit, then claims): a start that then fails
+  writes `start-failed <lane>`, which releases them and holds the lane
+- **Journal subjects** are `<verb> <lane|-> [<object>]`; the list in `format.md` is complete. Hooks write
+  `hook-<event> <lane>`
+- **Task 3:** `show` prints the record (no `worktree=`, `branch=` in it) and then works those two out, so its
+  output keeps them; `repo=` there is a name. `state`'s usage line names `<state>` (the script's named four).
+  `merge` and `close` on a host that is not the lane's are refused
+- **Not used, the owner's to add later:** the notification `permission_prompt` (a session waiting on a
+  permission prompt could read `waiting`; clearing it needs a hook on every tool's result)

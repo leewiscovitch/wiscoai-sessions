@@ -1,0 +1,542 @@
+# `lanex`: the commands
+
+Part of the contract (with `format.md` and `hooks.md`): every command, its arguments, what it prints and how it
+exits. An implementation of `lanex` behaves exactly so; the shell tests check it. A change to a command changes
+this document in the same commit. In the examples `$` is the prompt; names are neutral (`host-a`, `pool1`, lanes
+`one` and `two`).
+
+## For every command
+
+- **Exit codes:** 0 done; 1 refused (held, none free, not held, not ready, dirty, unmerged, a conflict, a failed
+  check); 2 usage, or an unknown name; 3 its own state failed (the board out of reach for a write, git failed, a
+  file that cannot be read)
+- **Output:** what a command is asked for goes to stdout; every message goes to stderr as one line starting
+  `lanex: `. The one exception, kept from the script: the holder's line of a refused `claim` goes to stdout
+  without the prefix
+- **The lane a command means,** when not given: `$LANEX_LANE`, else the lane whose worktree on this host holds
+  the current folder, else exit 2 with `lanex: which lane? --lane <name>`. It never guesses. The owner's lane is
+  `owner`; every caller is trusted
+- **Names** match `^[a-z0-9][a-z0-9-]*$`; another is exit 2 with `lanex: bad <lane|thing|pool|slug> name
+  '<name>'`. A text's newlines and tabs become spaces
+- **Unknown:** `lanex: unknown command '<x>'`, `lanex: unknown option <x>`, `lanex: unknown lane '<x>'`,
+  `lanex: unknown thing '<x>'`, `lanex: unknown pool '<x>'`; each exit 2. A missing argument prints the command's
+  usage line, `lanex: usage: lanex ...`, exit 2
+- **A write** follows `format.md`'s write step. The primary out of reach: exit 3,
+  `lanex: the board's primary <name> is not reachable; nothing written`. A read then prints
+  `board as of <time>: primary not reachable` as its first line and goes on
+- **No board on this host:** exit 3, `lanex: no board in <LANEX_HOME>; run lanex setup`
+- **The environment,** read by every command: `LANEX_HOME` (the host's folder), `LANEX_LANE` (the calling
+  lane), `LANEX_HOST` (the host's name), `LANEX_BOOT_ID` (the boot id), `LANEX_NOW` (the clock, RFC 3339),
+  `LANEX_RELEASE_URL` (where the launcher fetches), `COLUMNS` (the width, when there is no terminal to ask)
+- `lanex --version` prints `lanex <version>`; `lanex --help` and `lanex help` print one usage line per command
+
+## The nine old commands
+
+Their arguments, messages and exit codes are the bash script's (`bin/lanex`, later `bin/lanex-bash`), copied
+here from its text and from a run of each. What differs on the git store is marked **new**.
+
+### `lanex claim <thing> [--lane <lane>] [--for "<text>"]`, `lanex claim --any <pool> [...]`
+
+Claims one thing for the lane; with `--any`, the first free thing of the pool in the order of `things`, and
+prints its name.
+
+```
+$ lanex claim --any pool1 --lane one --for "the install"
+host-a
+$ lanex claim host-a --lane two
+host-a is held by one since 2026-12-07T21:32:26Z for the install
+```
+
+| Case | Exit | Prints |
+|---|---|---|
+| claimed | 0 | nothing; with `--any`, the thing's name |
+| held | 1 | stdout: `<thing> is held by <lane> since <since> for <for or ->` |
+| the pool has no free thing | 1 | `lanex: no free thing in pool <pool>` |
+| both a thing and `--any` | 2 | `lanex: a thing or --any <pool>, not both` |
+| two things | 2 | `lanex: one thing at a time` |
+| `--lane`, `--for`, `--any` without a value | 2 | `lanex: --lane needs a name`, `--for needs a text`, `--any needs a pool` |
+
+**New:** inside a running reservation for another lane: exit 1, `<thing> is reserved for <x> until <until or
+-> (<id>)` on stdout. Claimed while a reservation is still to start: exit 0, and on stderr `lanex: <thing> is
+reserved for <x> from <from>`. `--any` skips a thing reserved for another. A claim that lost the push to another
+host's claim reads the board again and answers as "held".
+
+### `lanex release <thing>`
+
+Frees a claim, from any lane. Prints nothing. Not held: exit 1, `lanex: <thing> was not held`. **New:** a lent
+thing is returned to its lender (`return`, below).
+
+### `lanex list`
+
+One line per thing in the order of `things`, the names padded to the longest:
+
+```
+host-a  one  2026-12-07T21:32:26Z  the install
+host-b  free
+camera  free
+```
+
+`<thing>  <lane>  <since>  <for or ->`, or `<thing>  free`. **New:** a lent thing's line ends
+`  (lent by <lender>)`; a free thing with a reservation ends `  (reserved for <x> from <from>)`.
+
+### `lanex open <lane> --repo <path|name> [--task "<text>"] [--model <m>] [--needs "<text>"]`
+
+Makes the worktree `<repo's path>-<lane>` on a new branch `<lane>` from `main`, the lane's record (`queued`, not
+held, note `no session yet`, `host=` this host), runs the repo's `.lanex/open <worktree>` when it is there, and
+prints the worktree's path.
+
+| Case | Exit | Prints |
+|---|---|---|
+| made | 0 | the worktree's path |
+| the lane exists | 1 | `lanex: lane <lane> exists` |
+| the branch exists | 1 | `lanex: branch <lane> exists` |
+| the folder exists | 1 | `lanex: <worktree> exists` |
+| not a main checkout | 2 | `lanex: <path> is not a git repo's main checkout` |
+| git or `.lanex/open` failed | 3 | `lanex: git worktree add failed`, `lanex: .lanex/open failed in <worktree>` |
+
+**New:** `--repo` takes a name of `$LANEX_HOME/repos` or a path; a path's last part becomes the name and the
+map gets its line when new (a name that already maps to another path: exit 1, `lanex: repo name <name> is
+<other path> here`). The state was `open`; it is `queued`.
+
+### `lanex state [<lane>] <state> ["<note>"]`
+
+Sets the lane's state, note and time. Prints nothing. The states: `queued`, `running`, `waiting`, `idle`,
+`paused`, `stopped`, `lost`, `done`, and `open` (stored as `queued`). A session sets `stopped`, `waiting` and
+`running` itself; the others are there for mending. A first argument that is a state's name is the state, not a
+lane.
+
+| Case | Exit | Prints |
+|---|---|---|
+| no state | 2 | `lanex: usage: lanex state [<lane>] <state> ["<note>"]` (**new** text: the script named four states) |
+| not a state | 2 | `lanex: bad state '<x>'` |
+| more than a note | 2 | `lanex: too many arguments` |
+
+**New:** `stopped`, run on the lane's host, first pushes the lane's branch to `origin` and stores `pushed=`; a
+push that fails is a warning (`lanex: warning: <lane> not pushed`) and the state is still set. `waiting` with a
+note stores the note as `question=` too.
+
+### `lanex show [<lane>]`
+
+```
+repo=repo
+task=Task 1: try it
+model=opus
+needs=any pool1
+state=running
+note=Task 1
+since=2026-12-07T21:32:27Z
+session=abc123
+host=host-a
+worktree=/home/user/repo-one
+branch=one
+claims:
+host-a is held by one since 2026-12-07T21:32:26Z for the install
+commits not on main:
+1a2b3c4 the commit's subject
+newest log entry:
+/home/user/repo-one/docs/log/2026-12-07-2132-one-my-slug.md
+```
+
+The record's keys as `format.md` orders them; then **new** worked-out lines: `worktree=` (`-` when this host has
+not the repo), `branch=`, for a queued lane `reason=`, for a lane with a session `alive=` (`yes`, `lost`,
+`silent since <time>`); then the three sections as the script prints them (`newest log entry:` followed by the
+path or `-`; the last two are empty on a host without the worktree). The script's `repo=` held a path.
+
+### `lanex merge [<lane>]` (also `--lane <lane>`)
+
+Rebases the lane onto `origin/main` (no `origin`: `main`), runs its `.lanex/check`, pushes it to `main`,
+fast-forwards the main checkout. Writes nothing on the board. Every message is on stderr.
+
+| Case | Exit | Prints |
+|---|---|---|
+| merged | 0 | `lanex: <lane> merged into main and pushed; once the lane is done: cd <repo> && lanex close <lane>` (without ` and pushed` when there is no `origin`) |
+| nothing to merge | 0 | `lanex: nothing to merge, <lane> is on <base>; the main checkout is at it` |
+| the lane is dirty | 1 | `lanex: the lane is dirty, commit or remove first:` and its files, one per line |
+| the worktree is off its branch | 1 | `lanex: <worktree> is not on branch <lane>` |
+| the main checkout is not on `main` | 1 | `lanex: the main checkout <repo> is on '<branch or a detached HEAD>', not main` |
+| the main checkout is dirty | 1 | `lanex: the main checkout <repo> is dirty:` and its files |
+| `main` has commits `origin` lacks | 1 | `lanex: main in <repo> has unpushed commits; push or drop them first` |
+| the rebase conflicts | 1 | `lanex: the rebase onto <base> conflicts, nothing changed; in:` and the files; the rebase is aborted |
+| the check fails | 1 | `lanex: .lanex/check failed, nothing merged` |
+| the push is refused | 1 | `lanex: the push of <lane> to main was refused (main moved?); run lanex merge again` |
+| git failed | 3 | `lanex: git fetch failed`, `lanex: the main checkout could not fast-forward to <x>`, `lanex: lane <lane>: its worktree <path> is missing`, `lanex: the rebase was aborted but the lane is not at <commit>: look at <worktree>` |
+
+**New:** on a host that is not the lane's (`host=`): exit 1, `lanex: lane <lane> is on <host>`.
+
+### `lanex close [<lane>]` (also `--lane <lane>`)
+
+Removes the worktree, the branch (on `origin` too) and the lane. Prints nothing. Run from outside the worktree.
+Refused, every reason on its own line after `lanex: lane <lane> not closed:`, exit 1:
+
+```
+claim held: <thing> (lanex release <thing>)
+dirty: <file>, <file>
+elsewhere: <worktree> is not on branch <lane> (git -C <worktree> switch <lane>)
+unfinished: a <rebase|MERGE_HEAD> stopped in <worktree>
+ignored files that close would delete: <file>, <file>
+unmerged: <n> commit(s) of <lane> not on main (lanex merge <lane>)
+pushed: <n> commit(s) of origin/<lane> not on main
+```
+
+Ignored files matching a line of the main checkout's `.lanex/disposable` (globs) are removed with the worktree.
+From inside the worktree: exit 1, `lanex: run close from outside <worktree>`. git failed: exit 3.
+
+**New:** the record is not deleted but moved to `closed/<date>-<lane>` with `ended=`, `held=`, `time=`. On a
+host that is not the lane's: exit 1, `lanex: lane <lane> is on <host>`; with `--gone` (the host is dead, the
+owner's word) only the record is moved and the claims' check is kept.
+
+### `lanex log <slug> [--lane <lane>]`
+
+Prints `<worktree>/docs/log/<UTC date>-<HHMM>-<lane>-<slug>.md` and makes the folder. A slug starting with
+`<lane>-` loses it. Two slugs: exit 2, `lanex: one slug`. Writes nothing on the board.
+
+## The board
+
+### `lanex`, `lanex --wide`, `lanex --json`
+
+```
+LANE     STATE    AGE  MODEL   HOLDS   WHAT
+pxe      running  2h   opus    host-b  Task 4: installs end to end
+layout   waiting  12m  sonnet  -       ? wipe host-c?
+old      lost     3h   opus    host-a  host-a silent since 14:02
+console  queued   1h   fable   -       (needs host-d: held by owner) serial over the wire
+docs     queued   5m   sonnet  -       (held) plan docs, Task 2
+owner    held     1d   -       host-d  trying the panel keys
+
+questions: layout (12m): wipe host-c?
+free: host-e, camera     reserved: host-d for console from 18:00
+```
+
+- **Columns,** two spaces apart, each as wide as its longest value: `LANE` (at most 16), `STATE`, `AGE`,
+  `MODEL`, `HOLDS` (the lane's things joined by `,`, at most 24), `WHAT` (what is left of the width, never less
+  than 10). A value over its width is cut and ends in `…`, never inside a character. An empty value is `-`
+- **The width:** the terminal's; without a terminal `$COLUMNS`, else 80. Every lane is one line at any width
+- **AGE,** from `since=`: `45s`, `12m`, `2h`, `1d` (rounded down; never negative: a time ahead of the clock is
+  `0s`)
+- **WHAT:** `waiting`: `? <question>`; `queued`: `(<reason>) <task>`; `lost`: the note; a lane whose host is
+  silent: `<host> silent since <HH:MM>`; `paused`: the note; else the note, or the task when there is none
+- **The reasons,** the first that holds: `held`; `after <x>`; `needs <thing>: held by <lane>`; `needs <thing>:
+  reserved for <x> from <HH:MM>`; `no slot on <host>` (or `no slot in <repo>`); `budget (day)`; `ready`; for a
+  lane that needs `owner`: `ready (the owner starts it)`
+- **The order:** `running`, `waiting`, `idle`, `paused`, `stopped`, `lost`, `queued` (in start order, `next`'s),
+  `done`; inside a state the oldest first. Then, as the script does, one row for each lane name that holds a
+  claim and has no record (the owner's): state `held`, the claim's age, model `-`, WHAT the claim's `for`
+- **An array** is one row: its name, the state of the furthest-behind part, WHAT `<n>/<m> done` and the other
+  states counted (`2 running, 1 queued`)
+- **Below,** after an empty line: `questions: <lane> (<age>): <question>` for every open question, the oldest
+  first, joined by `; ` (the line is left out when there is none); `free: <things joined by ", ">` (or `-`),
+  and on the same line after five spaces `reserved: <thing> for <x> from <HH:MM>` for every reservation, joined
+  by `; ` (left out when there is none). Times here are the reader's local time
+- `--wide` cuts nothing and uses no width
+- `--json` prints one object:
+
+```
+{"format": 1, "as_of": "<time>", "stale": false, "primary": "<remote>", "host": "<this host>",
+ "lanes": [{"lane", "state", "reason", "since", "age_s", "repo", "task", "model", "needs", "note",
+            "holds": ["<thing>"], "host", "session", "alive", "question", "asked", "plan", "task_id",
+            "after": ["<x>"], "hold": false, "priority": 0, "budget", "spent", "where", "array", "pushed"}],
+ "things": [{"thing", "pools": ["<pool>"], "lane", "for", "since", "host", "lender", "until"}],
+ "reservations": [{"id", "thing", "for", "from", "until", "why"}],
+ "questions": [{"lane", "question", "asked"}],
+ "beats": [{"host", "time", "boot", "lanes": ["<lane>"], "fresh": true}],
+ "limits": {"<key>": "<value>"}}
+```
+
+  Every key is always there; a value that is not set is `""` (texts, times, amounts: amounts are strings as
+  stored), `[]`, `false` or `0`. `reason` is the reason's text for a queued lane, else `""`. `alive` is `yes`,
+  `lost`, `silent` or `""` (no session). The lanes are in the board's order, the things in the order of `things`.
+
+## Setting up
+
+### `lanex setup --remote <name> <URL> [--primary]`
+
+Adds the line to `$LANEX_HOME/remotes` (the same name again replaces its URL) and clones the board from it when
+this host has none. An empty remote, with `--primary`: the board is made there (`format` holding `1`, `primary`
+the name, an empty `things`), subject `setup -`. Prints `lanex: board at <LANEX_HOME>/board, primary <name>`.
+
+| Case | Exit |
+|---|---|
+| done, also when nothing was left to do | 0 |
+| an empty remote without `--primary`; `--primary` on a board whose `primary` names another remote (`lanex: the primary is <x>; change it with lanex primary`) | 1 |
+| the remote cannot be reached | 3 |
+
+### `lanex thing add <thing> [<pool>...]`, `lanex thing rm <thing>`
+
+`add` appends the line to `things`; for a thing that is there it replaces the pools. `rm` removes the line;
+refused (exit 1) while the thing is claimed or reserved: `lanex: <thing> is held by <lane>`, `lanex: <thing> is
+reserved (<id>)`. Both print nothing.
+
+### `lanex limit [<key> [<value>]]`
+
+Without arguments prints `limits` as stored; with a key, its value (nothing when unset); with a value, sets it
+(an empty value `""` removes it). The keys and their values are `format.md`'s; another key or a value of the
+wrong kind is exit 2, `lanex: bad limit '<key>=<value>'`.
+
+### `lanex primary <name>`
+
+The owner's command. Rewrites `primary` in one commit and pushes it **to the remote named**, which becomes the
+primary. Prints `lanex: the primary is now <name>`. A name not in `remotes`: exit 2. The new primary lacks
+commits this host has seen on the old one: they are pushed with it (this host's copy is the newest it knows).
+The new primary cannot be reached: exit 3, nothing changed.
+
+A host follows by itself: when its primary does not answer and another remote's `primary` names that remote in a
+commit newer than the host's copy, that remote is the primary from then on.
+
+### `lanex doctor`
+
+Compares the remotes. Prints one line per remote (`<name>  <commit>  <the commit's time>  primary|behind
+<n>|ahead <n>|apart|not reachable`), then:
+
+- all the same, or others only behind: they are pushed up to date; exit 0
+- a remote has commits the primary lacks, in other files than the primary changed since they parted: merged in
+  one commit (`doctor -`) and pushed to all; `lanex: merged <n> commit(s) from <remote>`; exit 0
+- the same file changed on both sides: nothing is changed; for each, `lanex: <file> differs: <primary> has
+  <lane> since <since>, <remote> has <lane> since <since>` (for a claim; for any other file the two commits);
+  exit 1. The owner mends by hand (`format.md`)
+
+It also says: a `$LANEX_HOME/repos` path that is missing, lines of `pending` and their age, a board `format`
+newer than this binary. Each is a line `lanex: ...` and makes the exit 1.
+
+### `lanex migrate [--from <folder>]`
+
+Once, on the main host, with no lane running. Reads the script's files (`things`, `claims/`, `lanes/` in
+`--from`, by default `$LANEX_HOME`) into the board: the things as they are; each claim with `host=` this host;
+each lane with `repo=` as the path's last part (the path into `repos`), `open` as `queued`, `worktree=` and
+`branch=` dropped, `host=` this host. One commit, `migrate -`. Prints `lanex: migrated <n> thing(s), <n>
+claim(s), <n> lane(s)`. The board already has a lane, a claim or a thing: exit 1, `lanex: the board is not
+empty; nothing migrated`. A lane whose `worktree=` is not `<repo>-<lane>`: exit 1, naming it. The old files are
+left as they are.
+
+## A lane's life
+
+### `lanex queue <lane> --repo <name|path> --task "<text>" [--model <m>] [--needs "<text>"] [--after <x>,...] [--budget <usd>] [--priority <n>] [--where <host>] [--each <pool>|<a>,<b>,...]`
+
+Makes the record only: `queued`, `hold=1`, no worktree. Prints nothing. `--after` takes lanes and plan tasks
+(`<plan's slug>#<n>`); an unknown lane there is exit 2. The lane exists: exit 1, `lanex: lane <lane> exists`.
+
+`--each` makes an array: one lane `<lane>-<thing>` per thing of the pool (or per name given), each with
+`needs=<thing>` and `array=<lane>`, in one commit. `hold`, `unhold` and `show` take the array's name for all its
+parts (`show <array>` prints one line per part: `<lane>  <state>  <age>  <holds>`).
+
+### `lanex plan <file> [--repo <name|path>]`
+
+Reads a plan (below, "A plan's lines") from the current repo and queues one held lane per `Lane:` name, by
+default one lane named by the plan's slug (the file's name without its date and `.md`). Each lane's `plan=`,
+`task_id=`, `task=` (`Task <n>: <title>`), `model=`, `needs=`, `budget=`, `after=` are those of its first task
+that is not ticked. Prints one line per lane: `<lane>  queued  Task <n>: <title>`. A lane of the plan that
+exists is left as it is, so a second run changes nothing. An open task without `Model:`: exit 2, `lanex: <file>:
+Task <n> has no Model: line`. A plan with nothing open: exit 0, `lanex: <file>: every task is ticked`.
+
+### `lanex hold <lane>|--plan <file>`, `lanex unhold <lane>|--plan <file>`
+
+Sets or clears `hold=` on a queued lane, an array's parts, or every lane of a plan. Prints nothing. A lane that
+is not `queued`: exit 1, `lanex: <lane> is <state>, not queued`.
+
+### `lanex start <lane> [--print] [--force]`
+
+Starts a queued lane on this host. In order:
+
+1. **Refused unless its reason is `ready`:** exit 1, `lanex: <lane> not started: <reason>`. A lane that needs
+   `owner` is `ready (the owner starts it)` and starts like any other here (only `tick` leaves it alone).
+   `--force` (the owner's) skips `held`, `after`, `no slot` and `budget`, never a thing that is held or reserved.
+   This host has not the repo, or `where=` names another: exit 1, `lanex: <lane> cannot start on <host>: <why>`
+2. **One commit** (`start <lane>`): `host=` this host, `started=` now, `running`, note `starting`, `hold=`
+   cleared, and the claim of every thing in `needs=` (`any <pool>` becomes the pool's first free thing; `needs=`
+   itself is kept). Another host's `start` got there first: exit 1, `lanex: <lane> is starting on <host>`
+3. The worktree: used as it is when there; else made from `origin/<lane>` when that exists, else from `main` as
+   `open` does, with `.lanex/open`
+4. The repo's `.lanex/prolog <worktree> <thing>...`, when it is there and executable
+5. The first message, written to `$LANEX_HOME/messages/<lane>` from the repo's `.lanex/first-message`, else the
+   built-in one. In the template `{lane}`, `{worktree}`, `{repo}`, `{task}`, `{model}`, `{things}`, `{plan}`,
+   `{task_id}` are replaced by the lane's values
+6. The starter: `$LANEX_HOME/starter`'s command, run with the lane, the worktree, the model and the message's
+   file. With `--print`, or with no starter: nothing is started
+
+Prints, on stdout, three lines: `worktree=<path>`, `model=<model>`, `message=<file>`.
+
+Steps 3 to 6 failing: one commit (`start-failed <lane>`) releases that start's claims and puts the lane back to
+`queued` with `hold=1` and the note `start failed: <why>`; exit 3. The lane counts as started when the hooks'
+`start` has reported; one with no session two minutes after `started=` reads `lost`, `never started`.
+
+### `lanex finish [<lane>] [--stop "<note>"]`
+
+Ends the lane's task, on its host. In order:
+
+1. `merge` as above; when the push was refused because `main` moved, it is run again by itself (at most 5
+   times). Any other refusal of `merge` is `finish`'s, with its message and exit; nothing else is done
+2. The repo's `.lanex/epilog <worktree> <thing>...`, when there. It fails: exit 1, `lanex: .lanex/epilog failed;
+   <lane> is merged, its claims are kept`
+3. **One commit** (`finish <lane>`): the lane's claims are released (a lent one goes back to its lender, as
+   `return`), and the state is `done`; or, for a plan's lane with a next task (the plan read from `main` as just
+   merged), `queued` with that task's `task_id=`, `task=`, `model=`, `needs=`, `budget=`, `after=`, the hold as
+   it was
+
+Prints `lanex: <lane> finished: done` or `lanex: <lane> finished: queued for Task <n>`.
+
+`--stop "<note>"`: no merge and no epilog; the worktree must be clean (else exit 1, as `merge` says it); the
+branch is pushed to `origin` (`pushed=`), the claims are released, the state is `stopped` with the note (commit
+`finish <lane> stopped`). Prints `lanex: <lane> stopped, pushed at <commit>`.
+
+### Tidying (no command)
+
+Every writing `lanex`, on its own host and from outside the worktrees concerned, first:
+
+- closes each `done` lane of this host with `close`'s checks (`close <lane>`); one that fails a check stays
+  `done` with the reason as its note
+- removes the worktree of a lane whose `host=` is now another host, when it is clean and its branch is on
+  `origin`; else `lanex: <worktree> is left: <why>` on stderr
+- runs the beat's check for this host (`lost <lane>`)
+- removes reservations whose `until=` is past
+
+None of these changes the command's exit code.
+
+## Reporting
+
+### `lanex ask "<question>" [--lane <lane>]`
+
+For a question asked without the dialog. Sets `waiting`, `question=`, `asked=`. Prints nothing. Without a text:
+exit 2.
+
+### `lanex hook start|ask|prompt|turn-end|end`
+
+Called by the session program's hooks (`hooks.md`) with the event's JSON on stdin. **Always exits 0 and prints
+nothing** (the one exception: `turn-end` at the budget), within 2 seconds, whatever happens: no lane, no board,
+no network, bad input. A write it could not send goes to `$LANEX_HOME/pending`. It writes only on a change.
+
+| Event | Effect on the lane found |
+|---|---|
+| `start` | the lane's `session=` is not this session: `session=`, `host=`, `boot=`, `pid=` set, `started=` removed, state `running` (from `queued`, `stopped`, `lost`, `idle` or `running`; `waiting` and `paused` keep their state and get the session). Else nothing |
+| `ask` | `waiting`, `question=` the dialog's questions joined by ` / `, `asked=` now |
+| `prompt` | `waiting` or `idle` becomes `running`; `question=`, `asked=` removed. Other states: nothing |
+| `turn-end` | `running` becomes `idle`. `spent=` is set from the cost kept for the session (`hooks.md`) when it differs from the stored one by 0.50 or more. `spent` at or over `budget`, and no question open: `waiting` with `question=budget of <budget> reached: go on?`, and the answer of `hooks.md` "At the budget" on stdout |
+| `end` | the input's `reason` is `clear`: nothing. Else any state but `stopped`, `done`, `queued` becomes `stopped` with `note=session ended` |
+
+A lane found only by its folder, whose `session=` is another live session's, is left alone by all but `start`.
+
+### `lanex spent <lane> <usd>`
+
+Sets `spent=`. Prints nothing. Not an amount: exit 2.
+
+### `lanex beat`
+
+This host's check (`format.md`, "The beat"): writes `lost` for each of its lanes found gone, then pushes
+`refs/beats/<host>`. Prints nothing. The primary out of reach: exit 3 (the timer's next run tries again).
+
+### `lanex report [--day <date>|--since <date>] [--json]`
+
+From `closed/`, the live lanes and the journal; by default today (UTC). One line per lane that was alive in the
+window, then the totals:
+
+```
+LANE    MODEL   RUNNING  WAITING  HELD            SPENT  END
+pxe     opus    3h12m    25m      host-b 3h40m    6.40   done
+layout  sonnet  40m      1h05m    -               0.90   -
+
+2026-12-07   opus 6.40   sonnet 0.90   total 7.30
+```
+
+`RUNNING` and `WAITING` are the time in those states, `HELD` each thing with the time it was held, `END` the
+last state of a closed lane or `-`. With `--since`, one totals line per day.
+
+## Things changing hands
+
+### `lanex lend <thing> --to <lane> [--until <time>]`
+
+By the holder's lane (or the owner, with `--lane`). One commit: the claim becomes `lane=<borrower>`,
+`lender=<holder>`, `since=` now, `until=`; the lender becomes `paused` with the note `lent <thing> to <lane>`.
+Prints nothing. Not held by the caller: exit 1, the holder's line as `claim` prints it. Already lent: exit 1,
+`lanex: <thing> is lent by <lender>; return it first`. `--until` takes a time (RFC 3339) or `HH:MM` (the next
+one, local time).
+
+### `lanex return <thing>`
+
+By the borrower (or anyone, as `release`). Runs the lender's repo's `.lanex/epilog <worktree> <thing>` when
+there, then one commit: the claim is the lender's again (`lender=`, `until=` removed, `since=` now), and the
+lender becomes `idle` when its session is alive, else `queued` (not held). Prints nothing. Not lent: exit 1,
+`lanex: <thing> is not lent`. An `until=` that is past shows on the board as `overdue` in the borrower's WHAT;
+nothing is taken back.
+
+### `lanex pass <thing> --to <lane>`
+
+The claim changes hands for good: `lane=<the other>`, `since=` now, one commit. Prints nothing. Refusals as
+`lend`.
+
+### `lanex reserve <thing> --for <lane|owner> [--from <time>] [--until <time>] [--why "<text>"]`, `lanex unreserve <id>`
+
+`reserve` prints the new id (`r3`). While the reservation runs (from `from=`, or at once, to `until=`, or
+`unreserve`) only its lane can claim the thing. A reservation that overlaps another of the same thing for
+someone else: exit 1, `lanex: <thing> is reserved for <x> from <from> (<id>)`. A thing that is held can be
+reserved: the holder keeps it and the board says `overdue` once the reservation has started. `unreserve` of an
+unknown id: exit 2.
+
+## The dispatcher
+
+### `lanex next [--json]`
+
+Every queued lane with its reason; first the ready ones in start order:
+
+```
+READY
+docs      sonnet  nothing  host-a,host-b   /home/user/.local/state/lanex/messages/docs
+console   fable   host-d   host-a          -
+
+THE OWNER STARTS
+panel     opus    owner    host-a
+
+WAITING
+pxe-2     (after pxe)
+fw        (needs host-c: held by old)
+later     (held)
+```
+
+`READY`: the lane, its model, the things it would claim, the hosts that could start it (they have the repo, a
+free slot, `where=` is empty or names them: known for this host; for others taken from their beat and the
+limits), and its first message's file when one was written (`-` else). A section with no lane is left out;
+nothing queued prints nothing. Start order: `priority=` higher first, then the longest queued; with
+`order=cheapest`, at equal priority `sonnet` before `opus` before `fable` before any other model. A lane that
+cannot start never holds back one behind it; a thing reserved for a lane that is not ready is given to nobody
+else inside `reserve_guard` of the reservation's start. `--json`: `{"ready": [{"lane", "model", "things": [],
+"hosts": [], "message"}], "owner": [the same], "waiting": [{"lane", "reason"}]}`.
+
+### `lanex tick`
+
+For a timer on a host. When `tick.<host>` is not `on`: nothing, exit 0. Else the tidying, then `start` for each
+lane of `next`'s `READY` that can start on this host, in order, until none is left. Never: a held lane, a lane
+that needs `owner`, anything while the primary is out of reach (exit 3). Prints one line per start: `lanex:
+started <lane>`.
+
+### The starter
+
+`$LANEX_HOME/starter` holds one command line; `start` runs it with four more arguments (the lane, the worktree,
+the model, the first message's file) and waits at most 60 seconds for it to exit 0. What the command can be is
+found by the plan's trial task and written here then.
+
+## `lanex ui`
+
+The board, live, in a terminal (it reads every 5 seconds): the lanes, the things, the questions. Keys on the
+line under the cursor: enter `show`, `h` hold, `u` unhold, `s` start, `r` release, `l` lend, `t` return, `v`
+reserve, `q` leave. Each shows the plain `lanex` command it would run and runs exactly that command, as a
+process, after `y`. Nothing can be done only here. Without a terminal: exit 2.
+
+## A plan's lines
+
+`plan` and `finish` read a plan's tasks so:
+
+```
+### Task 3: <title>
+Model: opus · Needs: any pool1 · After: Task 1 · Lane: pxe · Budget: 10
+- [ ] **Step 1:** ...
+```
+
+- A task starts at a heading `### Task <n>: <title>` and ends at the next heading of that or a higher level
+- `Model:`, `Needs:`, `After:`, `Lane:`, `Budget:` each on a line of its own or joined by ` · `; a value ends at
+  the ` · ` or the line's end, and at an opening bracket (the reason in brackets is not part of the value)
+- `After:` names tasks (`Task 1, Task 4`); by default the task before it in the same lane. `Lane:` by default
+  the plan's one lane. `Needs:` by default `nothing`
+- A task is **done** when it has step boxes and every one is `- [x]`
+- A lane's next task is its first that is not done; it waits (`after=`) for each `After:` task of another lane,
+  as `<plan's slug>#<n>`, until that task is done in the plan on `main`
+
+## A release
+
+Written by the plan's release task.

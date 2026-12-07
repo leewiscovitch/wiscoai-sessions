@@ -14,6 +14,8 @@ read-only; this repo follows its own rules.
   `rules/coordinator.md` an eighth, not imported (the coordinator session reads it): at most 720, apart
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
+- **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before
+  its code (plan `docs/superpowers/plans/2026-12-07-lanex-tool.md`). Today's `bin/lanex` is still the bash script
 - **`./test` before every commit**: it runs every `tests/*_test.sh` and must exit 0. `shellcheck` on every script
 - **Every script's head** says what it does, its usage, its exit codes, and which rule it carries and why. bash
   only, two-space indents
