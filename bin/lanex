@@ -16,7 +16,7 @@
 #   lanex close [<lane>]       remove the worktree, the branch and the lane; refused, each reason named, while it
 #                              holds a claim, is dirty, holds ignored files, is off its branch or mid-rebase, or has
 #                              commits not on main; run from outside the worktree. Ignored files matching a line of the
-#                              repo's .lanex/disposable (globs: what its .lanex/open makes) are removed with it
+#                              main checkout's .lanex/disposable (globs: what .lanex/open makes) are removed with it
 #   lanex log <slug> [--lane <lane>]   print <worktree>/docs/log/<UTC date>-<HHMM>-<lane>-<slug>.md (makes the folder)
 # State: ${LANEX_HOME:-$HOME/.local/state/lanex}: `things` (one line each: <thing> <pool>...), `claims/<thing>`
 # (lane=, for=, since= in UTC), `lanes/<lane>` (repo= worktree= branch= task= model= needs= state= note= since=).
@@ -68,7 +68,7 @@ kv() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
 
 # field <thing> <key>: a value from a claim file
 field() { kv "$home/claims/$1" "$2"; }
-disposable() { # disposable <worktree> <path>: the path matches a line of <worktree>/.lanex/disposable (a glob, * crosses /)
+disposable() { # disposable <main checkout> <path>: the path matches a line of <main checkout>/.lanex/disposable (a glob, * crosses /)
   local pat
   [ -f "$1/.lanex/disposable" ] || return 1
   while IFS= read -r pat; do
@@ -432,7 +432,7 @@ cmd_close() {
     # ignored files (.env, keys, build output) are deleted by worktree remove without a word
     # but not those the repo names in .lanex/disposable (what its .lanex/open makes: links, local config, caches)
     files=$(git -C "$wt" status --porcelain --ignored=matching 2>/dev/null | sed -n 's/^!! //p' |
-      while IFS= read -r f; do disposable "$wt" "$f" || printf '%s\n' "$f"; done)
+      while IFS= read -r f; do disposable "$repo" "$f" || printf '%s\n' "$f"; done)
     [ -z "$files" ] || why+="ignored files that close would delete: ${files//$'\n'/, }"$'\n'
   fi
   if git -C "$repo" show-ref --verify --quiet "refs/heads/$lane"; then
