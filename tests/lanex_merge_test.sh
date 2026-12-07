@@ -146,6 +146,27 @@ has ".env" close_refuses_ignored
 rm "$wt/.env"
 is 0 "$lanex" close six
 
+# close_disposable: ignored files the repo names in .lanex/disposable (what its .lanex/open makes) go with the
+# worktree; any other ignored file still refuses
+wt=$("$lanex" open ten --repo "$repo")
+printf '.env\nconf.local\ncache/\n' > "$wt/.gitignore"
+printf '# made by .lanex/open\nconf.local\ncache/\n' > "$wt/.lanex-disposable.tmp"
+mkdir -p "$wt/.lanex"
+mv "$wt/.lanex-disposable.tmp" "$wt/.lanex/disposable"
+git -C "$wt" add .gitignore .lanex/disposable
+git -C "$wt" commit -q -m disposable
+is 0 "$lanex" merge ten
+echo x > "$wt/conf.local"
+mkdir -p "$wt/cache"
+echo x > "$wt/cache/y"
+echo secret > "$wt/.env"
+is 1 "$lanex" close ten
+has ".env" close_disposable_other_refuses
+case $out in *conf.local* | *cache/*) miss "close_disposable: listed a disposable file: $out" ;; esac
+rm "$wt/.env"
+is 0 "$lanex" close ten
+[ -d "$wt" ] && miss "close_disposable: worktree left"
+
 # tag_does_not_hide_branch: a tag named like the lane
 wt=$("$lanex" open seven --repo "$repo")
 git -C "$repo" update-ref refs/tags/seven main
