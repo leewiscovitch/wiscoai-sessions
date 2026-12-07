@@ -8,8 +8,10 @@ read-only; this repo follows its own rules.
   three entries are the last three names of `ls docs/log/`. A session adds a new file; it never edits an old one
 - **No value of any lab.** The repo is public and shared by every project that adopts it: no host name, address,
   user or repo name of the owner's but this repo's own. "The owner", not a name; neutral examples.
-  `tests/no_lab_values_test.sh` guards it; `tests/rules_test.sh` guards the rule files (their key phrases, at most
-  1200 words, nothing of one project)
+  `tests/no_lab_values_test.sh` guards it; `tests/rules_test.sh` guards the rule files and `template/` (their key
+  phrases, the six rule files at most 1575 words, nothing of one project)
+- **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
+  of 2026-11-26, its plan with Task 1 done) is there; its design's last section lines it up with lanes
 - **`./test` before every commit**: it runs every `tests/*_test.sh` and must exit 0. `shellcheck` on every script
 - **Every script's head** says what it does, its usage, its exit codes, and which rule it carries and why. bash
   only, two-space indents

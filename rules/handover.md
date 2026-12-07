@@ -4,8 +4,9 @@ How a session ends, and what it does when the work belongs elsewhere.
 
 - **Every hand-over names the model.** The `Next:` line of a log entry and the last line of a session's closing
   message say what comes next, where, and on which model, taken from the task's `Model:` line, e.g.
-  `Next block: Task 3 in a fresh session on the build server, model opus.` Work that is in no plan gets its model
-  by the list in `models.md`.
+  `Next block: Task 3 in a fresh session on the build server, model opus.` In a repo with lanes the line names the
+  lane, and a host only when the task's `Needs:` does: `Next block: Task 3 in lane pxe, model opus.` Work that is
+  in no plan gets its model by the list in `models.md`.
 - **Every closing message ends with that line**, alone in a fenced code block, also when nothing is planned next or
   the project changes what the line holds (the owner, named in the project's own file, copies it with one shortcut
   and pastes it as the next session's first message).

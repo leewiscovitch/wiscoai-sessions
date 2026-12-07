@@ -9,12 +9,13 @@ any one lab in it.
 
 | Path | What it is |
 |---|---|
-| `rules/sessions.md` `handover.md` `models.md` `working.md` `memory.md` (`lanes.md` to come) | the rule files a host's `CLAUDE.md` imports |
+| `rules/sessions.md` `handover.md` `models.md` `working.md` `memory.md` `lanes.md` | the rule files a host's `CLAUDE.md` imports |
 | `bin/lanex` | lanes, claims, the board, merge and close (one file; usage in its head) |
 | `hooks/memory-sync` | keeps the notes' folder in step between machines (`SessionStart`, `SessionEnd`) |
-| `template/` (to come) | a new project's start: `AGENTS.md`, `docs/log/.gitkeep`, `.lanex/check` |
+| `template/` | a new project's start: `AGENTS.md`, `docs/log/.gitkeep`, `.lanex/check` |
 | `test`, `tests/*_test.sh` | the runner and one file per part |
 | `AGENTS.md`, `CLAUDE.md` (`@AGENTS.md`), `README.md`, `docs/log/` | its own instructions and log |
+| `docs/superpowers/` | designs and plans of this repo's own (the hand-over that starts the next session) |
 
 ## How a host gets it
 
@@ -32,6 +33,7 @@ and import the rule files, then your projects' own, from that folder's `CLAUDE.m
 @wiscoai-sessions/rules/models.md
 @wiscoai-sessions/rules/working.md
 @wiscoai-sessions/rules/memory.md
+@wiscoai-sessions/rules/lanes.md
 @<project>/AGENTS.md
 ```
 
@@ -73,6 +75,9 @@ session one line starting `memory-sync: notes out of sync`. Point the setting at
 - **The owner's name**: the rules speak of "the owner"
 - **The log's path**, if not `docs/log.md`
 - **The places work runs**, if more than one, and which task runs where
+- **Whether it has lanes** (`rules/lanes.md`), what is claimed there, and what the main checkout is for
+
+A new project starts from `template/`: copy its three files, fill in `AGENTS.md`'s `<...>` places, add a `./test`.
 
 Your project's file wins where the two differ.
 
