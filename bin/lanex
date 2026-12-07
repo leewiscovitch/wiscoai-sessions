@@ -15,7 +15,7 @@
 #                              main, fast-forward the main checkout; refused when either side is dirty
 #   lanex close [<lane>]       remove the worktree, the branch and the lane; refused, each reason named, while it
 #                              holds a claim, is dirty, holds ignored files, is off its branch or mid-rebase, or has
-#                              commits not on main; run from outside the worktree. Ignored files matching a line of the
+#                              commits not on main (also on origin/<lane>, removed with it); run from outside the worktree. Ignored files matching a line of the
 #                              main checkout's .lanex/disposable (globs: what .lanex/open makes) are removed with it
 #   lanex log <slug> [--lane <lane>]   print <worktree>/docs/log/<UTC date>-<HHMM>-<lane>-<slug>.md (makes the folder;
 #                              a slug starting with "<lane>-" loses it, so the lane is not named twice)
@@ -440,6 +440,16 @@ cmd_close() {
     t=$(git -C "$repo" rev-list --count "main..refs/heads/$lane") || die 3 "git rev-list failed"
     [ "$t" -eq 0 ] || why+="unmerged: $t commit(s) of $lane not on main (lanex merge $lane)"$'\n'
   fi
+  # a lane branch a session pushed: gone too, once nothing of it is missing from main (merge rebases, so compared by
+  # patch, git cherry, not by commit)
+  local pushed=''
+  if git -C "$repo" remote get-url origin > /dev/null 2>&1 &&
+    git -C "$repo" ls-remote --exit-code --heads origin "$lane" > /dev/null 2>&1; then
+    pushed=1
+    git -C "$repo" fetch -q origin "+refs/heads/$lane:refs/remotes/origin/$lane" || die 3 "git fetch origin $lane failed"
+    t=$(git -C "$repo" cherry main "refs/remotes/origin/$lane" | grep -c '^+')
+    [ "$t" -eq 0 ] || why+="pushed: $t commit(s) of origin/$lane not on main"$'\n'
+  fi
   [ -z "$why" ] || { printf 'lanex: lane %s not closed:\n%s' "$lane" "$why" >&2; exit 1; }
   if [ -d "$wt" ]; then
     git -C "$repo" worktree remove "$wt" >&2 || die 3 "git worktree remove $wt failed"
@@ -447,7 +457,11 @@ cmd_close() {
     git -C "$repo" worktree prune >&2
   fi
   if git -C "$repo" show-ref --verify --quiet "refs/heads/$lane"; then
-    git -C "$repo" branch -q -d "$lane" >&2 || die 3 "git branch -d $lane failed"
+    # -D: "nothing unmerged" was checked above against main; -d would compare with origin/<lane> once it tracks it
+    git -C "$repo" branch -q -D "$lane" >&2 || die 3 "git branch -D $lane failed"
+  fi
+  if [ -n "$pushed" ]; then
+    git -C "$repo" push -q origin --delete "$lane" >&2 || die 3 "git push origin --delete $lane failed"
   fi
   rm -f "$home/lanes/$lane" || die 3 "cannot remove the lane file of $lane"
 }

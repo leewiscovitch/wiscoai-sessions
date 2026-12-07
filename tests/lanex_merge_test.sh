@@ -167,6 +167,31 @@ rm "$wt/.env"
 is 0 "$lanex" close ten
 [ -d "$wt" ] && miss "close_disposable: worktree left"
 
+# close_pushed_branch: a lane branch a session pushed (it tracks origin/<lane>), rebased by merge onto a main that
+# moved: close removes it, here and on origin
+wt=$("$lanex" open eleven --repo "$repo")
+commit "$wt" e11 "lane eleven"
+git -C "$wt" push -q -u origin eleven
+git -C "$other" pull -q --rebase origin main
+commit "$other" o11 "main moved meanwhile"
+git -C "$other" push -q origin main
+is 0 "$lanex" merge eleven
+is 0 "$lanex" close eleven
+git -C "$repo" show-ref --verify --quiet refs/heads/eleven && miss "close_pushed_branch: local branch left"
+git -C "$origin" show-ref --verify --quiet refs/heads/eleven && miss "close_pushed_branch: origin branch left"
+
+# close_pushed_unmerged: origin/<lane> holds a commit that is not on main: refused, nothing removed
+wt=$("$lanex" open twelve --repo "$repo")
+commit "$wt" t12 "only on origin"
+git -C "$wt" push -q -u origin twelve
+git -C "$wt" reset -q --hard main
+is 1 "$lanex" close twelve
+has "origin/twelve" close_pushed_unmerged
+[ -d "$wt" ] || miss "close_pushed_unmerged: worktree removed"
+git -C "$origin" show-ref --verify --quiet refs/heads/twelve || miss "close_pushed_unmerged: origin branch removed"
+git -C "$repo" push -q origin --delete twelve
+is 0 "$lanex" close twelve
+
 # tag_does_not_hide_branch: a tag named like the lane
 wt=$("$lanex" open seven --repo "$repo")
 git -C "$repo" update-ref refs/tags/seven main
