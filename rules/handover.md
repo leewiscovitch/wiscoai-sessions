@@ -10,8 +10,8 @@ How a session ends, and what it does when the work belongs elsewhere.
 - **Every closing message ends with that line**, alone in a fenced code block, also when nothing is planned next or
   the project changes what the line holds (the owner, named in the project's own file, copies it with one shortcut
   and pastes it as the next session's first message).
-- **A session that can start sessions** reads `handover-start.md` (beside this file) and offers, after the block,
-  to start the next one. That offer is the one question a closing message may carry.
+- **Before the closing message, read `handover-start.md`** (beside this file): a session that can start sessions
+  then offers, after the block, to start the next one. That offer is the one question a closing message may carry.
 - **A question or a hand-over, never both.** A message that asks the owner something is not a closing message: it
   has no hand-over block, and the owner answers in the same session. The block comes only when nothing is open for
   this session. If a decision is still the owner's and the session ends anyway (long work would follow), the

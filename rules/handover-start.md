@@ -1,7 +1,7 @@
 # Starting the next session
 
-For a session that can start sessions and ask the owner with a dialog; any other ends with its block. Read this
-whole file before offering anything.
+For a session with a tool that starts sessions and a dialog that asks the owner: look at your tools. Without
+both, end with the block and say nothing of this. Read the whole file first.
 
 1. **Nothing open first.** Work committed and pushed, log entry written, closing message complete with its fenced
    block. With lanes also: `lanex merge` when the task is done, claims the next task does not need released, a
@@ -21,7 +21,7 @@ whole file before offering anything.
    the hand-over text with the chosen values, for a session that knows nothing else; with lanes the worktree, the
    claims it holds, and `lanex state <lane> running` as its first act. If a session started you, name it as the
    one the successor reports to. Waiting start, add: "Read in, say in a few lines what you will do, set the lane
-   `waiting`, change nothing until the owner has spoken." The title says the task. A place matching no
+   `waiting`, change nothing until the owner has spoken." Title: the task. A place matching no
    environment, or more than one, is a failure.
 6. **Check**, deadline 90 seconds: the new session is connected, its first turn ran on the model asked for. From
    then on write nothing in the worktree.
@@ -29,8 +29,8 @@ whole file before offering anything.
    your own; archive a successor that never started, if you can. One still pending waits for a free place there:
    say so, and that it starts when the owner closes a session there. To your own place while it is full you may
    archive first, unchecked (the owner: "yes, that is fine").
-8. **The end.** One line naming the successor, here and to the session that started you, if one did. Say one
-   approval follows, the archive's, the last. Then archive your own session: that call does not return, and
+8. **The end.** One line naming the successor, here and to whoever started you, if a session did. Say one
+   approval follows, the archive's. Then archive your own session: that call does not return, and
    nothing after it is seen.
 
 ## Never

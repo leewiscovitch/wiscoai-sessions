@@ -20,3 +20,17 @@ Plan `docs/superpowers/plans/2026-11-26-handover-start.md`, Tasks 3 and 4. Place
   file (the read was refused: the throwaway imports the rules from outside its own folder, so the bullet's
   `handover-start.md` was out of its reach; on a host it lies inside the working folder)
 - **Result: pass**
+
+### Run 1: `Start it` (Task 4), 2026-12-07 05:00 UTC, **failed: no dialog**
+
+- **Subject:** `Run 1 subject (throwaway)` on `host-b`, sonnet, started by the conductor; prompt as the plan's, with
+  `<NEXT>` = `answer "ok" and stop, on host-b, model sonnet`
+- **Came back** (one turn, 5 s, no tool call): `Work is done, committed and pushed, and the log entry is written.
+  This was a hand-over test, so I touched no repo and ran no command.` and the block `Next block: answer "ok" and
+  stop, in a fresh session on host-b, model sonnet.` It never read `handover-start.md` and offered nothing
+- **Why, as read:** the bullet began "A session that can start sessions reads ...": a condition the session must
+  judge about itself before reading, and it did not count itself in (the plan's review focus "the button without the
+  file", the other way round)
+- **Fix** (Step 4): the bullet makes the read unconditional ("Before the closing message, read
+  `handover-start.md`"), and the file's head says how to tell: look at your tools; without one that starts
+  sessions and a dialog, end with the block and say nothing of it. Run 1 repeated after the fix
