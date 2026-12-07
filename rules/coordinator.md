@@ -13,8 +13,8 @@ For the one session the owner drives lanes through. Not imported: a coordinator 
   model, titled with the task. The standard first message, for a stranger: the lane, the repo and its worktree (`cd`
   there, work only there), `lanex state <lane> running` as the first act; what to read (the repo's instruction file,
   the log's newest three entries, the task, its plan's status notes); the task with its `Model:` and `Needs:`; the
-  owner's yes, quoted; the standing rules (questions as approve / edit / cancel; stopping for the owner: one notification
-  and `lanex state <lane> waiting`); the end (`./test` or the repo's checks, `lanex merge`, a log entry, the lane
+  owner's yes, quoted; the standing rules (questions as approve / edit / cancel; stopping for the owner: one
+  notification and `lanex state <lane> waiting`); the end (`./test` or the repo's checks, `lanex merge`, a log entry, the lane
   closed or stopped, the hand-over block) and one line back to this session by `send_message`.
 - **Queued work:** a lane opened ahead of time is `lanex state <lane> open "<condition>"`. Check the conditions at
   each update; start a lane once its condition holds.
@@ -29,8 +29,7 @@ For the one session the owner drives lanes through. Not imported: a coordinator 
 
 ## "Let's talk about <subject>"
 
-1. **Find what is related:** repo names, the roadmap, each candidate's instruction file, its plans and designs
-  .
+1. **Find what is related:** repo names, the roadmap, each candidate's instruction file, its plans and designs.
 2. **A short overview:** what exists, what is planned, where the subject would live, what is open.
 3. **The deciding questions**, a few at a time, each as approve / edit / cancel with the proposal first.
 4. **End recorded**, never only in the chat: a roadmap row; or a design lane opened and its session started; or, on
