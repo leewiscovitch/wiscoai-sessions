@@ -263,4 +263,20 @@ is 2 "$lanex" log 'Bad Slug' --lane five
 is 2 "$lanex" log
 is 0 "$lanex" close five
 
+# replaced_while_running: the hosts' hook fast-forwards this repo while a long merge runs; the running lanex must not
+# read on into the new file (seen 2026-12-07: "line 508: unexpected EOF" after a good merge)
+copy="$tmp/lanex-copy"
+cp "$lanex" "$copy"
+wt=$("$copy" open thirteen --repo "$solo")
+commit "$wt" t13 "lane thirteen"
+mkdir -p "$wt/.lanex"
+printf '#!/usr/bin/env bash\nprintf "echo READ-ON\\necho '"'"'unclosed\\n" >> "%s"\nexit 0\n' "$copy" > "$wt/.lanex/check"
+chmod +x "$wt/.lanex/check"
+git -C "$wt" add .lanex/check
+git -C "$wt" commit -q -m "check that changes lanex"
+is 0 "$copy" merge thirteen
+case $out in *READ-ON* | *"unexpected EOF"*) miss "replaced_while_running: read on into the changed file: $out" ;; esac
+cp "$lanex" "$copy"
+is 0 "$copy" close thirteen
+
 exit "$fail"

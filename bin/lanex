@@ -487,6 +487,9 @@ cmd_log() {
   echo "$wt/docs/log/$(date -u +%F-%H%M)-$lane-$slug.md"
 }
 
+# One block, read whole before it runs, ending in exit: the hosts' hook may fast-forward this file while a long
+# command runs, and bash would otherwise read on into the new version (seen 2026-12-07)
+{
 [ $# -ge 1 ] || { cmd_board; exit 0; }
 cmd=$1
 shift
@@ -502,3 +505,5 @@ case $cmd in
   log) cmd_log "$@" ;;
   *) die 2 "unknown command '$cmd'" ;;
 esac
+exit
+}
