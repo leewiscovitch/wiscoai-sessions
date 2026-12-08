@@ -17,14 +17,30 @@ import (
 var version = "0.1.0-dev"
 
 var commands = map[string]func(args []string, stdout io.Writer) error{
-	"claim": lanes.ClaimCmd,
-	"list":  lanes.ListCmd,
-	"setup": setupCmd,
+	"claim":   lanes.ClaimCmd,
+	"release": lanes.ReleaseCmd,
+	"list":    lanes.ListCmd,
+	"thing":   lanes.ThingCmd,
+	"open":    lanes.OpenCmd,
+	"state":   lanes.StateCmd,
+	"show":    lanes.ShowCmd,
+	"merge":   lanes.MergeCmd,
+	"close":   lanes.CloseCmd,
+	"log":     lanes.LogCmd,
+	"setup":   setupCmd,
 }
 
 const help = `lanex setup --remote <name> <URL> [--primary]
+lanex thing add <thing> [<pool>...] | lanex thing rm <thing>
 lanex claim <thing> | --any <pool> [--lane <lane>] [--for "<text>"]
+lanex release <thing>
 lanex list
+lanex open <lane> --repo <path|name> [--task "<text>"] [--model <m>] [--needs "<text>"]
+lanex state [<lane>] <state> ["<note>"]
+lanex show [<lane>]
+lanex merge [<lane>]
+lanex close [<lane>] [--gone]
+lanex log <slug> [--lane <lane>]
 lanex --version`
 
 func main() {

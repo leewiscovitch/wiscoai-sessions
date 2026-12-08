@@ -129,7 +129,7 @@ func addRepo(home, name, path string) error {
 		if p == path {
 			return nil
 		}
-		return exit.New(exit.Refused, "the repo name %s is %s on this host, not %s (%s/repos)", name, p, path, home)
+		return exit.New(exit.Refused, "repo name %s is %s here", name, p)
 	}
 	f, err := os.OpenFile(filepath.Join(home, "repos"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {

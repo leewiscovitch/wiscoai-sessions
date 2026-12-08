@@ -62,9 +62,8 @@ func ClaimCmd(args []string, stdout io.Writer) error {
 			return exit.New(exit.Usage, "bad thing name '%s'", thing)
 		}
 	}
-	lane, err := ResolveGiven(lane)
-	if err != nil {
-		return err
+	if lane != "" && !board.NameRE.MatchString(lane) {
+		return exit.New(exit.Usage, "bad lane name '%s'", lane)
 	}
 	now, err := board.Now()
 	if err != nil {
@@ -75,6 +74,10 @@ func ClaimCmd(args []string, stdout io.Writer) error {
 		return err
 	}
 	defer b.Close()
+	lane, err = Resolve(b, lane)
+	if err != nil {
+		return err
+	}
 	b.Author = lane
 	var got, warn string
 	err = b.WriteAs(func(tree string) (string, error) {
@@ -174,4 +177,142 @@ func reservedForOther(rs []Reservation, lane string, now time.Time) bool {
 // holderLine is the refused claim's line: "<thing> is held by <lane> since <since> for <for or ->".
 func holderLine(thing string, c map[string]string) string {
 	return fmt.Sprintf("%s is held by %s since %s for %s", thing, c["lane"], c["since"], orDash(c["for"]))
+}
+
+// ReleaseCmd is `lanex release <thing>` (commands.md): frees a claim, from any lane; a lent thing goes back to its
+// lender instead.
+func ReleaseCmd(args []string, stdout io.Writer) error {
+	if len(args) != 1 {
+		return exit.New(exit.Usage, "usage: lanex release <thing>")
+	}
+	thing := args[0]
+	if !board.NameRE.MatchString(thing) {
+		return exit.New(exit.Usage, "bad thing name '%s'", thing)
+	}
+	b, err := openBoard()
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	b.Author = callerOrDash(b)
+	at := now()
+	return b.WriteAs(func(tree string) (string, error) {
+		things, err := Things(tree)
+		if err != nil {
+			return "", err
+		}
+		if !hasThing(things, thing) {
+			return "", exit.New(exit.Usage, "unknown thing '%s'", thing)
+		}
+		c, held, err := Claim(tree, thing)
+		if err != nil {
+			return "", err
+		}
+		if !held {
+			return "", &exit.Error{Code: exit.Refused, Msg: thing + " was not held"}
+		}
+		f := filepath.Join(tree, "claims", thing)
+		if lender := c["lender"]; lender != "" {
+			back := map[string]string{"lane": lender, "for": c["for"], "since": at, "host": b.Host}
+			if err := kv.Save(f, ClaimKeys, back); err != nil {
+				return "", exit.New(exit.Failed, "cannot write claims/%s: %v", thing, err)
+			}
+			return "return " + c["lane"] + " " + thing, nil
+		}
+		if err := os.Remove(f); err != nil {
+			return "", exit.New(exit.Failed, "cannot remove claims/%s: %v", thing, err)
+		}
+		return "release " + c["lane"] + " " + thing, nil
+	})
+}
+
+// callerOrDash is the calling lane when one is found (given by $LANEX_LANE or the folder), else "-".
+func callerOrDash(b *board.Board) string {
+	if l, err := Resolve(b, ""); err == nil {
+		return l
+	}
+	return "-"
+}
+
+func hasThing(things []Thing, name string) bool {
+	for _, t := range things {
+		if t.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// ThingCmd is `lanex thing add <thing> [<pool>...]` and `lanex thing rm <thing>` (commands.md).
+func ThingCmd(args []string, stdout io.Writer) error {
+	const usage = "usage: lanex thing add <thing> [<pool>...] | lanex thing rm <thing>"
+	if len(args) < 2 || (args[0] != "add" && args[0] != "rm") || (args[0] == "rm" && len(args) != 2) {
+		return exit.New(exit.Usage, usage)
+	}
+	thing := args[1]
+	if !board.NameRE.MatchString(thing) {
+		return exit.New(exit.Usage, "bad thing name '%s'", thing)
+	}
+	pools := args[2:]
+	for _, p := range pools {
+		if !board.NameRE.MatchString(p) {
+			return exit.New(exit.Usage, "bad pool name '%s'", p)
+		}
+	}
+	b, err := openBoard()
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	b.Author = callerOrDash(b)
+	t0, _ := board.Now()
+	return b.Write("thing-"+args[0]+" - "+thing, func(tree string) error {
+		things, err := Things(tree)
+		if err != nil {
+			return err
+		}
+		var out []Thing
+		found := false
+		for _, t := range things {
+			if t.Name != thing {
+				out = append(out, t)
+				continue
+			}
+			found = true
+			if args[0] == "add" {
+				out = append(out, Thing{Name: thing, Pools: pools})
+			}
+		}
+		if args[0] == "add" && !found {
+			out = append(out, Thing{Name: thing, Pools: pools})
+		}
+		if args[0] == "rm" {
+			if !found {
+				return exit.New(exit.Usage, "unknown thing '%s'", thing)
+			}
+			if c, held, err := Claim(tree, thing); err != nil {
+				return err
+			} else if held {
+				return &exit.Error{Code: exit.Refused, Msg: thing + " is held by " + c["lane"]}
+			}
+			rs, err := Reservations(tree, thing)
+			if err != nil {
+				return err
+			}
+			for _, r := range rs {
+				if !r.Ended(t0) {
+					return &exit.Error{Code: exit.Refused, Msg: fmt.Sprintf("%s is reserved (%s)", thing, r.ID)}
+				}
+			}
+		}
+		var sb strings.Builder
+		for _, t := range out {
+			sb.WriteString(strings.Join(append([]string{t.Name}, t.Pools...), " "))
+			sb.WriteByte('\n')
+		}
+		if err := os.WriteFile(filepath.Join(tree, "things"), []byte(sb.String()), 0o644); err != nil {
+			return exit.New(exit.Failed, "cannot write things: %v", err)
+		}
+		return nil
+	})
 }

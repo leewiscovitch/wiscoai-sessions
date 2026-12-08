@@ -17,6 +17,9 @@ tmp=$(mktemp -d)
 # shellcheck disable=SC2329  # run by the trap
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT
+# from the temp folder: a path left empty by a failed open (git -C "" ...) never reaches this repo's checkout
+cd "$tmp" || exit 1
+export GIT_CEILING_DIRECTORIES=$tmp
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
 export LANEX_HOME="$tmp/home"
 mkdir -p "$LANEX_HOME"

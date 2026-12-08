@@ -161,17 +161,17 @@ Model: opus · Lane: lanex-design · After: Task 2 · Needs: nothing
 (given, `$LANEX_LANE`, the folder, else exit 2 "which lane?"); `lanes.Repo(name string) (path string, err)` from
 `$LANEX_HOME/repos`; `lanes.Load(b *Board, lane string) (Lane, error)` with a field per key of `format.md`
 
-- [ ] **Step 1:** Copy `tests/lanex_{claims,lanes,merge}_test.sh` to `tests/go/`, change only their setup (to
+- [x] **Step 1:** Copy `tests/lanex_{claims,lanes,merge}_test.sh` to `tests/go/`, change only their setup (to
   `lib.sh`'s `new_board`, `things` written with `lanex thing add`, lanes and claims read with `board_kv`), drop
   the assertions on the old board's columns (Task 4 owns the board), keep every other assertion. Add
   `odd_values`: a task `a=b "c" $(d)` and a note with a newline come back from `show` and `--json` whole, the
   newline a space. Add `open_path`: `open --repo <path>` stores `repo=` as the path's last part and adds the
   line to `repos`
-- [ ] **Step 2:** `./test`: they fail
-- [ ] **Step 3:** `release`, `list`, `thing add|rm`, `open`, `state` (all eight states accepted; `open` stored
+- [x] **Step 2:** `./test`: they fail
+- [x] **Step 3:** `release`, `list`, `thing add|rm`, `open`, `state` (all eight states accepted; `open` stored
   as `queued`), `show`, `log`, `merge`, `close`, as `bin/lanex` does them, line for line in behaviour; the
   worktree is `<repo path>-<lane>`; `host=` is set by `open`
-- [ ] **Step 4:** `./test` passes; commit; merge. Status notes: every message that differs from the script's,
+- [x] **Step 4:** `./test` passes; commit; merge. Status notes: every message that differs from the script's,
   and why
 
 ### Task 4: The board
@@ -555,4 +555,30 @@ tasks must know:
   old was down splits the board: a host still naming the old one writes there. `primary` and the following must
   close that (e.g. the old primary's `primary` file rewritten too, or a host asking every remote before a write
   when its primary changed lately)
+
+### Task 3 (2026-12-08, opus): the old commands on the store, merged
+
+`release`, `list`, `thing add|rm`, `open`, `state`, `show`, `log`, `merge`, `close` (with `--gone`) on the board;
+`tests/go/{claims,lanes,merge}_test.sh` are the script's three tests set up on a board. What later tasks must know:
+
+- **A lane record is a map**, not a struct (`lanes.Load(tree, lane) (map[string]string, ok, err)`, `lanes.Save`,
+  `lanes.LaneKeys`, `lanes.SetState` for the keys a state drops): unknown keys survive a write without a field per
+  key. `lanes.Resolve(b, given)` reads the lane from the folder in the local copy (no fetch); `lanes.Repo(name)`
+- **merge and close let the board's lock go** before their long git work (a `.lanex/check` can run minutes) and
+  take it again for close's one write, the claims checked again inside it
+- **Messages that differ from the script's**, each in commands.md: no board is `no board in <home>; run lanex
+  setup` (the script: `state folder <home> does not exist`); `open` adds `unknown repo '<x>'` and `repo name <x>
+  is <path> here`; a lane whose repo is not in this host's `repos` is exit 3 naming the file (the script checked
+  `worktree=`, which is no longer stored); `git worktree add failed` carries git's error in brackets; merge and
+  close on another host: `lane <lane> is on <host>`
+- **Dropped from the copied tests**, with why: `lane_file_points_elsewhere` (no `worktree=` is stored, so none
+  can point elsewhere; `other_host` takes its place) and `replaced_while_running` (a binary is not read on while it
+  runs). The board's columns are Task 4's; `odd_values`' `--json` half is Task 4's too
+- **closed/<date>-<lane>:** `time=` and `held=` are worked out from the journal since the record was last made
+  (`git log -p` of `lanes/<lane>`, and the subjects `claim`, `release`, `return`, `pass`, `finish`)
+- **Found the hard way:** a test whose `open` failed left `$wt` empty, and `git -C "" reset --hard` ran in the
+  lane's own worktree (run against the old script, to see the tests fail). The work came back from the reflog.
+  Every behaviour test now runs from its temp folder with `GIT_CEILING_DIRECTORIES` set (`lib.sh`, and the script's
+  two tests that use worktrees)
+- Not built yet, as planned: `show`'s `alive=` (Task 6) and `reason=` (Task 10), lending's other half (Task 13)
 

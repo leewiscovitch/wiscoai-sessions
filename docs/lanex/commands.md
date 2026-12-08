@@ -99,7 +99,9 @@ prints the worktree's path.
 
 **New:** `--repo` takes a name of `$LANEX_HOME/repos` or a path; a path's last part becomes the name and the
 map gets its line when new (a name that already maps to another path: exit 1, `lanex: repo name <name> is
-<other path> here`). The state was `open`; it is `queued`.
+<other path> here`; a name not in the map and no such folder: exit 2, `lanex: unknown repo '<x>'`). A lane
+command on a host whose `repos` lacks the lane's repo: exit 3, `lanex: lane <lane>: its repo <name> is not in
+<LANEX_HOME>/repos on this host` (`log`: `lanex: the repo <name> is not in <LANEX_HOME>/repos on this host`). The state was `open`; it is `queued`.
 
 ### `lanex state [<lane>] <state> ["<note>"]`
 

@@ -16,6 +16,10 @@ tmp=$(mktemp -d)
 # shellcheck disable=SC2329  # run by the trap
 cleanup() { rm -rf "$tmp"; }
 trap cleanup EXIT
+# Run from the temp folder, git never looking above it: a path left empty by a failed step (git -C "" ...) then
+# hits nothing, never this repo's own checkout (seen 2026-12-08: a reset --hard in the lane's worktree)
+cd "$tmp" || exit 1
+export GIT_CEILING_DIRECTORIES=$tmp
 fail=0
 export LANEX_HOST=host-test GIT_CONFIG_NOSYSTEM=1 HOME=$tmp/user
 mkdir -p "$HOME"
