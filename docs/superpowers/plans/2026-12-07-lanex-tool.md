@@ -184,7 +184,7 @@ Model: sonnet · Lane: lanex-design · After: Task 3 · Needs: nothing
 []int`; `view.Cut(s string, n int) string` (by display width, `…` last); `view.JSON(w, s)`;
 `board.Snapshot` (lanes, claims, things, reservations, beats, the time) read once per command
 
-- [ ] **Step 1:** Tests. Go: `Cut("abcdef", 4) == "abc…"`, a string of two-cell characters cut without half a
+- [x] **Step 1:** Tests. Go: `Cut("abcdef", 4) == "abc…"`, a string of two-cell characters cut without half a
   character (`cut_multibyte`), `Fit` gives the last column what is left and never less than 10. Shell, with
   `LANEX_NOW` fixed and the spec's six example lanes made by commands: `COLUMNS=80 lanex` prints the spec's
   board exactly (header `LANE STATE AGE MODEL HOLDS WHAT`, the order running, waiting, idle, paused, stopped,
@@ -192,7 +192,7 @@ Model: sonnet · Lane: lanex-design · After: Task 3 · Needs: nothing
   cells, one line per lane); `no_tty` (output piped, `COLUMNS` unset: 80); `--wide` holds a 200-character task
   whole; `--json | python3 -m json.tool` parses and has the keys of `commands.md`; an owner's claim with no lane
   record is a row with state `held` (as today)
-- [ ] **Step 2 to 4:** fail, implement (ages as `45s`, `12m`, `2h`, `1d`; column caps: lane 16, holds 24), pass,
+- [x] **Step 2 to 4:** fail, implement (ages as `45s`, `12m`, `2h`, `1d`; column caps: lane 16, holds 24), pass,
   commit, merge
 
 ### Task 5: The session reports itself
@@ -581,4 +581,24 @@ tasks must know:
   Every behaviour test now runs from its temp folder with `GIT_CEILING_DIRECTORIES` set (`lib.sh`, and the script's
   two tests that use worktrees)
 - Not built yet, as planned: `show`'s `alive=` (Task 6) and `reason=` (Task 10), lending's other half (Task 13)
+
+### Task 4 (2026-12-08, opus, a sonnet task run in the opus lane): the board, merged
+
+`lanex`, `--wide`, `--json`; `internal/view` (`Board`, `Fit`, `Cut`, `Width`, `RuneWidth`, `Rows`, `Questions`,
+`JSON`, `TermWidth`), `internal/queue/reason.go`, `board.Snapshot`. What later tasks must know:
+
+- **`board.Thing`, `board.Reservation`, `board.ReadThings`, `board.ReadReservations`** now live in `board`
+  (`lanes.Thing` and `lanes.Reservation` are aliases): `Snapshot` reads everything once, and `board` cannot import
+  `lanes`
+- **The spec's example is 89 cells wide.** `board_test.sh` prints it exactly at `COLUMNS=100` and, at 80, with the
+  `console` line cut (`serial ove…`): the rules decide, commands.md says so. The cut order when the last column
+  would get under 10: `HOLDS`, `MODEL`, `STATE`, `LANE` (the name stays longest: it is what the owner looks for)
+- **The six lanes are written as records** (`board_put`), not by commands: `queue`, `hold` and `reserve` come
+  with Tasks 10 and 13, which can then make them by command
+- **The reasons are a first version for Task 10:** `held`, `after <lane>` (a plan task `<slug>#<n>` counts as
+  done until Task 16), `needs <thing>: held by <lane>`, `needs <thing>: reserved for <x> from <HH:MM>`, `needs any
+  <pool>: none free` (new, in commands.md), `ready`, `ready (the owner starts it)`. Not yet: slots, budget,
+  `reserve_guard`. The queued order is priority, then age, until `next` (Task 15)
+- Not yet, as planned: a silent host's WHAT and `alive` (Task 6, `beats` is `[]`), arrays as one row (Task 19)
+- Width without a library: a table of wide ranges (`RuneWidth`); `TermWidth` asks the terminal by `ioctl`
 

@@ -216,13 +216,17 @@ free: host-e, camera     reserved: host-d for console from 18:00
   `MODEL`, `HOLDS` (the lane's things joined by `,`, at most 24), `WHAT` (what is left of the width, never less
   than 10). A value over its width is cut and ends in `…`, never inside a character. An empty value is `-`
 - **The width:** the terminal's; without a terminal `$COLUMNS`, else 80. Every lane is one line at any width
+  (the example above is 89 cells: at 80 its `console` line ends `serial ove…`). When the last column would get
+  less than 10, the others are cut first, in this order and down to these widths: `HOLDS` (3), `MODEL` (3),
+  `STATE` (4), `LANE` (5); every line below the table is cut to the width too
 - **AGE,** from `since=`: `45s`, `12m`, `2h`, `1d` (rounded down; never negative: a time ahead of the clock is
   `0s`)
 - **WHAT:** `waiting`: `? <question>`; `queued`: `(<reason>) <task>`; `lost`: the note; a lane whose host is
   silent: `<host> silent since <HH:MM>`; `paused`: the note; else the note, or the task when there is none
 - **The reasons,** the first that holds: `held`; `after <x>`; `needs <thing>: held by <lane>`; `needs <thing>:
   reserved for <x> from <HH:MM>`; `no slot on <host>` (or `no slot in <repo>`); `budget (day)`; `ready`; for a
-  lane that needs `owner`: `ready (the owner starts it)`
+  lane that needs `owner`: `ready (the owner starts it)`. A lane that needs `any <pool>` with nothing of it free:
+  `needs any <pool>: none free`. A reservation with no `from=` shows `from now`
 - **The order:** `running`, `waiting`, `idle`, `paused`, `stopped`, `lost`, `queued` (in start order, `next`'s),
   `done`; inside a state the oldest first. Then, as the script does, one row for each lane name that holds a
   claim and has no record (the owner's): state `held`, the claim's age, model `-`, WHAT the claim's `for`

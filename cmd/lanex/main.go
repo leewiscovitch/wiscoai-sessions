@@ -30,7 +30,8 @@ var commands = map[string]func(args []string, stdout io.Writer) error{
 	"setup":   setupCmd,
 }
 
-const help = `lanex setup --remote <name> <URL> [--primary]
+const help = `lanex [--wide|--json]
+lanex setup --remote <name> <URL> [--primary]
 lanex thing add <thing> [<pool>...] | lanex thing rm <thing>
 lanex claim <thing> | --any <pool> [--lane <lane>] [--for "<text>"]
 lanex release <thing>
@@ -48,9 +49,8 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 {
-		fmt.Fprintln(stderr, "lanex: the board is not built yet (plan Task 4); "+help)
-		return exit.Usage
+	if len(args) == 0 || args[0] == "--wide" || args[0] == "--json" {
+		return report(lanes.BoardCmd(args, stdout), stdout, stderr)
 	}
 	switch args[0] {
 	case "--version":
