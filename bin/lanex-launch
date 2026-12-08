@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Runs the release binary of lanex that `version` names: $LANEX_HOME/bin/lanex-<version>; missing, it is fetched from
+# ${LANEX_RELEASE_URL:-<this repo's releases>}/v<version>/lanex-<os>-<arch>, checked against `checksums`
+# (`<sha256>  lanex-<os>-<arch>` per line), installed, and run.
+# Usage: bin/lanex-launch [lanex args...]. LANEX_HOME (default ~/.lanex), LANEX_RELEASE_URL, LANEX_LAUNCH_DIR
+# (where `version` and `checksums` are; default this script's repo).
+# Exit codes: the binary's own; 3 the checksum is wrong or missing (nothing installed); 1 no binary and no way to
+# fetch one.
+# Why: a host follows main, the binary comes from a release. A file that does not match the checksum committed in
+# main never runs. No network and an older binary there: that one runs (said on stderr), so a host stays usable.
+# It is a second file: the live bin/lanex is not replaced until the plan's switch.
+set -u
+dir=${LANEX_LAUNCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+home=${LANEX_HOME:-$HOME/.lanex}
+base=${LANEX_RELEASE_URL:-https://github.com/leewiscovitch/wiscoai-sessions/releases/download}
+version=$(cat "$dir/version") || exit 1
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+case $(uname -m) in x86_64) arch=amd64 ;; aarch64 | arm64) arch=arm64 ;; *) arch=$(uname -m) ;; esac
+name=lanex-$os-$arch
+bin=$home/bin/lanex-$version
+
+if [ ! -x "$bin" ]; then
+  mkdir -p "$home/bin" || exit 1
+  tmp=$(mktemp "$home/bin/.fetch.XXXXXX") || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  if timeout 60 curl -fsSL -o "$tmp" "$base/v$version/$name"; then
+    want=$(awk -v n="$name" '$2 == n {print $1}' "$dir/checksums")
+    got=$(sha256sum "$tmp" | cut -d' ' -f1)
+    if [ -z "$want" ] || [ "$want" != "$got" ]; then
+      echo "lanex-launch: checksum of $name v$version is wrong or not listed in checksums: not installed" >&2
+      exit 3
+    fi
+    chmod +x "$tmp" && mv "$tmp" "$bin" || exit 1
+  else
+    old=$(find "$home/bin" -maxdepth 1 -name 'lanex-[0-9]*' -type f 2> /dev/null | sort -V | tail -n 1)
+    if [ -z "$old" ]; then
+      echo "lanex-launch: cannot fetch v$version and no older lanex in $home/bin" >&2
+      exit 1
+    fi
+    echo "lanex-launch: v$version not fetched, running ${old##*/}" >&2
+    bin=$old
+  fi
+fi
+exec "$bin" "$@"

@@ -552,4 +552,16 @@ Model: opus · Needs: any pool1 · After: Task 1 · Lane: pxe · Budget: 10
 
 ## A release
 
-Written by the plan's release task.
+How a version of `lanex` is published; the launcher `bin/lanex-launch` runs what `version` names, checked against
+`checksums`.
+
+1. `./test` passes on `main`; `version` holds the number (`0.1.0`), `checksums` is empty or the last release's.
+2. Tag and push the tag over git: `git tag v$(cat version) && git push origin v$(cat version)`. `gh` need not be
+   logged in: the workflow `release.yml` on GitHub builds `lanex-linux-amd64` and `lanex-linux-arm64`
+   (`CGO_ENABLED=0`) and attaches them to the release page, with their sums.
+3. Wait for the workflow (Actions tab of the repo, or `git ls-remote --tags origin`; the release page
+   `https://github.com/<owner>/<repo>/releases/tag/v<version>`).
+4. Fetch the two files, `sha256sum` them, write `<sha256>  lanex-linux-<arch>` per line into `checksums`
+   (they must equal the sums on the release page), commit and merge. Until that commit is on `main` the launcher
+   exits 3 for the new version: it never runs an unchecked file.
+5. A fix is a new version: raise `version`, tag again. Never move a tag.
