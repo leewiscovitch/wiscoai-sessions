@@ -228,7 +228,7 @@ Model: opus · Lane: lanex-design · After: Task 5 · Needs: nothing
 `beat.Check(b *Board, host string) (alive, lost []string)` (also run by every writing command for its own
 host); in `Snapshot`: each host's beat and `Silent(host) (since time.Time, ok bool)` (older than 6 minutes)
 
-- [ ] **Step 1:** Tests, with `LANEX_HOST`, `LANEX_BOOT_ID`, `LANEX_NOW` and a `sleep` as the session's process:
+- [x] **Step 1:** Tests, with `LANEX_HOST`, `LANEX_BOOT_ID`, `LANEX_NOW` and a `sleep` as the session's process:
   after `beat` the ref exists on the primary and names the lane, and the branch has no new commit; the `sleep`
   killed (its recorded PID, never a pattern), `beat` writes `state=lost`, one commit, the claim still there;
   `LANEX_BOOT_ID` changed (a power cut): every running lane of the host is `lost` with `note=host restarted`;
@@ -236,7 +236,7 @@ host); in `Snapshot`: each host's beat and `Silent(host) (since time.Time, ok bo
   WHAT has `host-a silent since`; `beat_future` (the beat's time 3 minutes ahead of the reader's clock: alive,
   not silent, the age column not negative); a lane started 2 minutes ago with no `session=`: `lost`, `note=never
   started`
-- [ ] **Step 2 to 4:** fail, implement, pass, commit, merge
+- [x] **Step 2 to 4:** fail, implement, pass, commit, merge
 
 ### Task 7: The release and the launcher
 
@@ -622,4 +622,23 @@ tasks must know:
 - **Not built, as planned:** `turn-end`'s cost and budget (Task 14; hooks.md "At the budget"); the liveness of
   "another live session" in a lane found by folder (Task 6: today any other `session=` counts as live)
 - `start` keeps the lane's note; `end` sets `stopped`, `note=session ended`, and drops `session=`, `boot=`, `pid=`
+
+### Task 6 (2026-12-08, opus): alive or not, merged
+
+`lanex beat`, `internal/beat` (`Check`, `Cmd`, the housekeeping), `board.Beat`, `Beats`, `PushBeat`, `Refresh`,
+`Snapshot.Alive`, `template/lanex-beat.{service,timer}` (user units, every two minutes). What later tasks must know:
+
+- **A beat is a blob pushed by force to `refs/beats/<host>`**; `Read` fetches `+refs/beats/*` from the remote that
+  answered. Tried first: a bare repo takes a ref to a blob
+- **Housekeeping** (`board.Housekeep`, set by `internal/beat`'s `init`): every `Write` runs it after the pending
+  writes, never under a hook's deadline; it fetches first (`Refresh`), since a check on an old copy found nothing.
+  That is one more fetch per write. Tasks 11 and 13 add their tidying (done lanes closed, reservations ended) there
+- **Seen from another host**, a fresh beat that does not name the lane counts as lost only when the beat is newer
+  than the lane's `since=`: a session started after the host's last beat is not shown lost for two minutes. A host
+  with no beat at all reads `<host> silent (no beat)`: before the timers are installed every lane with a session
+  reads so. format.md and commands.md say both
+- `lost` drops `session=`, `boot=`, `pid=` and `started=`, keeps the claims. The notes: `session gone`, `host
+  restarted`, `never started`
+- **Task 9 / the adopting project:** the beat's timer is a user unit (`loginctl enable-linger`); `lanex` must be on
+  its `PATH`
 

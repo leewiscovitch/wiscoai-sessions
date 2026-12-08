@@ -123,6 +123,28 @@ type Snapshot struct {
 	Lanes        map[string]map[string]string // by lane
 	Reservations []Reservation
 	Limits       map[string]string
+	Beats        map[string]Beat // by host
+}
+
+// Alive is a lane's liveness as another host sees it (format.md, "The beat"): "" with no session; "yes" when its
+// host's beat is fresh and names it; "lost" when the beat is fresh, newer than the lane's since=, and does not name
+// it (written lost only by that host); "silent" when the beat is not fresh or there is none.
+func (s *Snapshot) Alive(lane string) string {
+	rec := s.Lanes[lane]
+	if rec == nil || rec["session"] == "" {
+		return ""
+	}
+	bt, ok := s.Beats[rec["host"]]
+	if !ok || !bt.Fresh(s.Now) {
+		return "silent"
+	}
+	if bt.Names(lane) {
+		return "yes"
+	}
+	if since, err := time.Parse(time.RFC3339, rec["since"]); err == nil && !bt.Time.After(since) {
+		return "yes" // the beat is older than what the lane last did: not yet looked at
+	}
+	return "lost"
 }
 
 // LaneNames is the lanes' names, sorted.
@@ -168,6 +190,7 @@ func (b *Board) Snapshot(stale bool, asOf time.Time) (*Snapshot, error) {
 	if s.Limits, _, err = kv.LoadOrEmpty(filepath.Join(b.Dir, "limits")); err != nil {
 		return nil, exit.New(exit.Failed, "cannot read limits: %v", err)
 	}
+	s.Beats = b.Beats()
 	if !stale {
 		s.AsOf = now
 	}

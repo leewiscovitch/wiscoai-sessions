@@ -1,0 +1,14 @@
+# lanex's beat (docs/lanex/format.md, "The beat"): this host's check of its lanes' sessions, the lanes found gone
+# written lost, refs/beats/<host> pushed. A user unit of the user the sessions run as; started by lanex-beat.timer.
+# Install: copy both to ~/.config/systemd/user/, then
+#   systemctl --user daemon-reload && systemctl --user enable --now lanex-beat.timer
+#   loginctl enable-linger <user>    (so it runs with nobody logged in)
+[Unit]
+Description=lanex beat: this host's lanes alive or lost
+
+[Service]
+Type=oneshot
+# lanex must be on this PATH (the launcher in the clone of the rules' repo, after the switch)
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=lanex beat
+TimeoutStartSec=60

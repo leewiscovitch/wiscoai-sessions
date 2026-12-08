@@ -43,6 +43,11 @@ func Run(ctx context.Context, dir string, args ...string) (string, error) {
 
 // RunEnv is Run with extra environment lines (KEY=value) on top of this process's.
 func RunEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	return RunIn(ctx, dir, env, "", args...)
+}
+
+// RunIn is RunEnv with a text on git's stdin.
+func RunIn(ctx context.Context, dir string, env []string, stdin string, args ...string) (string, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, LocalTimeout)
@@ -57,6 +62,9 @@ func RunEnv(ctx context.Context, dir string, env []string, args ...string) (stri
 	cmd.Dir = dir
 	cmd.WaitDelay = time.Second // an ssh left holding the pipes does not hang the call
 	cmd.Env = append(baseEnv(), env...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb

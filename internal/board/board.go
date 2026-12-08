@@ -51,6 +51,20 @@ type Board struct {
 // work, never inside a flush).
 var FlushPending func(b *Board)
 
+// Housekeep is a writing command's housekeeping on its own host (format.md: lanes found lost; set by the beat
+// package). Write runs it after the pending writes, never inside itself, never under a hook's deadline.
+var Housekeep func(b *Board)
+
+// housekeep runs Housekeep once, not from inside itself or a flush.
+func (b *Board) housekeep() {
+	if Housekeep == nil || b.flushing || !b.Deadline.IsZero() {
+		return
+	}
+	b.flushing = true
+	defer func() { b.flushing = false }()
+	Housekeep(b)
+}
+
 // flush runs FlushPending once, not from inside itself.
 func (b *Board) flush() {
 	if FlushPending == nil || b.flushing {
@@ -235,6 +249,17 @@ func (b *Board) gitEnv(ctx context.Context, env []string, args ...string) (strin
 	return gitx.RunEnv(ctx, b.Dir, env, args...)
 }
 
+// gitStdin runs git in the clone with a text on its stdin.
+func (b *Board) gitStdin(stdin string, args ...string) (string, error) {
+	ctx := context.Background()
+	if !b.Deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, b.Deadline)
+		defer cancel()
+	}
+	return gitx.RunIn(ctx, b.Dir, nil, stdin, args...)
+}
+
 // fetch fetches the remote's main under the fetch timeout.
 func (b *Board) fetch(name string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), gitx.FetchTimeout)
@@ -308,6 +333,7 @@ func (b *Board) Read() (stale bool, asOf time.Time, err error) {
 		if err := b.resetTo(FetchedRef); err != nil {
 			return false, time.Time{}, err
 		}
+		b.fetchBeats(name)
 		stale = i > 0
 		break
 	}
@@ -324,6 +350,17 @@ func (b *Board) Read() (stale bool, asOf time.Time, err error) {
 		}
 	}
 	return stale, asOf, b.checkFormat()
+}
+
+// Refresh brings the clone to the primary's main, no fallback (a write's housekeeping reads what is there now).
+func (b *Board) Refresh() error {
+	if err := b.syncRemotes(context.Background()); err != nil {
+		return err
+	}
+	if err := b.fetchAndKeep(b.Primary()); err != nil {
+		return err
+	}
+	return b.resetTo(FetchedRef)
 }
 
 // StaleLine is the first line of a read's output when the primary did not answer.

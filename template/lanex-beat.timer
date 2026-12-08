@@ -1,0 +1,11 @@
+# Runs lanex-beat.service every two minutes: a beat is fresh for six, so a host is silent after three missed.
+[Unit]
+Description=lanex beat every two minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

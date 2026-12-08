@@ -3,6 +3,7 @@ package view
 import (
 	"encoding/json"
 	"io"
+	"sort"
 	"strconv"
 
 	"github.com/leewiscovitch/wiscoai-sessions/internal/board"
@@ -117,7 +118,7 @@ func JSON(w io.Writer, s *board.Snapshot) error {
 		prio, _ := strconv.Atoi(rec["priority"])
 		l := jsonLane{Lane: r.Lane, State: r.State, Reason: r.Reason, Repo: rec["repo"], Task: rec["task"],
 			Model: rec["model"], Needs: rec["needs"], Note: rec["note"], Holds: nz(r.Holds), Host: rec["host"],
-			Session: rec["session"], Question: rec["question"], Asked: rec["asked"], Plan: rec["plan"],
+			Session: rec["session"], Alive: s.Alive(r.Lane), Question: rec["question"], Asked: rec["asked"], Plan: rec["plan"],
 			TaskID: rec["task_id"], After: nz(queue.List(rec["after"], ",")), Hold: rec["hold"] == "1",
 			Priority: prio, Budget: rec["budget"], Spent: rec["spent"], Where: rec["where"], Array: rec["array"],
 			Pushed: rec["pushed"]}
@@ -138,6 +139,16 @@ func JSON(w io.Writer, s *board.Snapshot) error {
 	for _, r := range s.Reservations {
 		doc.Reservations = append(doc.Reservations, jsonReservation{ID: r.ID, Thing: r.Thing, For: r.For,
 			From: stamp(r.From, board.Stamp(r.From)), Until: stamp(r.Until, board.Stamp(r.Until)), Why: r.Why})
+	}
+	var hosts []string
+	for h := range s.Beats {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	for _, h := range hosts {
+		bt := s.Beats[h]
+		doc.Beats = append(doc.Beats, jsonBeat{Host: h, Time: stamp(bt.Time, board.Stamp(bt.Time)), Boot: bt.Boot,
+			Lanes: nz(bt.Lanes), Fresh: bt.Fresh(s.Now)})
 	}
 	for _, q := range Questions(s) {
 		doc.Questions = append(doc.Questions, jsonQuestion{Lane: q.Lane, Question: q.Question,

@@ -305,6 +305,19 @@ func ShowCmd(args []string, stdout io.Writer) error {
 		wt = path + "-" + lane
 	}
 	fmt.Fprintf(stdout, "worktree=%s\nbranch=%s\n", wt, lane)
+	if snap, err := b.Snapshot(stale, asOf); err == nil {
+		switch a := snap.Alive(lane); a {
+		case "":
+		case "silent":
+			if bt, ok := snap.Beats[rec["host"]]; ok {
+				fmt.Fprintf(stdout, "alive=silent since %s\n", board.Stamp(bt.Time))
+			} else {
+				fmt.Fprintln(stdout, "alive=silent (no beat)")
+			}
+		default:
+			fmt.Fprintf(stdout, "alive=%s\n", a)
+		}
+	}
 	fmt.Fprintln(stdout, "claims:")
 	things, err := Things(b.Dir)
 	if err != nil {

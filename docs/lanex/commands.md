@@ -430,7 +430,10 @@ Sets `spent=`. Prints nothing. Not an amount: exit 2.
 ### `lanex beat`
 
 This host's check (`format.md`, "The beat"): writes `lost` for each of its lanes found gone, then pushes
-`refs/beats/<host>`. Prints nothing. The primary out of reach: exit 3 (the timer's next run tries again).
+`refs/beats/<host>`. Prints nothing. The primary out of reach: exit 3 (the timer's next run tries again). The
+timer's units are `template/lanex-beat.{service,timer}` (every two minutes). A lane shown lost by another host's
+beat reads, in WHAT, `not in <host>'s beat`. Every writing command runs the same check for its host first, on the
+primary's board as fetched (not under a hook's deadline).
 
 ### `lanex report [--day <date>|--since <date>] [--json]`
 

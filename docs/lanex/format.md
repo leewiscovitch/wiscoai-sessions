@@ -252,8 +252,10 @@ host:
 
 - the host's beat is **fresh** (its `time` is less than 6 minutes behind the reader's clock, or ahead of it) and
   names the lane: alive
-- fresh and does not name it: lost (shown as such; written `lost` only by that host)
-- not fresh, or no beat: the stored state is shown with `<host> silent since <time>`
+- fresh, newer than the lane's `since=`, and does not name it: lost (shown as such; written `lost` only by that
+  host). A beat older than the lane's `since=` has not looked at it yet: alive
+- not fresh, or no beat: the stored state is shown with `<host> silent since <time>` (`<host> silent (no beat)`
+  when the host never beat: no timer there yet)
 
 A lane is **alive on its host** when the host's boot id equals `boot=` and the process `pid=` exists; a lane with
 `started=` and no `session=` is given two minutes from `started=` and is then lost (`note=never started`). A boot

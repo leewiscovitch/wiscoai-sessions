@@ -30,6 +30,7 @@ func (b *Board) Write(subject string, step func(tree string) error) error {
 // WriteAs is Write for a step that names the commit's subject itself (claim --any: the thing it found).
 func (b *Board) WriteAs(step func(tree string) (subject string, err error)) (err error) {
 	b.flush()
+	b.housekeep()
 	ctx := context.Background()
 	if err := b.syncRemotes(ctx); err != nil {
 		return err

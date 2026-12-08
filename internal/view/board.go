@@ -46,6 +46,14 @@ func Rows(s *board.Snapshot) []Row {
 		r := Row{Lane: name, State: rec["state"], Model: rec["model"], Since: parse(rec["since"]),
 			Holds: s.Holds(name), Rec: rec, Reason: queue.Reason(s, name)}
 		r.What = what(r)
+		switch s.Alive(name) {
+		case "silent":
+			r.What = Silent(s, rec["host"])
+		case "lost":
+			if r.State != "lost" {
+				r.State, r.What = "lost", "not in "+rec["host"]+"'s beat"
+			}
+		}
 		rows = append(rows, r)
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
@@ -89,6 +97,14 @@ func Rows(s *board.Snapshot) []Row {
 		rows = append(rows, *holders[n])
 	}
 	return rows
+}
+
+// Silent is a silent host's WHAT: "<host> silent since <HH:MM>" (its last beat), or "<host> silent (no beat)".
+func Silent(s *board.Snapshot, host string) string {
+	if bt, ok := s.Beats[host]; ok {
+		return host + " silent since " + queue.Clock(bt.Time)
+	}
+	return host + " silent (no beat)"
 }
 
 // what is the WHAT column: waiting "? <question>"; queued "(<reason>) <task>"; lost and paused the note; else the
