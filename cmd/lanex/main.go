@@ -33,10 +33,16 @@ var commands = map[string]func(args []string, stdout io.Writer) error{
 	"hook":    hook.Cmd,
 	"beat":    beat.Cmd,
 	"setup":   setupCmd,
+	"migrate": lanes.MigrateCmd,
+	"primary": primaryCmd,
+	"doctor":  doctorCmd,
 }
 
 const help = `lanex [--wide|--json]
 lanex setup --remote <name> <URL> [--primary]
+lanex primary <name>
+lanex doctor
+lanex migrate [--from <folder>]
 lanex thing add <thing> [<pool>...] | lanex thing rm <thing>
 lanex claim <thing> | --any <pool> [--lane <lane>] [--for "<text>"]
 lanex release <thing>
@@ -123,4 +129,28 @@ func setupCmd(args []string, stdout io.Writer) error {
 	}
 	fmt.Fprintln(os.Stderr, "lanex: "+line)
 	return nil
+}
+
+func primaryCmd(args []string, stdout io.Writer) error {
+	if len(args) != 1 {
+		return exit.New(exit.Usage, "usage: lanex primary <name>")
+	}
+	b, err := board.Open(board.HomeDir())
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	return b.SetPrimary(args[0])
+}
+
+func doctorCmd(args []string, stdout io.Writer) error {
+	if len(args) != 0 {
+		return exit.New(exit.Usage, "usage: lanex doctor")
+	}
+	b, err := board.Open(board.HomeDir())
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	return b.Doctor(stdout)
 }

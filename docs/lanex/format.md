@@ -163,8 +163,13 @@ landed), files and all: a write that failed leaves no commit or file to show in 
 
 1. Send what is in `$LANEX_HOME/pending` first (each as a write of its own, by these same steps)
 2. Read `primary` from the local copy; find that remote's URL in `$LANEX_HOME/remotes`. Unknown name: exit 3
-3. `git fetch <primary> main`, under the fetch timeout (5 s). It fails: **the write is refused, exit 3**, with
-   `lanex: the board's primary <name> is not reachable; nothing written`. Never a commit against a copy
+3. `git fetch <primary> main`, under the fetch timeout (5 s). It fails: the primary may have moved, so each
+   other remote is fetched; one whose `primary` names itself, set by a commit the local copy does not hold
+   (`git log -1 FETCH_HEAD -- primary`, not an ancestor of `refs/lanex/fetched`), is **followed**: its main
+   becomes the local copy, `lanex: <old> does not answer; <name> is the primary now, followed` on stderr, and the
+   step starts again at 2. A commit the copy holds is old news (a remote that missed a switch back) and is not
+   followed. None followed: **the write is refused, exit 3**, with `lanex: the board's primary <name> is not
+   reachable; nothing written`. Never a commit against a copy
 4. `git reset --hard FETCH_HEAD`. If `primary` in what was fetched names another remote, start again at 2
 5. Check the command's condition against these files (the claim file does not exist; the lane is `queued` and
    its reason `ready`; ...). It does not hold: nothing is committed; exit 1 with the command's message
@@ -187,7 +192,8 @@ own for housekeeping on its host, each by these steps: pending writes (1), lanes
 closed, reservations that ended.
 
 **Reading** (the board, `list`, `show`, `next`, the reasons): `git fetch <primary> main` under the timeout and
-`reset --hard`; when that fails, the same from each other remote in the order of `remotes`; when all fail, the
+`reset --hard`; when that fails, a primary that moved is followed as in the write's step 3 (the read is then
+not stale); else the same from each other remote in the order of `remotes`; when all fail, the
 board as last fetched (`refs/lanex/fetched`). Whenever the primary did not answer, the first line of the output is
 `board as of <time>: primary not reachable` (`<time>` the newest commit's time in what is shown), and the exit
 code is not changed by it.

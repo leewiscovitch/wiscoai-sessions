@@ -267,16 +267,16 @@ Model: opus · Lane: lanex-design · After: Task 4, Task 6 · Needs: nothing
 **Files:** Create `internal/board/{migrate,doctor,primary}.go`, `tests/go/migrate_test.sh`; Modify
 `rules/lanes.md`, `rules/handover-start.md`, `template/`
 
-- [ ] **Step 1:** Tests: `migrate` from a `LANEX_HOME` made by `bin/lanex` (two lanes, one `open`, one claim):
+- [x] **Step 1:** Tests: `migrate` from a `LANEX_HOME` made by `bin/lanex` (two lanes, one `open`, one claim):
   the board holds the same claims and lanes, `open` as `queued`, `repo=` as names with `repos` written, and a
   second `migrate` refuses (exit 1); `primary other`: the file names `other`, the commit is on `other`, a home
   that knew only the old primary and cannot reach it follows; `doctor` with the two remotes apart: different
   files merged and both pushed; the same thing claimed on both: exit 1, both holders printed, nothing changed
-- [ ] **Step 2 to 3:** fail, implement, pass
-- [ ] **Step 4:** The rules, inside their word limits: `lanes.md` names the board in git and that state comes
+- [x] **Step 2 to 3:** fail, implement, pass
+- [x] **Step 4:** (moved into Task 9 Step 3, see the status notes) The rules, inside their word limits: `lanes.md` names the board in git and that state comes
   from hooks; `handover-start.md`'s lane lines stay true (`lanex state`, `lanex show`). `tests/rules_test.sh`
   passes
-- [ ] **Step 5:** commit; merge
+- [x] **Step 5:** commit; merge
 
 ### Task 9: The switch
 
@@ -292,7 +292,12 @@ stopped or closed (his moment); the adopting project's own lane for its side
   `build/lanex` side by side: every lane and claim the same
 - [ ] **Step 3:** One commit: `bin/lanex` becomes the launcher (`git mv bin/lanex-launch bin/lanex`; the script
   goes, git keeps it), `tests/go/*` move to `tests/` in place of the three old files, `AGENTS.md` and the README
-  say so. `./test`; merge with the **old** script's `lanex merge` one last time
+  say so. `./test`; merge with the **old** script's `lanex merge` one last time. The same commit: `rules/lanes.md`'s
+  first bullet ends `... `lanex show <lane>` the why. The board is one git repo for every host; hooks report each
+  session's state.` (the six files then hold 1625 words, the limit; counted 2026-12-08), and
+  `tests/go/migrate_test.sh` writes the script's home by hand (its head says how: `things`, `claims/<thing>` with
+  `lane= for= since=`, `lanes/<lane>` with `repo= worktree= branch= task= model= needs= state= note= since=`),
+  since the script it calls is gone
 - [ ] **Step 4:** On each host: the next session's pull brings the launcher; `lanex --version`; a throw-away
   lane opened, a session started in it by the owner, the board seen `running` then `idle` by the hooks alone,
   merged, closed. The main host's power is not cut for a test: `LANEX_BOOT_ID` stands in for it (Task 6)
@@ -645,3 +650,32 @@ tasks must know:
 - **Task 9 / the adopting project:** the beat's timer is a user unit (`loginctl enable-linger`); `lanex` must be on
   its `PATH`
 
+### Task 8 (2026-12-08, opus): moving over, in code, merged
+
+`lanex migrate`, `lanex primary`, `lanex doctor`, the following of a moved primary; `tests/go/migrate_test.sh`.
+Nothing live was switched; `bin/lanex` is still the script. What Task 9 must know:
+
+- **Where the code is:** `migrate` in `internal/lanes/migrate.go`, not `internal/board` as the Files line had it
+  (it needs the repos map and the lane records, and `board` cannot import `lanes`); `internal/board/primary.go`
+  (`SetPrimary`, `follow`), `internal/board/doctor.go` (`Doctor`)
+- **The rules are not changed here:** every session on every host reads `lanes.md` now, before the switch; a line
+  saying the board is in git and hooks report the state would be false until Task 9, and a session might stop
+  reporting. The sentence, counted to fit, is in Task 9 Step 3. `handover-start.md`'s lane lines (`lanex state`,
+  `lanex show`) stay true as they are; `template/` needs nothing for this task
+- **Following** (format.md write step 3, Read): a primary that does not answer sends the host to the other remotes;
+  one whose `primary` names itself, set in a commit the host's copy does not hold, is followed (reads too, not
+  stale). A commit the copy holds is old news: a remote that missed a switch back is not followed (tested)
+- **The reviewer's fourth (Task 2's notes), closed as far as the design allows:** `primary` pushes the switch to
+  every remote, the old primary too, so a host that reaches only the old one follows by step 4. Still open, as the
+  design accepts: the old primary out of reach during the switch, and a host that reaches only it. Seen in the
+  test: a host that followed `other` keeps writing to `other` after a switch back that `other` missed; `doctor`
+  shows it (`apart`) and merges or names the conflict
+- **`doctor`'s statuses** add `same` and `empty` to the contract's list; a merge is a real merge commit (`--no-ff`,
+  subject `doctor -`), so the journal keeps both sides' commits; a conflict changes nothing on any remote, also
+  not the behind ones. It re-reads `primary` from the primary first
+- **`primary` on a new primary that is apart** from this copy: exit 1, run `doctor` first (new in commands.md)
+- **For Step 2:** `migrate` keeps a lane's state but `open` (`queued`); it refuses a lane whose `worktree=` is not
+  `<repo>-<lane>` or whose repo name maps elsewhere in `repos`, before writing anything. It does not refuse a
+  `running` lane: the owner's "no lane running" is checked by eye (`lanex` before it)
+- **Found:** `main` failed `tests/rules_test.sh` during this task (`rules/coordinator.md` 740 words, commit
+  9737a22, not this lane's); the coordinator was told

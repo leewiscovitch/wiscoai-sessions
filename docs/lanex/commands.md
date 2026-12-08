@@ -284,38 +284,63 @@ wrong kind is exit 2, `lanex: bad limit '<key>=<value>'`.
 
 ### `lanex primary <name>`
 
-The owner's command. Rewrites `primary` in one commit and pushes it **to the remote named**, which becomes the
-primary. Prints `lanex: the primary is now <name>`. A name not in `remotes`: exit 2. The new primary lacks
-commits this host has seen on the old one: they are pushed with it (this host's copy is the newest it knows).
-The new primary cannot be reached: exit 3, nothing changed.
+The owner's command. Rewrites `primary` in one commit (`primary - <name>`) on this host's newest copy of the board
+and pushes it **to the remote named**, which becomes the primary. Prints `lanex: the primary is now <name>`
+(also when it already was; then no commit). Commits the new primary lacks go with it (this host's copy is the
+newest it knows); a new primary with commits the copy lacks is taken first when it is only ahead. Then the commit
+is pushed to every other remote, the old primary among them, so a host that reaches only the old one reads the
+switch there and follows (`format.md`, the write's step 4); a remote out of reach is `lanex: warning: <remote> not
+updated` and `lanex doctor` brings it up later.
+
+| Case | Exit |
+|---|---|
+| done | 0 |
+| the new primary and this host's copy are apart (`lanex: <name> and this host's copy of the board are apart; run lanex doctor first`) | 1 |
+| no name (the usage line); a name not in `remotes` (`lanex: unknown remote '<name>' (not in <home>/remotes)`) | 2 |
+| the new primary cannot be reached (`lanex: the remote <name> is not reachable; nothing changed`) | 3 |
 
 A host follows by itself: when its primary does not answer and another remote's `primary` names that remote in a
-commit newer than the host's copy, that remote is the primary from then on.
+commit the host's copy does not hold, that remote is the primary from then on (`format.md`, the write's step 3).
+The split this leaves open, as the design says: the owner switches while a remote is out of reach, and a host
+that reaches only that remote goes on writing there. `lanex doctor` finds it.
 
 ### `lanex doctor`
 
-Compares the remotes. Prints one line per remote (`<name>  <commit>  <the commit's time>  primary|behind
-<n>|ahead <n>|apart|not reachable`), then:
+Compares the remotes: fetches each one's main, then prints one line per remote, the primary first
+(`<name>  <commit, 7>  <the commit's time>  primary|same|behind <n>|ahead <n>|apart`; `<name>  -  -  not
+reachable|empty`), then:
 
-- all the same, or others only behind: they are pushed up to date; exit 0
-- a remote has commits the primary lacks, in other files than the primary changed since they parted: merged in
-  one commit (`doctor -`) and pushed to all; `lanex: merged <n> commit(s) from <remote>`; exit 0
+- all the same, or others only behind or empty: they are pushed up to date; exit 0
+- a remote has commits the primary lacks (`ahead`, `apart`), in other files than the primary changed since they
+  parted: merged in one merge commit (`doctor -`) and pushed to the primary, then to all;
+  `lanex: merged <n> commit(s) from <remote>`; exit 0
 - the same file changed on both sides: nothing is changed; for each, `lanex: <file> differs: <primary> has
-  <lane> since <since>, <remote> has <lane> since <since>` (for a claim; for any other file the two commits);
-  exit 1. The owner mends by hand (`format.md`)
+  <lane> since <since>, <remote> has <lane> since <since>` (for a claim, `no claim` for a side without one; for
+  any other file the commit that last changed it on each side, `none` for a side without it), then `lanex:
+  nothing changed; mend by hand (format.md "Mending by hand"), then lanex doctor`; exit 1. Two remotes with no
+  common history: `lanex: <primary> and <remote> share no history`, the same
+- the primary out of reach: its line, `lanex: the board's primary <name> is not reachable; nothing changed`, exit 3
 
-It also says: a `$LANEX_HOME/repos` path that is missing, lines of `pending` and their age, a board `format`
-newer than this binary. Each is a line `lanex: ...` and makes the exit 1.
+It also says: a remote out of reach (its line), one that could not be pushed (`lanex: <remote> not updated:
+...`), a `$LANEX_HOME/repos` path that is missing (`lanex: repo <name>: <path> is missing`), the lines of
+`pending` (`lanex: <n> pending write(s), the oldest from <time>`). Each makes the exit 1, after the rest is done.
+A board `format` newer than this binary: `lanex: the board is format <n>, this lanex reads format <m>; update
+lanex`, nothing merged, exit 1. `doctor` sends no pending writes (it reports them).
 
 ### `lanex migrate [--from <folder>]`
 
-Once, on the main host, with no lane running. Reads the script's files (`things`, `claims/`, `lanes/` in
-`--from`, by default `$LANEX_HOME`) into the board: the things as they are; each claim with `host=` this host;
-each lane with `repo=` as the path's last part (the path into `repos`), `open` as `queued`, `worktree=` and
-`branch=` dropped, `host=` this host. One commit, `migrate -`. Prints `lanex: migrated <n> thing(s), <n>
-claim(s), <n> lane(s)`. The board already has a lane, a claim or a thing: exit 1, `lanex: the board is not
-empty; nothing migrated`. A lane whose `worktree=` is not `<repo>-<lane>`: exit 1, naming it. The old files are
-left as they are.
+Once, on the main host, with no lane running, after `setup`. Reads the script's files (`things`, `claims/`,
+`lanes/` in `--from`, by default `$LANEX_HOME`) into the board: the things as they are; each claim with `host=`
+this host; each lane with `repo=` as the path's last part (the path into `repos`, added there when new), `open` as
+`queued`, `worktree=` and `branch=` dropped, `host=` this host, every other key as it is. One commit, `migrate -`.
+Prints `lanex: migrated <n> thing(s), <n> claim(s), <n> lane(s)`. The old files are left as they are: the script
+reads them until the switch.
+
+| Case | Exit |
+|---|---|
+| migrated | 0 |
+| the board already has a lane, a claim or a thing (`lanex: the board is not empty; nothing migrated`); a lane whose `worktree=` is not `<repo>-<lane>` (`lanex: lane <lane>: its worktree= is '<x>', not <repo>-<lane>; mend <folder>/lanes/<lane> by hand`) or has no `repo=`; two repos of one name, or a name `repos` maps to another path (`lanex: repo name <name> is <path> here`). Nothing is written | 1 |
+| no `things` in the folder (`lanex: <folder>/things cannot be read`) | 3 |
 
 ## A lane's life
 

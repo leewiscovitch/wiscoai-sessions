@@ -52,6 +52,13 @@ func (b *Board) WriteAs(step func(tree string) (subject string, err error)) (err
 		}
 		// 3: fetch; out of reach, nothing is written (never a commit against a copy)
 		if err := b.fetchAndKeep(primary); err != nil {
+			// the owner may have moved the primary meanwhile (commands.md "lanex primary"): followed, again at 2
+			if b.follow(primary) != "" {
+				if switches++; switches > Attempts {
+					return exit.New(exit.Failed, "the board's primary keeps changing; nothing written")
+				}
+				continue
+			}
 			return exit.New(exit.Failed, "the board's primary %s is not reachable; nothing written", primary)
 		}
 		// 4: the fetched board; it may name another primary
@@ -214,9 +221,22 @@ func rejected(out string) bool {
 
 // commit makes the one commit, the author and committer the calling lane at this host, at the clock's time.
 func (b *Board) commit(ctx context.Context, subject string) error {
-	now, err := Now()
+	env, err := b.commitEnv()
 	if err != nil {
 		return err
+	}
+	if _, err := b.gitEnv(ctx, env, "commit", "--quiet", "--no-verify", "-m", subject); err != nil {
+		return exit.New(exit.Failed, "%v", err)
+	}
+	return nil
+}
+
+// commitEnv is the environment that makes a commit's author and committer the calling lane at this host, at the
+// clock's time (a commit and doctor's merge).
+func (b *Board) commitEnv() ([]string, error) {
+	now, err := Now()
+	if err != nil {
+		return nil, err
 	}
 	name := b.Author
 	if name == "" {
@@ -228,18 +248,18 @@ func (b *Board) commit(ctx context.Context, subject string) error {
 		"GIT_AUTHOR_NAME=" + name, "GIT_AUTHOR_EMAIL=" + email, "GIT_AUTHOR_DATE=" + date,
 		"GIT_COMMITTER_NAME=" + name, "GIT_COMMITTER_EMAIL=" + email, "GIT_COMMITTER_DATE=" + date,
 	}
-	if _, err := b.gitEnv(ctx, env, "commit", "--quiet", "--no-verify", "-m", subject); err != nil {
-		return exit.New(exit.Failed, "%v", err)
-	}
-	return nil
+	return env, nil
 }
 
-// pushOthers brings every other remote up to the primary's main; a failure is a warning only.
-func (b *Board) pushOthers(primary string) {
+// pushOthers brings every remote but those named (the primary) up to this copy's main; a failure is a warning.
+func (b *Board) pushOthers(skip ...string) {
 	rs, _ := b.Remotes()
+next:
 	for _, r := range rs {
-		if r.Name == primary {
-			continue
+		for _, s := range skip {
+			if r.Name == s {
+				continue next
+			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), gitx.FetchTimeout)
 		_, err := b.git(ctx, "push", "--quiet", r.Name, "HEAD:refs/heads/main")

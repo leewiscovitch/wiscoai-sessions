@@ -327,7 +327,18 @@ func (b *Board) Read() (stale bool, asOf time.Time, err error) {
 	}
 	stale = true
 	for i, name := range order {
-		if name == "" || b.fetchAndKeep(name) != nil {
+		if name == "" {
+			continue
+		}
+		if b.fetchAndKeep(name) != nil {
+			// the primary does not answer: one that moved is followed, and is not a stale read
+			if i == 0 {
+				if f := b.follow(name); f != "" {
+					b.fetchBeats(f)
+					stale = false
+					break
+				}
+			}
 			continue
 		}
 		if err := b.resetTo(FetchedRef); err != nil {
@@ -358,6 +369,9 @@ func (b *Board) Refresh() error {
 		return err
 	}
 	if err := b.fetchAndKeep(b.Primary()); err != nil {
+		if b.follow(b.Primary()) != "" {
+			return nil
+		}
 		return err
 	}
 	return b.resetTo(FetchedRef)
