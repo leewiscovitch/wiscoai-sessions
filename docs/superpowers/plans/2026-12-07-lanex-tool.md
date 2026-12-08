@@ -258,7 +258,7 @@ network and an older binary there: runs the newest one there and says so on stde
 - [ ] **Step 3:** `test.yml`: `./test` on every push. `release.yml`: on a tag `v*`, build `linux/amd64` and
   `linux/arm64` (static, `CGO_ENABLED=0`), attach them. `version` holds `0.1.0`; `checksums` is filled by the
   release's own numbers in the commit after the tag (the steps written into `docs/lanex/commands.md` "A release")
-- [ ] **Step 4:** commit; merge; ask the owner; on his yes the tag, then the checksums' commit
+- [x] **Step 4:** commit; merge; ask the owner; on his yes the tag, then the checksums' commit (v0.1.0 published 2026-12-08)
 
 ### Task 8: Moving over, in code
 
