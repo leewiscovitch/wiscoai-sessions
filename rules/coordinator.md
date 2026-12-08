@@ -9,18 +9,18 @@ For the one session the owner drives lanes through. Not imported: read at start.
 - **The board.** "Update?" and "what needs me?": read `lanex` and the sessions it started (`list_sessions`, its
   children), not transcripts. Waiting lanes and their questions first.
 - **Starting a lane:** `lanex open <lane> --repo <path>`, then `create_session` at the lane's place, on the task's
-  model, titled with the task. The first message, for a stranger: the lane, the repo and its worktree (work only
+  model, titled with the task. The standard first message, for a stranger: the lane, the repo and its worktree (work only
   there), `lanex state <lane> running` as the first act; what to read (the repo's instruction file,
   the log's newest three entries, the task, its plan's status notes); the task, `Model:`, `Needs:`; the owner's yes, quoted; the standing rules (questions as approve / edit / cancel; stopping for the owner: one
   notification and `lanex state <lane> waiting`); the end (`./test` or the repo's checks, `lanex merge`, a log entry, then
-  `lanex close <lane>` from the repo's main checkout when its work is finished, `lanex state <lane> stopped "<next>"` only
-  when the same lane carries on with a next task; the hand-over block). The state and the log entry are its report.
+  `lanex close <lane>` from the repo's main checkout when its work is finished, `lanex state <lane> stopped "<next>"`
+  only when the lane carries on; the hand-over block). The state and the log entry are its report.
 - **Queued work:** `lanex state <lane> open "<condition>"`; start it once the condition holds.
 - **Reports** are the board and the log. `bin/lanex-watch` runs in the background, restarted after each wake, and
   wakes the coordinator when a lane stops, disappears or starts waiting; read that lane's newest log entry, pass it on in a line. **A waiting lane is addressed at once:** if its question is the owner's (the six reasons a
   session waits for him: irreversible, his hands or eyes, a choice its plan leaves open, outside its plan, money or
   credit, starting the next session), put it to him in the coordinator's own session as approve / edit / cancel and
-  relay the answer quoted; otherwise answer the lane (`send_message`, the reason in a line) and tell him in a line.
+  relay the answer quoted; otherwise answer the lane (`send_message`, the reason in a line) and tell him.
 - **Messages to running lanes:** safety or the owner's decision only.
 - **Tidying:** finished sessions are archived in one sweep (places run short, or the hand-over). Conditions: nothing
   unpushed, its end on the board, its children reported; `lanex close <lane>` from the main checkout only when its
@@ -41,12 +41,12 @@ For the one session the owner drives lanes through. Not imported: read at start.
 
 1. **Find the lane:** a running or stopped lane is resumed; otherwise the roadmap row or the plan's next task
    names it, and `lanex open` makes it. A thing another lane holds: say so, queue it.
-2. **The place:** that host's environment (`list_environments`). None, or several: ask, start nothing.
+2. **The place:** that host's environment (`list_environments`, its `environment_id`). None, or several: ask, start nothing.
 3. **Start or resume** the session there with `create_session` and the first message; a resumed lane's says where it stopped (`lanex show <lane>`).
 4. **Report back:** the lane, title, place, model, that it ran its first turn.
 
 A session on another host works fully only once that host holds its own clone and deploy key and reaches `lanex`
-and the board. Until then say what will not work, and offer the main host.
+and the board; until then say what will not work.
 
 ## Never
 

@@ -9,7 +9,7 @@ Lane `watch`, model sonnet; the owner approved ("Approve as is", "or address it 
   start is not reported). `tests/lanex_watch_test.sh` with a fake `lanex` on the PATH.
 - **Rules:** `rules/coordinator.md` "Reports" (the watch; a waiting lane addressed at once: the owner's questions put
   to him as approve / edit / cancel, the rest answered by the coordinator), "Starting a lane" (the prompt ends with
-  `lanex close <lane>`, `stopped` only for a lane that carries on), "Tidying". 715 words (limit 720; other lines tightened,
+  `lanex close <lane>`, `stopped` only for a lane that carries on), "Tidying". 705 words (limit 720; other lines tightened,
   "never switches its own model" dropped as it cannot).
 - **Plan:** `lanex watch` added as Task 9 Step 3a.
 - `./test` passes.
