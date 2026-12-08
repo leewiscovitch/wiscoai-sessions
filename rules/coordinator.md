@@ -12,7 +12,8 @@ For the one session the owner drives lanes through. Not imported: read at start.
   model, titled with the task. The standard first message, for a stranger: the lane, the repo and its worktree (work only
   there), `lanex state <lane> running` as the first act; what to read (the repo's instruction file,
   the log's newest three entries, the task, its plan's status notes); the task, `Model:`, `Needs:`; the owner's yes, quoted; the standing rules (questions as approve / edit / cancel; stopping for the owner: one
-  notification and `lanex state <lane> waiting`); the end (`./test` or the repo's checks, `lanex merge`, a log entry, then
+  notification and `lanex state <lane> waiting`, the question as the message's last line and the turn ended: no
+  question box, which holds the turn and keeps a relayed answer queued); the end (`./test` or the repo's checks, `lanex merge`, a log entry, then
   `lanex close <lane>` from the repo's main checkout when its work is finished, `lanex state <lane> stopped "<next>"`
   only when the lane carries on; the hand-over block). The state and the log entry are its report.
 - **Queued work:** `lanex state <lane> open "<condition>"`; start it once the condition holds.
@@ -20,7 +21,7 @@ For the one session the owner drives lanes through. Not imported: read at start.
   wakes the coordinator when a lane stops, disappears or starts waiting; read that lane's newest log entry, pass it on in a line. **A waiting lane is addressed at once:** if its question is the owner's (the six reasons a
   session waits for him: irreversible, his hands or eyes, a choice its plan leaves open, outside its plan, money or
   credit, starting the next session), put it to him in the coordinator's own session as approve / edit / cancel and
-  relay the answer quoted; otherwise answer the lane (`send_message`, the reason in a line) and tell him.
+  relay the answer quoted, `interrupt_session` first (it closes a question box the lane opened anyway); otherwise answer the lane (`send_message`, the reason in a line) and tell him.
 - **Messages to running lanes:** safety or the owner's decision only.
 - **Tidying:** finished sessions are archived in one sweep (places run short, or the hand-over). Conditions: nothing
   unpushed, its end on the board, its children reported; `lanex close <lane>` from the main checkout only when its
