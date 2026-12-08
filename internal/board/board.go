@@ -40,7 +40,25 @@ type Board struct {
 	Dir    string // the clone: $LANEX_HOME/board
 	Host   string // this host's name
 	Author string // the calling lane, the commits' author ("-": none)
-	lock   *os.File
+	// Deadline, when set, bounds everything the board does: every git call, the lock's wait, the watch of a push
+	// (a hook's whole run has 2 s, hooks.md)
+	Deadline time.Time
+	lock     *os.File
+	flushing bool
+}
+
+// FlushPending sends $LANEX_HOME/pending (set by the hook package; called by Read and Write before their own
+// work, never inside a flush).
+var FlushPending func(b *Board)
+
+// flush runs FlushPending once, not from inside itself.
+func (b *Board) flush() {
+	if FlushPending == nil || b.flushing {
+		return
+	}
+	b.flushing = true
+	defer func() { b.flushing = false }()
+	FlushPending(b)
 }
 
 // HomeDir is $LANEX_HOME, else ~/.local/state/lanex.
@@ -62,6 +80,15 @@ func Host() string {
 	return strings.ToLower(h)
 }
 
+// BootID is this host's boot id: $LANEX_BOOT_ID, else the kernel's (format.md, "The beat").
+func BootID() string {
+	if id := os.Getenv("LANEX_BOOT_ID"); id != "" {
+		return id
+	}
+	data, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return strings.TrimSpace(string(data))
+}
+
 // Now is the clock: $LANEX_NOW (RFC 3339) when set, in UTC, to the second.
 func Now() (time.Time, error) {
 	if s := os.Getenv("LANEX_NOW"); s != "" {
@@ -78,12 +105,15 @@ func Now() (time.Time, error) {
 func Stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05Z") }
 
 // Open opens the host's clone and takes the local lock. No clone: exit 3, run lanex setup.
-func Open(home string) (*Board, error) {
+func Open(home string) (*Board, error) { return OpenUntil(home, time.Time{}) }
+
+// OpenUntil is Open with a deadline for everything the board does (zero: none).
+func OpenUntil(home string, deadline time.Time) (*Board, error) {
 	dir := filepath.Join(home, "board")
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
 		return nil, exit.New(exit.Failed, "no board in %s; run lanex setup", home)
 	}
-	b := &Board{Home: home, Dir: dir, Host: Host(), Author: "-"}
+	b := &Board{Home: home, Dir: dir, Host: Host(), Author: "-", Deadline: deadline}
 	if err := b.takeLock(); err != nil {
 		return nil, err
 	}
@@ -108,6 +138,9 @@ func (b *Board) takeLock() error {
 		return exit.New(exit.Failed, "cannot open %s/lock: %v", b.Home, err)
 	}
 	deadline := time.Now().Add(LockWait)
+	if !b.Deadline.IsZero() && b.Deadline.Before(deadline) {
+		deadline = b.Deadline
+	}
 	for {
 		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
@@ -189,7 +222,17 @@ func (b *Board) syncRemotes(ctx context.Context) error {
 
 // git runs git in the clone.
 func (b *Board) git(ctx context.Context, args ...string) (string, error) {
-	return gitx.Run(ctx, b.Dir, args...)
+	return b.gitEnv(ctx, nil, args...)
+}
+
+// gitEnv runs git in the clone with extra environment lines, inside the board's deadline.
+func (b *Board) gitEnv(ctx context.Context, env []string, args ...string) (string, error) {
+	if !b.Deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, b.Deadline)
+		defer cancel()
+	}
+	return gitx.RunEnv(ctx, b.Dir, env, args...)
 }
 
 // fetch fetches the remote's main under the fetch timeout.
@@ -241,6 +284,7 @@ func (b *Board) checkFormat() error {
 // that does, else leaves the local copy. stale is true unless the primary answered; asOf is then the newest
 // commit's time in what is shown. A board of a newer format: exit 3.
 func (b *Board) Read() (stale bool, asOf time.Time, err error) {
+	b.flush()
 	ctx := context.Background()
 	if err := b.syncRemotes(ctx); err != nil {
 		return false, time.Time{}, err

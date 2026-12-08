@@ -29,6 +29,7 @@ func (b *Board) Write(subject string, step func(tree string) error) error {
 
 // WriteAs is Write for a step that names the commit's subject itself (claim --any: the thing it found).
 func (b *Board) WriteAs(step func(tree string) (subject string, err error)) (err error) {
+	b.flush()
 	ctx := context.Background()
 	if err := b.syncRemotes(ctx); err != nil {
 		return err
@@ -161,13 +162,16 @@ const LandWait = 15 * time.Second
 // landed: the commit reaches the primary's main within LandWait (asked once a second).
 func (b *Board) landed(primary, commit string) bool {
 	deadline := time.Now().Add(LandWait)
+	if !b.Deadline.IsZero() && b.Deadline.Before(deadline) {
+		deadline = b.Deadline
+	}
 	for {
 		if b.fetch(primary) == nil {
 			if _, err := b.git(context.Background(), "merge-base", "--is-ancestor", commit, "FETCH_HEAD"); err == nil {
 				return true
 			}
 		}
-		if time.Now().After(deadline) {
+		if time.Now().Add(time.Second).After(deadline) {
 			return false
 		}
 		time.Sleep(time.Second)
@@ -223,7 +227,7 @@ func (b *Board) commit(ctx context.Context, subject string) error {
 		"GIT_AUTHOR_NAME=" + name, "GIT_AUTHOR_EMAIL=" + email, "GIT_AUTHOR_DATE=" + date,
 		"GIT_COMMITTER_NAME=" + name, "GIT_COMMITTER_EMAIL=" + email, "GIT_COMMITTER_DATE=" + date,
 	}
-	if _, err := gitx.RunEnv(ctx, b.Dir, env, "commit", "--quiet", "--no-verify", "-m", subject); err != nil {
+	if _, err := b.gitEnv(ctx, env, "commit", "--quiet", "--no-verify", "-m", subject); err != nil {
 		return exit.New(exit.Failed, "%v", err)
 	}
 	return nil

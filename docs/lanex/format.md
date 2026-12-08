@@ -270,7 +270,7 @@ The host's own files, in `${LANEX_HOME:-$HOME/.local/state/lanex}`. None is in t
 | `remotes` | `<name> <URL>` per line, in the order reads fall back |
 | `repos` | `<name> <path>` per line: the main checkout of each repo this host has. Added to by `open --repo <path>` |
 | `starter` | one line: a command. `start` runs it with four arguments: the lane, the worktree, the model, the first message's file |
-| `pending` | writes a hook could not send, one per line, fields separated by tabs: the time, the hook's event, the lane, the host, the state the lane was in, then `key=value` for each field of the event. Sent by the next write (step 1); one whose lane is no longer in that state, or no longer on that host, is dropped. `lanex` removes each line as it is sent or dropped |
+| `pending` | writes a hook could not send, one per line, fields separated by tabs: the time, the hook's event, the lane, the host, the state the lane was in, then `key=value` for each field of the event. Sent by the next write (step 1) and by every read; one whose lane is no longer in that state, or no longer on that host (but for a `start`), is dropped. A flush first moves the file to `pending.sending` (a hook's append meanwhile starts a new `pending`); the first line that cannot be sent goes back, with the rest, in front of the new file. A line that cannot be read is dropped |
 | `lock` | an empty file, locked (`flock`) by a `lanex` for as long as it works in `board/`: two sessions on one host share the clone. A hook that does not get it within its deadline writes to `pending` (appending needs no lock) |
 | `messages/<lane>` | the first message `start` wrote |
 | `cost/<session id>` | the cost the status line last gave (`hooks.md`), one amount |

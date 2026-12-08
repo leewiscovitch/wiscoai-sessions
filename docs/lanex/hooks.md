@@ -85,14 +85,24 @@ command still reports to its lane, and a session that belongs to no lane costs o
 ## The session's process
 
 `pid=` and liveness need the session program's process id. **Not documented:** the pages do not say that the hook
-is a child of the session program, and no input field holds a process id. Task 5 tries, in this order, and writes
-the result here:
+is a child of the session program, and no input field holds a process id. `lanex hook start` takes the nearest
+ancestor of the hook (up to eight up) whose command line is a session's own:
 
-1. the hook's parent process, when its command line is the session program's;
-2. the nearest ancestor that is;
-3. neither can be found: `pid=` stays empty, and such a lane is judged by the boot id and by `SessionEnd` only
-   (a session that crashed on a host that stayed up then reads `running` until someone looks; the beat says
-   `no pid` in its note).
+- **Seen on 2026-12-08**, on a host that serves sessions by remote control (from a session's own shell, reading
+  `/proc/<pid>/cmdline` up the chain): the session's process is `<home>/.local/share/claude/versions/<version>
+  --print --sdk-url ... --session-id ...`: its first word's last part is the version, not `claude`. Above it
+  runs `claude remote-control ...`, the server every session of that host shares, and above that its keeper
+  (a shell loop in `tmux`). The server must never be taken for the session: a lane would then read alive as long
+  as the host serves anyone
+- **The rule:** a command line whose first word's last part is `claude` or whose first word holds
+  `/claude/versions/`, or node running the package's script; never one with the word `remote-control`. None found:
+  `pid=` stays empty, and such a lane is judged by the boot id and by `SessionEnd` only (a session that crashed on a
+  host that stayed up then reads `running` until someone looks; the beat says `no pid` in its note)
+- **The seam** `LANEX_SESSION_PID` (commands.md) stands in for the search in tests
+- **Not tried yet,** needing a live session with these hooks in its settings (the switch, plan Task 9, step 4):
+  that the hook's chain does reach the session's process (a hook may be run through a shell of its own); that
+  `agent_id` is absent in the main session; whether a dismissed dialog fires `PostToolUseFailure`; whether
+  `idle_prompt` fires after an interrupt
 
 ## The cost so far
 

@@ -378,3 +378,35 @@ func LogCmd(args []string, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "%s/%s-%s-%s.md\n", dir, t.Format("2006-01-02-1504"), lane, slug)
 	return nil
 }
+
+// AskCmd is `lanex ask "<question>" [--lane <lane>]`: a question asked without the dialog; the lane waits.
+func AskCmd(args []string, stdout io.Writer) error {
+	opts, rest, err := flags(args, map[string]string{"--lane": "--lane needs a name"})
+	if err != nil {
+		return err
+	}
+	if len(rest) != 1 || strings.TrimSpace(rest[0]) == "" {
+		return exit.New(exit.Usage, `usage: lanex ask "<question>" [--lane <lane>]`)
+	}
+	question := kv.Clean(rest[0])
+	b, err := openBoard()
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+	lane, err := Resolve(b, opts["--lane"])
+	if err != nil {
+		return err
+	}
+	b.Author = lane
+	at := now()
+	return b.Write("ask "+lane, func(tree string) error {
+		rec, err := mustLane(tree, lane)
+		if err != nil {
+			return err
+		}
+		SetState(rec, "waiting", rec["note"], at)
+		rec["question"], rec["asked"] = question, at
+		return Save(tree, lane, rec)
+	})
+}

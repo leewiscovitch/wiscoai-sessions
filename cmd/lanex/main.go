@@ -10,6 +10,7 @@ import (
 
 	"github.com/leewiscovitch/wiscoai-sessions/internal/board"
 	"github.com/leewiscovitch/wiscoai-sessions/internal/exit"
+	"github.com/leewiscovitch/wiscoai-sessions/internal/hook"
 	"github.com/leewiscovitch/wiscoai-sessions/internal/lanes"
 )
 
@@ -27,6 +28,8 @@ var commands = map[string]func(args []string, stdout io.Writer) error{
 	"merge":   lanes.MergeCmd,
 	"close":   lanes.CloseCmd,
 	"log":     lanes.LogCmd,
+	"ask":     lanes.AskCmd,
+	"hook":    hook.Cmd,
 	"setup":   setupCmd,
 }
 
@@ -42,6 +45,8 @@ lanex show [<lane>]
 lanex merge [<lane>]
 lanex close [<lane>] [--gone]
 lanex log <slug> [--lane <lane>]
+lanex ask "<question>" [--lane <lane>]
+lanex hook start|ask|prompt|turn-end|end
 lanex --version`
 
 func main() {

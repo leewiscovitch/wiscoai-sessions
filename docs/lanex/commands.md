@@ -28,7 +28,8 @@ this document in the same commit. In the examples `$` is the prompt; names are n
 - **The environment,** read by every command: `LANEX_HOME` (the host's folder), `LANEX_LANE` (the calling
   lane), `LANEX_HOST` (the host's name), `LANEX_BOOT_ID` (the boot id), `LANEX_NOW` (the clock, RFC 3339),
   `LANEX_RELEASE_URL` (where the launcher fetches), `COLUMNS` (the width, when there is no terminal to ask); and
-  one seam for tests only, `LANEX_BEFORE_PUSH`: a shell command a write runs once, after its commit and before
+  two seams for tests only: `LANEX_SESSION_PID`, the session's process id that `hook start` records (in place of
+  the search of `hooks.md`, "The session's process"); and `LANEX_BEFORE_PUSH`: a shell command a write runs once, after its commit and before
   its first push, without that variable in its environment (a test puts another host's write there, so the push
   loses the race and the write step's retry is seen)
 - `lanex --version` prints `lanex <version>`; `lanex --help` and `lanex help` print one usage line per command

@@ -206,7 +206,7 @@ Model: opus · Lane: lanex-design · After: Task 3 · Needs: nothing
 start|ask|prompt|turn-end|end` reading the event's JSON on stdin; `lanex ask "<question>"`;
 `hook.Flush(b *Board)` (sends `$LANEX_HOME/pending`, called at the start of every command that writes)
 
-- [ ] **Step 1:** Tests, each feeding a JSON file shaped as `hooks.md` says, from inside a lane's worktree:
+- [x] **Step 1:** Tests, each feeding a JSON file shaped as `hooks.md` says, from inside a lane's worktree:
   `start` sets `state=running`, `session=`, `host=` (`LANEX_HOST`), `boot=`, `pid=`; `ask` sets `waiting`,
   `question=` the text, `asked=`; `prompt` turns `waiting` and `idle` into `running` and clears `question=`, and
   leaves `stopped` alone; `turn-end` turns `running` into `idle` and leaves `waiting` alone; `end` turns
@@ -215,8 +215,8 @@ start|ask|prompt|turn-end|end` reading the event's JSON on stdin; `lanex ask "<q
   commit); `hook_offline` (primary moved away: exit 0 within 2 s, a line in `pending`; primary back, `lanex
   list` sends it); `pending_stale` (the lane set `stopped` by hand before the flush: the pending `idle` is
   dropped)
-- [ ] **Step 2 to 4:** fail, implement, pass. A hook's whole run is under a 2 s deadline
-- [ ] **Step 5:** commit; merge. Status notes: any event `hooks.md` marked missing and what stands in for it
+- [x] **Step 2 to 4:** fail, implement, pass. A hook's whole run is under a 2 s deadline
+- [x] **Step 5:** commit; merge. Status notes: any event `hooks.md` marked missing and what stands in for it
 
 ### Task 6: Alive or not
 
@@ -601,4 +601,25 @@ tasks must know:
   `reserve_guard`. The queued order is priority, then age, until `next` (Task 15)
 - Not yet, as planned: a silent host's WHAT and `alive` (Task 6, `beats` is `[]`), arrays as one row (Task 19)
 - Width without a library: a table of wide ranges (`RuneWidth`); `TermWidth` asks the terminal by `ioctl`
+
+### Task 5 (2026-12-08, opus): the session reports itself, merged
+
+`lanex hook start|ask|prompt|turn-end|end`, `lanex ask`, `internal/hook` (`Cmd`, `Send`, `Find`, `Apply`, `Flush`),
+`template/hooks-settings.json` (hooks.md's block). What later tasks must know:
+
+- **The deadline is the board's:** `board.OpenUntil(home, deadline)` sets `b.Deadline`, which bounds every git
+  call, the lock's wait and the watch of a push. A hook that runs out of it, or meets no network or a held lock,
+  appends to `pending` and exits 0 silently (tested: offline under 2 s, the lock held by another `lanex`)
+- **Pending is sent by reads too** (`board.FlushPending`, set by `internal/hook`'s `init`; `main` imports it, so
+  every command flushes): the plan's `hook_offline` has `lanex list` send it. A flush moves the file aside first
+- **The session's process, as seen on this host:** the session is `.../claude/versions/<version> --print ...`,
+  under `claude remote-control` (shared by every session of the host). The first rule ("the command is
+  claude") would have skipped the session and recorded the server: a lane would have read alive while the host
+  serves anyone. hooks.md has the rule now; the seam `LANEX_SESSION_PID` is in commands.md. **Task 6:** test
+  liveness against a recorded pid, never the server's
+- **Not tried, for Task 9's step 4** (a live session with the hooks installed): the hook's chain reaching the
+  session's process, `agent_id`'s absence in the main session, a dismissed dialog, `idle_prompt` after an interrupt
+- **Not built, as planned:** `turn-end`'s cost and budget (Task 14; hooks.md "At the budget"); the liveness of
+  "another live session" in a lane found by folder (Task 6: today any other `session=` counts as live)
+- `start` keeps the lane's note; `end` sets `stopped`, `note=session ended`, and drops `session=`, `boot=`, `pid=`
 
