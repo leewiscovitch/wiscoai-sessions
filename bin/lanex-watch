@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# lanex-watch: waits until a lane needs the coordinator, then prints one line and exits.
+#
+# Usage: lanex-watch [--deadline <seconds>] [--interval <seconds>]     (defaults 7200 and 60)
+# Run it as a background command; restart it after each wake.
+#   LEFT <lane>: <was> -> <now or gone>     a lane that was running or waiting is now anything else, or gone
+#   WAITING <lane>: <its note>              a lane newly entered waiting (one already waiting at the start is not reported)
+#   DEADLINE                                nothing happened in time
+# Exit codes: 0 a line was printed (any of the three), 2 usage.
+# Rule it carries (rules/coordinator.md "Reports"): a lane that goes from waiting straight to stopped, or one that
+# waits, must wake the coordinator; a poll for "left running" alone missed both. Polls `lanex` and `lanex show`
+# under a timeout; a failed call counts as no change for that lane.
+set -u
+deadline=7200
+interval=60
+while [ $# -gt 0 ]; do
+  case $1 in
+    --deadline) deadline=${2:-}; shift 2 ;;
+    --interval) interval=${2:-}; shift 2 ;;
+    *) echo "usage: lanex-watch [--deadline <s>] [--interval <s>]" >&2; exit 2 ;;
+  esac
+done
+case $deadline$interval in *[!0-9]* | "") echo "usage: lanex-watch [--deadline <s>] [--interval <s>]" >&2; exit 2 ;; esac
+
+# active: "<lane> <state>" for every lane that is running or waiting, sorted
+active() {
+  local l s
+  for l in $(timeout 20 lanex 2> /dev/null | awk 'NR>1 && NF && $1!="free:" {print $1}'); do
+    s=$(timeout 20 lanex show "$l" 2> /dev/null | sed -n 's/^state=//p')
+    case $s in running | waiting) echo "$l $s" ;; esac
+  done | sort
+}
+state_of() { echo "$1" | awk -v l="$2" '$1==l {print $2}'; }
+
+prev=$(active)
+end=$((SECONDS + deadline))
+while [ "$SECONDS" -lt "$end" ]; do
+  sleep "$interval"
+  cur=$(active)
+  while read -r lane was; do
+    [ -n "$lane" ] || continue
+    now=$(state_of "$cur" "$lane")
+    if [ -z "$now" ]; then
+      now=$(timeout 20 lanex show "$lane" 2> /dev/null | sed -n 's/^state=//p')
+      echo "LEFT $lane: $was -> ${now:-gone}"
+      exit 0
+    fi
+  done <<< "$prev"
+  while read -r lane now; do
+    [ "$now" = waiting ] || continue
+    [ "$(state_of "$prev" "$lane")" = waiting ] && continue
+    echo "WAITING $lane: $(timeout 20 lanex show "$lane" 2> /dev/null | sed -n 's/^note=//p')"
+    exit 0
+  done <<< "$cur"
+  prev=$cur
+done
+echo DEADLINE
