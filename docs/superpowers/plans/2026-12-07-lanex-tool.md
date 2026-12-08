@@ -137,18 +137,18 @@ and their `_test.go`, `tests/go/lib.sh`, `tests/go/store_test.sh`; Modify `test`
   `new_board` (a bare repo as the primary and `LANEX_HOME=$tmp/home-a` set up on it), `second_home <name>`
   (another `LANEX_HOME` on the same primary), `board_kv <file> <key>` (read from the primary's `main`)
 
-- [ ] **Step 1:** `tests/go/store_test.sh`, failing: `setup_empty` (after `new_board`, the primary's
+- [x] **Step 1:** `tests/go/store_test.sh`, failing: `setup_empty` (after `new_board`, the primary's
   file `format` holds `1` and `primary` the remote's name); `race_claim` (homes a and b fetched; a commits
   a claim file through `lanex claim host-a --lane one`, b through `--lane two` without fetching between: exits
   are 0 and 1, b's output has `host-a is held by one`); `offline_read` (the primary's folder moved away: `lanex
   list` exits 0 and its first line has `board as of` and `primary not reachable`); `offline_write` (`lanex claim`
   exits 3, no file in the local clone); `retry_other_file` (b claims `host-b` while a's clone is behind: exit 0
   after one retry). `claim` here is the smallest command that writes: implement it fully in this task
-- [ ] **Step 2:** Run `./test`: the new file fails (`build/lanex` missing)
-- [ ] **Step 3:** `test` builds `build/lanex` (`go build -o build/lanex ./cmd/lanex`) and runs `go test ./...`
+- [x] **Step 2:** Run `./test`: the new file fails (`build/lanex` missing)
+- [x] **Step 3:** `test` builds `build/lanex` (`go build -o build/lanex ./cmd/lanex`) and runs `go test ./...`
   and `tests/go/*_test.sh` when `go` is on the path; without it, says so and runs the rest
-- [ ] **Step 4:** `gitx`, `kv`, `board`, `setup`, `claim` (with `--any`, `--for`, `--lane`, as `commands.md`)
-- [ ] **Step 5:** `./test` passes; a reviewer subagent reads `internal/board/write.go` against `format.md`'s
+- [x] **Step 4:** `gitx`, `kv`, `board`, `setup`, `claim` (with `--any`, `--for`, `--lane`, as `commands.md`)
+- [x] **Step 5:** `./test` passes; a reviewer subagent reads `internal/board/write.go` against `format.md`'s
   write step (the one place a claim could be given twice); commit; merge
 
 ### Task 3: The old commands on the store
@@ -518,3 +518,41 @@ status line's), not recalled. What later tasks must know; each is this task's ca
   `merge` and `close` on a host that is not the lane's are refused
 - **Not used, the owner's to add later:** the notification `permission_prompt` (a session waiting on a
   permission prompt could read `waiting`; clearing it needs a hook on every tool's result)
+
+### Task 2 (2026-12-08, opus): the store, merged
+
+`go.mod` names `go 1.27.4`; the adopting project's role installs the same (pinned, checksum checked). What later
+tasks must know:
+
+- **Packages as built:** `internal/exit` (the codes, `exit.Error{Code, Msg, Stdout}`: `main` prints `Stdout` as it
+  is and `Msg` after `lanex: `; any other error is exit 3); `internal/gitx` (`Run`, `RunEnv`; 5 s for a remote,
+  30 s otherwise; hooks off, no prompt, ssh in batch mode); `internal/kv` (its own package, not a file of
+  `board`: `kv.Load`, `kv.LoadOrEmpty`, `kv.Save`, `kv.Format`, `kv.Clean`; unknown keys written after the known
+  ones, sorted); `internal/board` (`Open` takes the local lock, `Close` lets it go: hold it for the whole
+  command; `Read`; `Write(subject, step)` and `WriteAs(step)` for a step that names its own subject, as
+  `claim --any`; `Setup`; `Now`, `Host`, `Stamp`, `NameRE`); `internal/lanes` (`ClaimCmd`, `ListCmd`, `Things`,
+  `Claim`, `Reservations`, `ResolveGiven`). `b.Author` is the commits' author: set it to the lane
+- **The race is tested for real** by a seam added to the contract, `LANEX_BEFORE_PUSH` (commands.md, "The
+  environment"): a command run once after the commit, before the first push. "Without fetching between", as Step
+  1 had it, could never race: every write fetches first. `race_parallel` also runs two claims at once, five times
+- **Found:** two pushes at the same moment to one bare repo are refused as `[remote rejected] (incorrect old value
+  provided)` (the remote's ref lock), not as a non-fast-forward: the write step retries on that too (format.md
+  step 8 now says so). Any other refusal (a remote's hook) is exit 3 at once
+- **Built ahead, small:** `claim`'s reservations (refused inside a running one, warned before one, `--any` skips
+  one that has not ended) and `list`'s `(lent by ...)` and `(reserved for ... from ...)`; a reservation with no
+  `from=` prints `from -`. Task 13 tests them. Not built: pending (step 1, Task 5), housekeeping (Tasks 6, 11, 13),
+  the lane from the folder (Task 3), following a primary that moved (Task 8)
+- **`setup`** on an empty remote without `--primary` says `lanex: <name> holds no board; make one there with lanex
+  setup --remote <name> <URL> --primary` (commands.md). Its commit's author is `$LANEX_LANE`, else `-`
+- `./test` builds `build/lanex`, runs `gofmt -l`, `go vet`, `go test ./...`, `tests/go/*_test.sh` when `go` is there
+- **The reviewer (on `write.go` against the write step) found three, all fixed and tested** (`store_test.sh`):
+  a push cut by its timeout can still land (git killed, the receiving side goes on): the write now watches the
+  primary for 15 s and says "it may still be written" when the commit has not shown (`push_timeout_landed`); a
+  failed write left its commit in the clone, shown by a read with no remote: every failure now resets to
+  `refs/lanex/fetched`, and such a read shows that (`leftover_not_shown`); an untracked file left by a write that
+  died stopped every checkout: the reset cleans first (`untracked_cleaned`). format.md says all three
+- **For Task 8 (the reviewer's fourth, plausible):** a switch commit that reached only the new primary while the
+  old was down splits the board: a host still naming the old one writes there. `primary` and the following must
+  close that (e.g. the old primary's `primary` file rewritten too, or a host asking every remote before a write
+  when its primary changed lately)
+

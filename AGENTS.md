@@ -15,10 +15,16 @@ read-only; this repo follows its own rules.
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before
-  its code (plan `docs/superpowers/plans/2026-12-07-lanex-tool.md`). Today's `bin/lanex` is still the bash script
-- **`./test` before every commit**: it runs every `tests/*_test.sh` and must exit 0. `shellcheck` on every script
-- **Every script's head** says what it does, its usage, its exit codes, and which rule it carries and why. bash
-  only, two-space indents
+  its code (plan `docs/superpowers/plans/2026-12-07-lanex-tool.md`). Today's `bin/lanex` is still the bash script;
+  the Go `lanex` (`cmd/`, `internal/`, `go.mod`) is built by `./test` to `build/lanex` (ignored by git) and is on
+  no path until the plan's switch (Task 9). Its behaviour tests are `tests/go/*_test.sh` (helpers `tests/go/lib.sh`,
+  any binary by `LANEX_BIN`), its inner ones `go test ./...`
+- **`./test` before every commit**: it runs every `tests/*_test.sh` and, when `go` is on the PATH, `gofmt`, `go vet`,
+  the build, `go test` and `tests/go/*_test.sh`; it must exit 0. `shellcheck` on every script. The Go version is
+  `go.mod`'s `go` line, installed by the adopting project (pinned to the same)
+- **Every script's head** says what it does, its usage, its exit codes, and which rule it carries and why. bash for
+  hooks, the launcher and tests, two-space indents; Go for `lanex` (standard library, `gofmt`; a package's head
+  says what it is for, an exported name's comment what it does and why)
 - **`hooks/memory-sync`** keeps a folder of memory notes (a git clone) in step between machines, as the
   `SessionStart` and `SessionEnd` hooks, and fast-forwards this repo's clone in the background when it is clean.
   Its offline test: `tests/memory_sync_test.sh`

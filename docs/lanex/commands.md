@@ -27,7 +27,10 @@ this document in the same commit. In the examples `$` is the prompt; names are n
 - **No board on this host:** exit 3, `lanex: no board in <LANEX_HOME>; run lanex setup`
 - **The environment,** read by every command: `LANEX_HOME` (the host's folder), `LANEX_LANE` (the calling
   lane), `LANEX_HOST` (the host's name), `LANEX_BOOT_ID` (the boot id), `LANEX_NOW` (the clock, RFC 3339),
-  `LANEX_RELEASE_URL` (where the launcher fetches), `COLUMNS` (the width, when there is no terminal to ask)
+  `LANEX_RELEASE_URL` (where the launcher fetches), `COLUMNS` (the width, when there is no terminal to ask); and
+  one seam for tests only, `LANEX_BEFORE_PUSH`: a shell command a write runs once, after its commit and before
+  its first push, without that variable in its environment (a test puts another host's write there, so the push
+  loses the race and the write step's retry is seen)
 - `lanex --version` prints `lanex <version>`; `lanex --help` and `lanex help` print one usage line per command
 
 ## The nine old commands
@@ -257,7 +260,7 @@ the name, an empty `things`), subject `setup -`. Prints `lanex: board at <LANEX_
 | Case | Exit |
 |---|---|
 | done, also when nothing was left to do | 0 |
-| an empty remote without `--primary`; `--primary` on a board whose `primary` names another remote (`lanex: the primary is <x>; change it with lanex primary`) | 1 |
+| an empty remote without `--primary` (`lanex: <name> holds no board; make one there with lanex setup --remote <name> <URL> --primary`); `--primary` on a board whose `primary` names another remote (`lanex: the primary is <x>; change it with lanex primary`) | 1 |
 | the remote cannot be reached | 3 |
 
 ### `lanex thing add <thing> [<pool>...]`, `lanex thing rm <thing>`

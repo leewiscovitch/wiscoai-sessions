@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Runs every tests/*_test.sh. Exit codes: 0 all pass, 1 one or more failed, 2 cannot start.
-# Why: one command before every commit (AGENTS.md), the same in every repo that has one.
+# Runs every tests/*_test.sh; when Go is on the PATH, also builds build/lanex, runs `go test ./...` and every
+# tests/go/*_test.sh against it. Exit codes: 0 all pass, 1 one or more failed, 2 cannot start.
+# Why: one command before every commit (AGENTS.md), the same in every repo that has one. Without Go it says so and
+# runs the rest: a host that only follows main needs no toolchain.
 set -u
 cd "$(dirname "$0")" || exit 2
 fail=0
@@ -12,4 +14,26 @@ for t in tests/*_test.sh; do
     fail=1
   fi
 done
+if command -v go > /dev/null; then
+  if [ -n "$(gofmt -l cmd internal)" ]; then
+    echo "FAIL: gofmt -l: $(gofmt -l cmd internal | tr '\n' ' ')"
+    fail=1
+  fi
+  if go vet ./... && go build -o build/lanex ./cmd/lanex && go test ./... > /dev/null; then
+    echo "pass: go vet, go build, go test"
+    for t in tests/go/*_test.sh; do
+      if bash "$t"; then
+        echo "pass: $t"
+      else
+        echo "FAIL: $t"
+        fail=1
+      fi
+    done
+  else
+    echo "FAIL: go vet, go build or go test (go test ./... shows which)"
+    fail=1
+  fi
+else
+  echo "skip: no go on the PATH: build/lanex, go test and tests/go/ not run"
+fi
 exit "$fail"

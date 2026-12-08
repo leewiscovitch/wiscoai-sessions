@@ -157,7 +157,9 @@ Written by `close` (by hand, or by the tidying of any writing `lanex` on the lan
 ## The write step
 
 Every command that changes the board does exactly this, inside `$LANEX_HOME/board`, with the local lock
-(`$LANEX_HOME/lock`, below) held:
+(`$LANEX_HOME/lock`, below) held. Whatever ends a write but a push that landed, the clone goes back to
+the board as last fetched (the ref `refs/lanex/fetched` in the clone, set by every fetch and every push that
+landed), files and all: a write that failed leaves no commit or file to show in a read or to go out later.
 
 1. Send what is in `$LANEX_HOME/pending` first (each as a write of its own, by these same steps)
 2. Read `primary` from the local copy; find that remote's URL in `$LANEX_HOME/remotes`. Unknown name: exit 3
@@ -169,9 +171,13 @@ Every command that changes the board does exactly this, inside `$LANEX_HOME/boar
 6. Change the files; `git add -A`; one commit, its subject and author as below. Nothing changed: no commit, the
    command is done
 7. `git push <primary> HEAD:main`, under the timeout
-8. The push is refused because the remote has moved (not a fast-forward): `git reset --hard`, and again from 3,
-   at most **5 times** in all; then exit 3 with `lanex: the board kept moving; nothing written, try again`. The
-   push fails any other way: `git reset --hard` to what was fetched, exit 3
+8. The push is refused because the remote has moved (not a fast-forward; or another push holding the remote's
+   ref at that moment: `[remote rejected]` with `incorrect old value`, `cannot lock ref`, `failed to update ref`):
+   again from 3, at most **5 times** in all; then exit 3 with `lanex: the board kept moving; nothing written, try
+   again`. Refused by the primary any other way (a hook, permissions): exit 3, nothing written. The push did not
+   finish (a timeout, a broken connection): the receiving side may still take the commit, so the primary is
+   fetched once a second for 15 s; the commit there is a write done; else exit 3 with `lanex: the push to the
+   board's primary <name> did not finish; it may still be written: lanex list shows`. Push timeout: 10 s
 9. Pushed: for every other remote in `remotes`, `git push <remote> HEAD:main` under the timeout. A failure is
    one line on stderr (`lanex: warning: <remote> not updated`) and changes no exit code; a later write brings
    that remote up to date
@@ -182,7 +188,7 @@ closed, reservations that ended.
 
 **Reading** (the board, `list`, `show`, `next`, the reasons): `git fetch <primary> main` under the timeout and
 `reset --hard`; when that fails, the same from each other remote in the order of `remotes`; when all fail, the
-local copy as it is. Whenever the primary did not answer, the first line of the output is
+board as last fetched (`refs/lanex/fetched`). Whenever the primary did not answer, the first line of the output is
 `board as of <time>: primary not reachable` (`<time>` the newest commit's time in what is shown), and the exit
 code is not changed by it.
 
