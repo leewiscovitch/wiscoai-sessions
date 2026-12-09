@@ -1,42 +1,95 @@
 #!/usr/bin/env bash
 # lanex-watch: waits until a lane needs the coordinator, then prints one line and exits.
 #
-# Usage: lanex-watch [--deadline <seconds>] [--interval <seconds>]     (defaults 7200 and 60)
-# Run it as a background command; restart it after each wake.
+# Usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>]
+#   defaults 7200, 60, 180, 1800, 2. Run it as a background command; restart it after each wake.
 #   LEFT <lane>: <was> -> <now or gone>     a lane that was running or waiting is now anything else, or gone
 #   WAITING <lane>: <its note>              a lane newly entered waiting (one already waiting at the start is not reported)
+#   PENDING <lane>: <n> min                 a lane `open` with a note beginning "starting" for more than --pending s:
+#                                           its session was started and never came to life (it sets `running` first)
+#   QUIET <lane>: <n> min                   a lane `running` whose session's conversation file has not changed for
+#                                           --quiet s (no file found: the lane's since= stands in). A flag, not a verdict
+#   FULL: <n> of <N> places                 the session processes are within --spare of the server's --capacity;
+#                                           reported when it becomes true during the run, not if true at the start
 #   DEADLINE                                nothing happened in time
-# Exit codes: 0 a line was printed (any of the three), 2 usage.
+# Order within a round: LEFT, WAITING, PENDING, QUIET, FULL; the first line found is printed and the script exits.
+# Exit codes: 0 a line was printed (any of them), 2 usage.
+# Reads only: `lanex` and `lanex show` (under a timeout; a failed call counts as no change for that lane), the
+# conversation files and /proc. It kills nothing and writes nothing. Minutes are whole, rounded down.
+# Seams for the tests: LANEX_WATCH_TRANSCRIPTS (default $HOME/.claude/projects; files <dir>/<folder>/<id>.jsonl, the
+# last line naming "cwd":"<folder>") and LANEX_WATCH_PROC (default /proc; <n>/cmdline, words NUL-separated).
+# Where the traces were seen: the session program 2.1.337 on 2026-12-09 (docs/superpowers/specs/2026-12-09-coord-fix-design.md,
+# part B, "How it reads sessions"): the server is `... remote-control ... --capacity <N>`; a session's process has
+# `--sdk-url` and `--session-id`; the conversation file is ~/.claude/projects/<folder>/<id>.jsonl and may lag a little.
 # Rule it carries (rules/coordinator.md "Reports"): a lane that goes from waiting straight to stopped, or one that
-# waits, must wake the coordinator; a poll for "left running" alone missed both. Polls `lanex` and `lanex show`
-# under a timeout; a failed call counts as no change for that lane.
+# waits, must wake the coordinator; so must a session that never attached, one gone quiet, and places running out.
 set -u
 deadline=7200
 interval=60
+pending=180
+quiet=1800
+spare=2
+transcripts=${LANEX_WATCH_TRANSCRIPTS:-$HOME/.claude/projects}
+proc=${LANEX_WATCH_PROC:-/proc}
+usage="usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>]"
 while [ $# -gt 0 ]; do
   case $1 in
     --deadline) deadline=${2:-}; shift 2 ;;
     --interval) interval=${2:-}; shift 2 ;;
-    *) echo "usage: lanex-watch [--deadline <s>] [--interval <s>]" >&2; exit 2 ;;
+    --pending) pending=${2:-}; shift 2 ;;
+    --quiet) quiet=${2:-}; shift 2 ;;
+    --spare) spare=${2:-}; shift 2 ;;
+    *) echo "$usage" >&2; exit 2 ;;
   esac
 done
-case $deadline$interval in *[!0-9]* | "") echo "usage: lanex-watch [--deadline <s>] [--interval <s>]" >&2; exit 2 ;; esac
+case $deadline$interval$pending$quiet$spare in *[!0-9]* | "") echo "$usage" >&2; exit 2 ;; esac
 
-# active: "<lane> <state>" for every lane that is running or waiting, sorted
-active() {
-  local l s
+# board: "<lane>|<state>|<since epoch>|<worktree>|<note>" for every lane, one `show` each
+board() {
+  local l out s si w n
   for l in $(timeout 20 lanex 2> /dev/null | awk 'NR>1 && NF && $1!="free:" {print $1}'); do
-    s=$(timeout 20 lanex show "$l" 2> /dev/null | sed -n 's/^state=//p')
-    case $s in running | waiting) echo "$l $s" ;; esac
-  done | sort
+    out=$(timeout 20 lanex show "$l" 2> /dev/null) || continue
+    s=$(sed -n 's/^state=//p' <<< "$out"); w=$(sed -n 's/^worktree=//p' <<< "$out")
+    n=$(sed -n 's/^note=//p' <<< "$out"); si=$(sed -n 's/^since=//p' <<< "$out")
+    si=$(date -d "$si" +%s 2> /dev/null || echo "$EPOCHSECONDS")
+    echo "$l|$s|$si|$w|$n"
+  done
 }
+# active <board>: "<lane> <state>" for every lane that is running or waiting, sorted
+active() { awk -F'|' '$2=="running" || $2=="waiting" {print $1, $2}' <<< "$1" | sort; }
 state_of() { echo "$1" | awk -v l="$2" '$1==l {print $2}'; }
+# last_touch <worktree> <since>: epoch of the newest conversation file whose last "cwd" is the worktree or under it
+last_touch() {
+  local f c m best=""
+  while read -r m f; do
+    c=$(tail -c 20000 "$f" 2> /dev/null | grep -o '"cwd":"[^"]*"' | tail -n 1 | sed 's/^"cwd":"//; s/"$//')
+    case $c in "$1" | "$1"/*) best=${m%.*}; break ;; esac
+  done < <(find "$transcripts" -name '*.jsonl' -mmin -2880 -printf '%T@ %p\n' 2> /dev/null | sort -rn)
+  echo "${best:-$2}"
+}
+# full: prints "FULL: <n> of <N> places" when the sessions are within --spare of the server's --capacity
+full() {
+  local d w cap="" n=0
+  for d in "$proc"/[0-9]*/cmdline; do
+    w=$(tr '\0' ' ' 2> /dev/null < "$d") || continue
+    case " $w" in
+      *" remote-control "*"--capacity "[0-9]*) [ -n "$cap" ] || { cap=${w#*--capacity }; cap=${cap%%[!0-9]*}; } ;;
+      *" --sdk-url "*" --session-id "*) n=$((n + 1)) ;;
+    esac
+  done
+  [ -n "$cap" ] && [ "$n" -ge $((cap - spare)) ] && echo "FULL: $n of $cap places"
+  return 0
+}
 
-prev=$(active)
+b=$(board)
+prev=$(active "$b")
+wasfull=$(full)
+first=1
 end=$((SECONDS + deadline))
 while [ "$SECONDS" -lt "$end" ]; do
-  sleep "$interval"
-  cur=$(active)
+  [ "$first" = 1 ] || { sleep "$interval"; b=$(board); }
+  first=0
+  cur=$(active "$b")
   while read -r lane was; do
     [ -n "$lane" ] || continue
     now=$(state_of "$cur" "$lane")
@@ -52,6 +105,18 @@ while [ "$SECONDS" -lt "$end" ]; do
     echo "WAITING $lane: $(timeout 20 lanex show "$lane" 2> /dev/null | sed -n 's/^note=//p')"
     exit 0
   done <<< "$cur"
+  now=$EPOCHSECONDS
+  while IFS='|' read -r lane st si wt note; do
+    case $st:$note in
+      open:starting*) [ $((now - si)) -gt "$pending" ] && { echo "PENDING $lane: $(((now - si) / 60)) min"; exit 0; } ;;
+      running:*)
+        t=$(last_touch "$wt" "$si")
+        [ $((now - t)) -gt "$quiet" ] && { echo "QUIET $lane: $(((now - t) / 60)) min"; exit 0; } ;;
+    esac
+  done <<< "$b"
+  f=$(full)
+  [ -n "$f" ] && [ -z "$wasfull" ] && { echo "$f"; exit 0; }
+  wasfull=$f
   prev=$cur
 done
 echo DEADLINE
