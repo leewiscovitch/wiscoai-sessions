@@ -301,7 +301,7 @@ stopped or closed (his moment); the adopting project's own lane for its side
 - [ ] **Step 4:** On each host: the next session's pull brings the launcher; `lanex --version`; a throw-away
   lane opened, a session started in it by the owner, the board seen `running` then `idle` by the hooks alone,
   merged, closed. The main host's power is not cut for a test: `LANEX_BOOT_ID` stands in for it (Task 6)
-- [ ] **Step 3a:** `lanex watch [--deadline <s>]` built in (the behaviour of `bin/lanex-watch`: one line `LEFT`,
+- [ ] **Step 3a:** (with `PENDING`, `QUIET`, `FULL` and `--once`, plan `2026-12-09-coord-fix.md`: `PENDING` from the board's own `starting`, `QUIET` from the hooks' last report) `lanex watch [--deadline <s>]` built in (the behaviour of `bin/lanex-watch`: one line `LEFT`,
   `WAITING` or `DEADLINE`), replacing that script; its test moves into `tests/`. Why: a coordinator's poll missed a
   lane going from waiting straight to stopped (log entry of lane `watch`, 2026-12-08)
 - [ ] **Step 5:** A failure that cannot be mended that hour: revert Step 3's commit (a new commit), the old

@@ -29,7 +29,8 @@ done
 
 # 3. At most 1625 words, the six files together (1200 for the first five, raised by what lanes.md and the lanes'
 #    lines in the others added, then by the hand-over start's bullet). handover-start.md: at most 560, apart;
-#    coordinator.md: at most 720, apart (its two commands and the board's routine, 692 when written)
+#    coordinator.md: at most 860, apart (its two commands and the board's routine, 692 when written; the watch's
+#    lines, the attach check, the reuse of an idle session and the state refresh on a re-sent task, about 850)
 present=()
 for f in "${rules[@]}"; do [ -f "$f" ] && present+=("$f"); done
 if [ "${#present[@]}" -gt 0 ]; then
@@ -43,7 +44,7 @@ if [ -f "$start" ]; then
 fi
 if [ -f "$coord" ]; then
   c=$(wc -w < "$coord")
-  [ "$c" -le 720 ] || miss "$coord holds $c words (at most 720)"
+  [ "$c" -le 860 ] || miss "$coord holds $c words (at most 860)"
 fi
 
 # 4. Each rule is still in its file
@@ -61,7 +62,8 @@ check rules/handover.md 'Every hand-over names the model' 'fenced code block' 'A
 check "$start" 'Nothing open first' '90 seconds' 'Not now' 'archive nothing' 'does not return' 'lanex state' \
   'approval follows' 'started you'
 check "$coord" 'standard first message' 'send_message' 'lanex state <lane> open' '300k tokens' \
-  "Let's talk about" 'End recorded' "Let's work on" 'environment_id' 'Report back' 'approve / edit / cancel'
+  "Let's talk about" 'End recorded' "Let's work on" 'environment_id' 'Report back' 'approve / edit / cancel' \
+  'open "starting"' 'PENDING' 'QUIET' 'fewer than three tasks'
 check rules/models.md 'A model per task' 'Model: sonnet|opus|fable' 'Needs:' 'One model per session' 'only where they pay'
 check rules/working.md 'Automate, and explain' 'comes with its commands' 'The CLI comes first' 'drift' \
   'secrets in plain text' 'Never let a command hang' 'Kill by name or pattern'

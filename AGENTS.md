@@ -11,7 +11,7 @@ read-only; this repo follows its own rules.
   `tests/no_lab_values_test.sh` guards it; `tests/rules_test.sh` guards the rule files and `template/` (their key
   phrases, the six rule files at most 1625 words, nothing of one project). `rules/handover-start.md` is a seventh
   file, not imported (a closing session that can start sessions reads it): at most 560 words, counted apart;
-  `rules/coordinator.md` an eighth, not imported (the coordinator session reads it): at most 720, apart
+  `rules/coordinator.md` an eighth, not imported (the coordinator session reads it): at most 860, apart
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before
