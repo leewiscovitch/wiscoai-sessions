@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests bin/lanex-watch against a fake `lanex` on the PATH (no real board): LEFT (running to stopped, waiting
-# straight to stopped, gone), WAITING with its note, DEADLINE, usage errors, and PENDING, QUIET, FULL (fake
+# straight to stopped, gone), WAITING with its note, DEADLINE, usage errors, --once with its state file, and PENDING, QUIET, FULL (fake
 # conversation files and a fake /proc through the script's two seams).
 # Usage: tests/lanex_watch_test.sh (or ./test). Exit codes: 0 all hold, 1 a miss (each one printed).
 set -u
@@ -25,6 +25,8 @@ fi
 F
 chmod +x "$dir/bin/lanex"
 export FAKE=$dir PATH="$dir/bin:$PATH"
+export LANEX_WATCH_TRANSCRIPTS=$dir/tr LANEX_WATCH_PROC=$dir/proc
+mkdir -p "$dir/tr/p" "$dir/proc"
 now_iso() { date -u -d "${1:-0} minutes ago" +%FT%TZ; }
 # set_lane <lane> <state> [<note> [<minutes since> [<worktree>]]]
 set_lane() { echo "$2 $(now_iso "${4:-0}") ${5:-/w/r-$1} ${3:-x}" > "$dir/lanes/$1"; }
@@ -51,8 +53,6 @@ set_lane a running
 out=$(timeout 30 "$watch" --interval 1 --deadline 2)
 [ "$out" = DEADLINE ] || miss "deadline: '$out' (b waiting at the start must not be reported)"
 # ---- PENDING, QUIET, FULL
-export LANEX_WATCH_TRANSCRIPTS=$dir/tr LANEX_WATCH_PROC=$dir/proc
-mkdir -p "$dir/tr/p" "$dir/proc"
 quick() { timeout 30 "$watch" --interval 1 --deadline 2 "$@"; }
 rm -f "$dir"/lanes/*
 set_lane a open starting 4
@@ -102,7 +102,42 @@ out=$(timeout 30 "$watch" --interval 1 --deadline 4); wait
 proc 100 claude remote-control
 out=$(quick); [ "$out" = DEADLINE ] || miss "no --capacity: '$out'"
 rm -rf "$dir"/proc/*
-unset LANEX_WATCH_TRANSCRIPTS LANEX_WATCH_PROC
+# ---- --once
+st=$dir/state; rm -f "$st"
+once() { timeout 30 "$watch" --once --state "$st" "$@"; }
+rm -f "$dir"/lanes/*
+set_lane a open starting 4; set_lane b running x 90 /w/r-b
+transcript sb /w/r-b 50
+out=$(once --pending 180 --quiet 1800); rc=$?
+[ "$out" = "$(printf 'PENDING a: 4 min\nQUIET b: 50 min')" ] && [ $rc -eq 0 ] || miss "once, both lines: '$out' rc=$rc"
+out=$(once); [ -z "$out" ] || miss "once, second round: '$out'"
+set_lane a running x 0 /w/r-a; transcript sa /w/r-a 1
+out=$(once); [ "$out" = "CLEAR PENDING a:" ] || miss "once, clear pending: '$out'"
+set_lane a waiting "is it ok?"
+out=$(once); [ "$out" = "WAITING a: is it ok?" ] || miss "once, waiting: '$out'"
+out=$(once); [ -z "$out" ] || miss "once, waiting again: '$out'"
+set_lane a stopped "done"
+out=$(once); [ "$out" = "CLEAR WAITING a:" ] || miss "once, clear waiting: '$out'"
+rm -f "$dir"/lanes/* "$st"
+proc 100 claude remote-control --capacity 8
+for i in 1 2 3 4 5 6; do proc "20$i" claude --sdk-url x --session-id "y$i"; done
+out=$(once); [ "$out" = "FULL: 6 of 8 places" ] || miss "once, full at the start: '$out'"
+out=$(once); [ -z "$out" ] || miss "once, full again: '$out'"
+proc 207 claude --sdk-url x --session-id y7
+out=$(once); [ -z "$out" ] || miss "once, full with another count: '$out'"
+rm -rf "$dir"/proc/20*
+out=$(once); [ "$out" = "CLEAR FULL:" ] || miss "once, clear full: '$out'"
+grep -q '^server=' "$st" || miss "once, server start not recorded"
+sleep 1; rm -rf "$dir/proc/100"; proc 100 claude remote-control --capacity 8
+out=$(once); case $out in "RESTARTED: the session server started 20"*) ;; *) miss "once, restarted: '$out'" ;; esac
+out=$(once); [ -z "$out" ] || miss "once, restarted again: '$out'"
+rm -f "$st"; rm -rf "$dir/proc/100"; proc 100 claude remote-control --capacity 8
+out=$(once); [ -z "$out" ] || miss "once, first round records the start only: '$out'"
+"$watch" --once 2> /dev/null; [ $? -eq 2 ] || miss "once without state exit"
+set_lane a waiting "q?"
+out=$("$watch" --once --state "$dir/nodir/state"); rc=$?
+[ "$out" = "WAITING a: q?" ] && [ $rc -eq 3 ] || miss "unwritable state: '$out' rc=$rc"
+rm -rf "$dir"/proc/*
 "$watch" --pending x 2> /dev/null; [ $? -eq 2 ] || miss "bad --pending exit"
 "$watch" --bogus 2> /dev/null; [ $? -eq 2 ] || miss "usage exit"
 "$watch" --deadline x 2> /dev/null; [ $? -eq 2 ] || miss "bad number exit"

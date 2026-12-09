@@ -1,0 +1,14 @@
+# Runs lanex-watch.service every five minutes. To run only in the owner's waking hours, replace the two lines
+# under [Timer] with a calendar line in the host's time zone, e.g.
+#   OnCalendar=*-*-* 07..22:00/5:00
+# (outside them it does not run; the first round of the morning reports what stands).
+[Unit]
+Description=lanex-watch every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

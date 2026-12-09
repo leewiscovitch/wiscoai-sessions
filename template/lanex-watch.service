@@ -1,0 +1,16 @@
+# lanex-watch --once (bin/lanex-watch): one round of the coordinator's watch, from a host timer, so a session that never
+# attached, a quiet lane, places running out or a restarted session server reach the owner when no coordinator is
+# awake. Each printed line (and each `CLEAR <key>`) is handed to the command in LANEX_WATCH_SEND, one line per call;
+# unset: the lines go to the journal. A user unit of the user the sessions run as; started by lanex-watch.timer.
+# Install: copy both to ~/.config/systemd/user/, set LANEX_WATCH_SEND in a drop-in if wanted, then
+#   systemctl --user daemon-reload && systemctl --user enable --now lanex-watch.timer
+[Unit]
+Description=lanex-watch: one round of the lanes' watch
+
+[Service]
+Type=oneshot
+# lanex and lanex-watch must be on this PATH
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+StateDirectory=lanex-watch
+ExecStart=/bin/bash -c 'lanex-watch --once --state "$STATE_DIRECTORY/state" --pending 600 --quiet 2700 | while IFS= read -r l; do if [ -n "$LANEX_WATCH_SEND" ]; then "$LANEX_WATCH_SEND" "$l"; else echo "$l"; fi; done'
+TimeoutStartSec=120
