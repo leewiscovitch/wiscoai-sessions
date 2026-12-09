@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests bin/lanex-watch against a fake `lanex` on the PATH (no real board): LEFT (running to stopped, waiting
 # straight to stopped, gone), WAITING with its note, DEADLINE, usage errors, --once with its state file, and PENDING, QUIET, FULL (fake
-# conversation files and a fake /proc through the script's two seams).
+# conversation files and a fake /proc through the script's two seams), a failed `lanex` as no change, --carry, --log.
 # Usage: tests/lanex_watch_test.sh (or ./test). Exit codes: 0 all hold, 1 a miss (each one printed).
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -15,9 +15,11 @@ cat > "$dir/bin/lanex" <<'F'
 #!/usr/bin/env bash
 # fake: lanes are files $FAKE/lanes/<lane> holding "<state> <since> <worktree> <note>"
 if [ "${1:-}" = show ]; then
+  [ -e "$FAKE/fail-$2" ] && exit 1
   read -r s si w n < "$FAKE/lanes/$2" || exit 1
   echo "worktree=$w"; echo "state=$s"; echo "note=$n"; echo "since=$si"
 else
+  [ -e "$FAKE/fail-list" ] && exit 1
   echo "LANE STATE"
   for f in "$FAKE"/lanes/*; do [ -e "$f" ] && echo "$(basename "$f") x"; done
   echo "free: a"
@@ -30,10 +32,12 @@ mkdir -p "$dir/tr/p" "$dir/proc"
 now_iso() { date -u -d "${1:-0} minutes ago" +%FT%TZ; }
 # set_lane <lane> <state> [<note> [<minutes since> [<worktree>]]]
 set_lane() { echo "$2 $(now_iso "${4:-0}") ${5:-/w/r-$1} ${3:-x}" > "$dir/lanes/$1"; }
-# run <after-seconds> <lane> <new content or ->: changes the board a moment after the watch starts
+# run <deadline> <lane> <new content or -> [<flags>]: changes the board a moment after the watch starts
 run() {
   ( sleep 1; if [ "$3" = - ]; then rm -f "$dir/lanes/$2"; else echo "$3" > "$dir/lanes/$2"; fi ) &
-  out=$(timeout 30 "$watch" --interval 1 --deadline "$1")
+  local d=$1
+  shift 3
+  out=$(timeout 30 "$watch" --interval 1 --deadline "$d" "$@")
   wait
 }
 rm -f "$dir"/lanes/*
@@ -102,6 +106,63 @@ out=$(timeout 30 "$watch" --interval 1 --deadline 4); wait
 proc 100 claude remote-control
 out=$(quick); [ "$out" = DEADLINE ] || miss "no --capacity: '$out'"
 rm -rf "$dir"/proc/*
+# ---- QUIET reads the right conversation file (the fault of 2026-12-09: 218 min for a lane 30 min old)
+# tline <name> <cwd> <minutes ago>: appends a line as the session program writes it, with its time
+tline() { printf '{"type":"y","cwd":"%s","timestamp":"%s"}\n' "$2" "$(date -u -d "$3 minutes ago" +%FT%T.000Z)" >> "$dir/tr/p/$1.jsonl"; }
+rm -f "$dir"/tr/p/* "$dir"/lanes/*
+set_lane a running x 35 /w/r-a
+transcript old /w/r-a 218
+tline new /w/r-a 34; tline new /w/r-a 10; tline new /w/main 3; tline new /w/main 1
+out=$(quick); [ "$out" = DEADLINE ] || miss "the session's last lines name the main checkout (its merge): '$out'"
+rm -f "$dir/tr/p/new.jsonl"
+out=$(quick); [ "$out" = "QUIET a: 35 min" ] || miss "an earlier session's file, older than since: '$out'"
+set_lane a running x 5 /w/r-a
+out=$(quick); [ "$out" = DEADLINE ] || miss "an earlier session's file and a young lane: '$out'"
+rm -f "$dir"/tr/p/*
+set_lane a running x 40 /w/r-a
+tline other /w/r-a 60; tline other /w/elsewhere 1
+out=$(quick); [ "$out" = "QUIET a: 40 min" ] || miss "another session that was in the worktree before since: '$out'"
+rm -f "$dir"/tr/p/*
+# ---- a failed lanex is no change
+rm -f "$dir"/lanes/*
+set_lane a running; set_lane b running
+( sleep 1; touch "$dir/fail-a" ) &
+out=$(timeout 30 "$watch" --interval 1 --deadline 4); wait
+[ "$out" = DEADLINE ] || miss "a failed show: '$out'"
+rm -f "$dir/fail-a"
+( sleep 1; touch "$dir/fail-list" ) &
+out=$(timeout 30 "$watch" --interval 1 --deadline 4); wait
+[ "$out" = DEADLINE ] || miss "a failed board: '$out'"
+rm -f "$dir/fail-list"
+# ---- --carry: what the last watcher saw, so a lane that left while none ran is reported
+cy=$dir/carry; rm -f "$cy"
+rm -f "$dir"/lanes/*
+set_lane a running; set_lane b running; set_lane c running
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry, first run: '$out'"
+[ "$(cat "$cy")" = "$(printf 'a running\nb running\nc running')" ] || miss "carry, the file: '$(cat "$cy" 2>&1)'"
+set_lane a stopped; rm -f "$dir/lanes/c"; set_lane b waiting "is it ok?"
+set_lane d running
+out=$(quick --carry "$cy"); [ "$out" = "LEFT a: running -> stopped" ] || miss "carry, left while no watcher ran: '$out'"
+[ "$(cat "$cy")" = "$(printf 'b running\nc running\nd running')" ] || miss "carry, after a line (a gone, d new): '$(cat "$cy" 2>&1)'"
+rm -f "$dir/lanes/d"
+out=$(quick --carry "$cy"); [ "$out" = "LEFT c: running -> gone" ] || miss "carry, a new lane that left at once: '$out'"
+out=$(quick --carry "$cy"); [ "$out" = "LEFT d: running -> gone" ] || miss "carry, the third one: '$out'"
+out=$(quick --carry "$cy"); [ "$out" = "WAITING b: is it ok?" ] || miss "carry, waiting while no watcher ran: '$out'"
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry, all told: '$out'"
+out=$(quick --carry "$dir/nodir/carry"); [ "$out" = DEADLINE ] || miss "carry, unwritable: '$out'"
+# ---- --log: every round, to read a miss afterwards
+lg=$dir/log; rm -f "$lg" "$dir"/lanes/*
+set_lane a running; set_lane b running
+run 10 a "stopped 2026-01-01T00:00:00Z /w/r-a done" --log "$lg"
+[ "$out" = "LEFT a: running -> stopped" ] || miss "log, the line: '$out'"
+grep -q '^20[0-9T:-]*Z [0-9]* start ' "$lg" || miss "log, no start line: $(cat "$lg" 2>&1)"
+grep -q ' round 1: a=running b=running' "$lg" || miss "log, no first round: $(cat "$lg" 2>&1)"
+grep -q ' round [0-9]*: a=stopped b=running' "$lg" || miss "log, no round with the change"
+grep -q ' printed: LEFT a: running -> stopped$' "$lg" || miss "log, the printed line"
+rm -f "$lg"; touch "$dir/fail-b"
+LANEX_WATCH_LOG=$lg quick > /dev/null
+grep -q 'lanex show b failed' "$lg" || miss "log by the environment, a failed show: $(cat "$lg" 2>&1)"
+rm -f "$dir/fail-b" "$lg"
 # ---- --once
 st=$dir/state; rm -f "$st"
 once() { timeout 30 "$watch" --once --state "$st" "$@"; }
@@ -134,6 +195,11 @@ out=$(once); [ -z "$out" ] || miss "once, restarted again: '$out'"
 rm -f "$st"; rm -rf "$dir/proc/100"; proc 100 claude remote-control --capacity 8
 out=$(once); [ -z "$out" ] || miss "once, first round records the start only: '$out'"
 "$watch" --once 2> /dev/null; [ $? -eq 2 ] || miss "once without state exit"
+set_lane a waiting "q?"; rm -f "$st"; once > /dev/null; before=$(cat "$st")
+touch "$dir/fail-a"; out=$(once); rc=$?; rm -f "$dir/fail-a"
+[ -z "$out" ] && [ $rc -eq 4 ] && [ "$(cat "$st")" = "$before" ] || miss "once, a failed show: '$out' rc=$rc"
+touch "$dir/fail-list"; out=$(once); rc=$?; rm -f "$dir/fail-list"
+[ -z "$out" ] && [ $rc -eq 4 ] && [ "$(cat "$st")" = "$before" ] || miss "once, a failed board: '$out' rc=$rc"
 set_lane a waiting "q?"
 out=$("$watch" --once --state "$dir/nodir/state"); rc=$?
 [ "$out" = "WAITING a: q?" ] && [ $rc -eq 3 ] || miss "unwritable state: '$out' rc=$rc"

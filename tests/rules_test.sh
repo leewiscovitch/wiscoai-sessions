@@ -63,7 +63,7 @@ check "$start" 'Nothing open first' '90 seconds' 'Not now' 'archive nothing' 'do
   'approval follows' 'started you'
 check "$coord" 'standard first message' 'send_message' 'lanex state <lane> open' '300k tokens' \
   "Let's talk about" 'End recorded' "Let's work on" 'environment_id' 'Report back' 'approve / edit / cancel' \
-  'open "starting"' 'PENDING' 'QUIET' 'fewer than three tasks'
+  'open "starting"' 'PENDING' 'QUIET' 'fewer than three tasks' 'lanex-watch --carry'
 check rules/models.md 'A model per task' 'Model: sonnet|opus|fable' 'Needs:' 'One model per session' 'only where they pay'
 check rules/working.md 'Automate, and explain' 'comes with its commands' 'The CLI comes first' 'drift' \
   'secrets in plain text' 'Never let a command hang' 'Kill by name or pattern'

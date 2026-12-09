@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # lanex-watch: waits until a lane needs the coordinator, then prints one line and exits.
 #
-# Usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>]
+# Usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] [--carry <file>] [--log <file>]
 #   defaults 7200, 60, 180, 1800, 2. Run it as a background command; restart it after each wake.
-#        lanex-watch --once --state <file> [--pending <s>] [--quiet <s>] [--spare <n>]     (for a host timer)
+#        lanex-watch --once --state <file> [--pending <s>] [--quiet <s>] [--spare <n>] [--log <file>]     (for a host timer)
 #   One round, no sleep. Prints every line that stands now and was not in <file> at the last round (a line's key is
 #   its first two words, `FULL:` alone for FULL), then `CLEAR <key>` for each that stood and is gone, and writes
 #   <file> (the standing lines, and server=<start>) through a temporary file and mv. Standing lines are WAITING,
@@ -16,22 +16,38 @@
 #   PENDING <lane>: <n> min                 a lane `open` with a note beginning "starting" for more than --pending s:
 #                                           its session was started and never came to life (it sets `running` first)
 #   QUIET <lane>: <n> min                   a lane `running` whose session's conversation file has not changed for
-#                                           --quiet s (no file found: the lane's since= stands in). A flag, not a verdict
+#                                           --quiet s. The file is the newest one with a line, written since the
+#                                           lane's since=, that names the worktree; none: since= stands in, so
+#                                           QUIET is never older than the lane's own state. A flag, not a verdict
 #   FULL: <n> of <N> places                 the session processes are within --spare of the server's --capacity;
 #                                           reported when it becomes true during the run, not if true at the start
 #   DEADLINE                                nothing happened in time
 # Order within a round: LEFT, WAITING, PENDING, QUIET, FULL; the first line found is printed and the script exits.
+# --carry <file> (the waiting mode): "the start" is what the last watcher saw, not this one's first look. The file
+#   holds the lanes running or waiting ("<lane> <state>" each), read at the start when it is there and written after
+#   every round (temporary file and mv; a failed write is only logged). So a lane that left or began to wait while
+#   no watcher ran is reported by the next one's first round, one line per run. Without it, as before.
+# --log <file>, or LANEX_WATCH_LOG: appends "<UTC time> <pid> <what>" for the start (with the flags), every round
+#   (each lane's state, then the standing lines), a failed `lanex`, and the line printed: a miss can be read afterwards,
+#   the start line first (is it when the watcher was asked for?). It only grows: the caller removes it.
 # Exit codes: 0 a line was printed (any of them) or --once ran, 2 usage (--once without --state too), 3 the --state
-# file could not be written (the lines were still printed).
-# Reads only: `lanex` and `lanex show` (under a timeout; a failed call counts as no change for that lane), the
-# conversation files and /proc. It kills nothing and writes nothing. Minutes are whole, rounded down.
-# Seams for the tests: LANEX_WATCH_TRANSCRIPTS (default $HOME/.claude/projects; files <dir>/<folder>/<id>.jsonl, the
-# last line naming "cwd":"<folder>") and LANEX_WATCH_PROC (default /proc; <n>/cmdline, words NUL-separated).
+# file could not be written (the lines were still printed), 4 --once could not read the board (nothing printed,
+# the --state file kept).
+# Reads only: `lanex` and `lanex show` (under a timeout), the conversation files and /proc. A failed call is no
+# change: the lane's last row stands, a failed board leaves the whole last board standing (the fault before: a lane
+# whose `show` failed was printed as LEFT). It kills nothing and writes only the --state, --carry and --log files.
+# Minutes are whole, rounded down.
+# Seams for the tests: LANEX_WATCH_TRANSCRIPTS (default $HOME/.claude/projects; files <dir>/<folder>/<id>.jsonl, each
+# line naming "cwd":"<folder>" and "timestamp":"<UTC>"; a line without a time counts as new) and LANEX_WATCH_PROC
+# (default /proc; <n>/cmdline, words NUL-separated).
 # Where the traces were seen: the session program 2.1.337 on 2026-12-09 (docs/superpowers/specs/2026-12-09-coord-fix-design.md,
 # part B, "How it reads sessions"): the server is `... remote-control ... --capacity <N>`; a session's process has
 # `--sdk-url` and `--session-id`; the conversation file is ~/.claude/projects/<folder>/<id>.jsonl and may lag a little.
+# A session's lines name the folder its shell stands in, which is the main checkout during `lanex merge`: so any line
+# since since= counts, not the last one (seen 2026-12-09: QUIET 218 min, an earlier session's file, for a lane 30 min old).
 # Rule it carries (rules/coordinator.md "Reports"): a lane that goes from waiting straight to stopped, or one that
-# waits, must wake the coordinator; so must a session that never attached, one gone quiet, and places running out.
+# waits, must wake the coordinator; so must a session that never attached, one gone quiet, and places running out;
+# and a change must not be lost because no watcher ran when it happened.
 set -u
 deadline=7200
 interval=60
@@ -42,7 +58,10 @@ transcripts=${LANEX_WATCH_TRANSCRIPTS:-$HOME/.claude/projects}
 proc=${LANEX_WATCH_PROC:-/proc}
 once=0
 state=""
-usage="usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] | --once --state <file>"
+carry=""
+logfile=${LANEX_WATCH_LOG:-}
+flags=$*
+usage="usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] [--carry <file>] [--log <file>] | --once --state <file>"
 while [ $# -gt 0 ]; do
   case $1 in
     --deadline) deadline=${2:-}; shift 2 ;;
@@ -52,34 +71,64 @@ while [ $# -gt 0 ]; do
     --spare) spare=${2:-}; shift 2 ;;
     --once) once=1; shift ;;
     --state) state=${2:-}; shift 2 ;;
+    --carry) carry=${2:-}; [ -n "$carry" ] || { echo "$usage" >&2; exit 2; }; shift 2 ;;
+    --log) logfile=${2:-}; [ -n "$logfile" ] || { echo "$usage" >&2; exit 2; }; shift 2 ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
 done
 case $deadline$interval$pending$quiet$spare in *[!0-9]* | "") echo "$usage" >&2; exit 2 ;; esac
 if [ "$once" = 1 ] && [ -z "$state" ]; then echo "$usage" >&2; exit 2; fi
 
-# board: "<lane>|<state>|<since epoch>|<worktree>|<note>" for every lane, one `show` each
+# log <what>: one line to the --log file, when there is one (a failed write is nothing)
+log() {
+  [ -n "$logfile" ] && printf '%s %s %s\n' "$(date -u +%FT%TZ)" "$$" "$*" 2> /dev/null >> "$logfile"
+  return 0
+}
+# board: "<lane>|<state>|<since epoch>|<worktree>|<note>" for every lane, one `show` each. Called as b=$(board): a
+# failed call prints that lane's row of the last board ($b), a failed `lanex` the whole last board. Returns 1 when
+# a row could not be had at all.
 board() {
-  local l out s si w n
-  for l in $(timeout 20 lanex 2> /dev/null | awk 'NR>1 && NF && $1!="free:" {print $1}'); do
-    out=$(timeout 20 lanex show "$l" 2> /dev/null) || continue
+  local l out list s si w n old bad=0
+  if ! list=$(timeout 20 lanex 2> /dev/null); then
+    log "lanex failed: the last board stands"
+    [ -n "${b:-}" ] && echo "$b"
+    return 1
+  fi
+  while read -r l; do
+    if ! out=$(timeout 20 lanex show "$l" 2> /dev/null); then
+      log "lanex show $l failed: its last row stands"
+      old=$(awk -F'|' -v l="$l" '$1==l' <<< "${b:-}")
+      if [ -n "$old" ]; then echo "$old"; else bad=1; fi
+      continue
+    fi
     s=$(sed -n 's/^state=//p' <<< "$out"); w=$(sed -n 's/^worktree=//p' <<< "$out")
     n=$(sed -n 's/^note=//p' <<< "$out"); si=$(sed -n 's/^since=//p' <<< "$out")
     si=$(date -d "$si" +%s 2> /dev/null || echo "$EPOCHSECONDS")
     echo "$l|$s|$si|$w|$n"
-  done
+  done < <(awk 'NR>1 && NF && $1!="free:" {print $1}' <<< "$list")
+  return "$bad"
 }
 # active <board>: "<lane> <state>" for every lane that is running or waiting, sorted
 active() { awk -F'|' '$2=="running" || $2=="waiting" {print $1, $2}' <<< "$1" | sort; }
 state_of() { echo "$1" | awk -v l="$2" '$1==l {print $2}'; }
-# last_touch <worktree> <since>: epoch of the newest conversation file whose last "cwd" is the worktree or under it
+# last_touch <worktree> <since>: the change time (epoch) of the newest conversation file with a line, written since
+# <since>, whose "cwd" is the worktree or under it; none: <since>
 last_touch() {
-  local f c m best=""
+  local f m l ts iso
+  iso=$(date -u -d "@$2" +%FT%T)
   while read -r m f; do
-    c=$(tail -c 20000 "$f" 2> /dev/null | grep -o '"cwd":"[^"]*"' | tail -n 1 | sed 's/^"cwd":"//; s/"$//')
-    case $c in "$1" | "$1"/*) best=${m%.*}; break ;; esac
+    m=${m%.*}
+    [ "$m" -ge "$2" ] || break # newest first: an older file holds no line since
+    l=$(grep -F -e "\"cwd\":\"$1\"" -e "\"cwd\":\"$1/" "$f" 2> /dev/null | tail -n 1)
+    [ -n "$l" ] || continue
+    ts=$(grep -o '"timestamp":"[^"]*"' <<< "$l" | head -n 1)
+    ts=${ts#\"timestamp\":\"}
+    if [ -z "$ts" ] || [[ ! ${ts:0:19} < $iso ]]; then
+      echo "$m"
+      return
+    fi
   done < <(find "$transcripts" -name '*.jsonl' -mmin -2880 -printf '%T@ %p\n' 2> /dev/null | sort -rn)
-  echo "${best:-$2}"
+  echo "$2"
 }
 # full: prints "FULL: <n> of <N> places" when the sessions are within --spare of the server's --capacity
 full() {
@@ -115,9 +164,18 @@ standing() {
 }
 key() { case $1 in FULL:*) echo "FULL:" ;; *) echo "$1" | awk '{print $1, $2}' ;; esac; }
 
+# states <board>: "<lane>=<state> ..." for the log
+states() { awk -F'|' 'NF {printf "%s%s=%s", (n++ ? " " : ""), $1, $2}' <<< "$1"; }
+# One block, read whole before it runs, ending in exit: the hosts' hook may fast-forward this file while it waits,
+# and bash would otherwise read on into the new version (bin/lanex, seen 2026-12-07)
+{
 if [ "$once" = 1 ]; then
-  b=$(board)
+  if ! b=$(board); then
+    log "once: the board could not be read, nothing printed"
+    exit 4
+  fi
   lines=$(standing "$b")
+  log "once: $(states "$b") | ${lines//$'\n'/; }"
   full > /dev/null # sets SERVER_PID
   start=""
   [ -n "$SERVER_PID" ] && start=$(date -u -d "@$(stat -c %Z "$proc/$SERVER_PID" 2> /dev/null)" +%FT%TZ 2> /dev/null)
@@ -131,11 +189,11 @@ if [ "$once" = 1 ]; then
     [ -n "$l" ] || continue
     k=$(key "$l")
     newkeys+="$k"$'\n'
-    grep -qxF "$k" <<< "$oldkeys" || echo "$l"
+    grep -qxF "$k" <<< "$oldkeys" || { echo "$l"; log "printed: $l"; }
   done <<< "$lines"
   while read -r k; do
     [ -n "$k" ] || continue
-    grep -qxF "$k" <<< "$newkeys" || echo "CLEAR $k"
+    grep -qxF "$k" <<< "$newkeys" || { echo "CLEAR $k"; log "printed: CLEAR $k"; }
   done <<< "$oldkeys"
   [ -n "$oldstart" ] && [ -n "$start" ] && [ "$start" != "$oldstart" ] && echo "RESTARTED: the session server started $start"
   tmp=$state.tmp.$$
@@ -144,34 +202,72 @@ if [ "$once" = 1 ]; then
   exit 3
 fi
 
+# keep <active lines>: writes the --carry file, when there is one
+keep() {
+  [ -n "$carry" ] || return 0
+  if { [ -z "$1" ] || printf '%s\n' "$1"; } 2> /dev/null > "$carry.tmp.$$" && mv -f "$carry.tmp.$$" "$carry" 2> /dev/null; then return 0; fi
+  rm -f "$carry.tmp.$$" 2> /dev/null
+  log "the --carry file $carry could not be written"
+}
+# carried <lane>: what the next run starts from after a line about <lane>: the last round's lanes without it, and
+# the lanes new in this round; the other changes of this round stay for the next run to tell
+carried() {
+  {
+    awk -v l="$1" '$1!=l' <<< "$prev"
+    awk 'NR==FNR {seen[$1]; next} NF && !($1 in seen)' <(echo "$prev") <(echo "$cur")
+  } | grep . | sort
+}
+# say <line>: the one line, on the output and in the log; the script ends after it
+say() { echo "$1"; log "printed: $1"; }
+log "start ${flags:-(no flags)}"
 b=$(board)
 prev=$(active "$b")
+if [ -n "$carry" ] && [ -r "$carry" ]; then
+  prev=$(cat "$carry")
+  log "carried: ${prev//$'\n'/, }"
+fi
 wasfull=$(full)
 first=1
+round=0
 end=$((SECONDS + deadline))
 while [ "$SECONDS" -lt "$end" ]; do
   [ "$first" = 1 ] || { sleep "$interval"; b=$(board); }
   first=0
+  round=$((round + 1))
   cur=$(active "$b")
+  st=$(standing "$b")
+  log "round $round: $(states "$b") | ${st//$'\n'/; }"
   while read -r lane was; do
     [ -n "$lane" ] || continue
     now=$(state_of "$cur" "$lane")
     if [ -z "$now" ]; then
       now=$(timeout 20 lanex show "$lane" 2> /dev/null | sed -n 's/^state=//p')
-      echo "LEFT $lane: $was -> ${now:-gone}"
+      say "LEFT $lane: $was -> ${now:-gone}"
+      keep "$(carried "$lane")"
       exit 0
     fi
   done <<< "$prev"
   f=$(full)
   while IFS= read -r line; do
     case $line in
-      WAITING*) [ "$(state_of "$prev" "$(awk '{sub(":","",$2); print $2}' <<< "$line")")" = waiting ] && continue ;;
+      WAITING*)
+        lane=$(awk '{sub(":","",$2); print $2}' <<< "$line")
+        [ "$(state_of "$prev" "$lane")" = waiting ] && continue
+        say "$line"
+        keep "$({ carried "$lane"; echo "$lane waiting"; } | sort)"
+        exit 0
+        ;;
       FULL:*) [ -n "$wasfull" ] && continue ;;
       "") continue ;;
     esac
-    echo "$line"; exit 0
-  done < <(standing "$b")
+    say "$line"
+    keep "$cur"
+    exit 0
+  done <<< "$st"
   wasfull=$f
   prev=$cur
+  keep "$cur"
 done
-echo DEADLINE
+say DEADLINE
+exit 0
+}

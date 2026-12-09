@@ -89,13 +89,19 @@ acts. What it reads, each seen on the main host on 2026-12-09 with the session p
 | What | Where | Used for |
 |---|---|---|
 | A lane's state, note, `since=`, `worktree=` | `lanex show <lane>` | all three lines |
-| A session's conversation file: its change time, and the folder named in its last line (`"cwd":"..."`) | `~/.claude/projects/<folder>/<id>.jsonl` (documented as the hooks' `transcript_path`; it may lag a little) | which lane a session works in, and when it last did anything |
+| A session's conversation file: its change time, and the folders its lines name (`"cwd":"..."`, each line with its `"timestamp"`) | `~/.claude/projects/<folder>/<id>.jsonl` (documented as the hooks' `transcript_path`; it may lag a little) | which lane a session works in, and when it last did anything |
 | The server's process and its sessions' processes | `/proc/<pid>/cmdline`: the server is `... remote-control ... --capacity <N>`, a session has `--sdk-url` and `--session-id` | how many places are taken, of how many; when the server started |
 
 Not used: the per-process status files the program keeps (`~/.claude/sessions/<pid>.json`, with `busy`, `idle`
 and the session's id). They would say "asleep" within a minute, but nothing documents them, and "idle while the
 lane is `running`" is also what a lane waiting on its own background job looks like. Named here for the Go
 `lanex`, whose hooks give the same fact properly.
+
+**Which file is a lane's** (changed 2026-12-09, after a false `QUIET`): the newest file with a line, written since
+the lane's `since=`, that names the worktree or a folder under it. Not the last line: a session's lines name the
+folder its shell stands in, which is the main checkout while `lanex merge` runs, and the watcher then took an
+earlier session's file for the same worktree (218 minutes for a lane 30 minutes old). And never a file older than
+`since=`: no such file, and `since=` stands in, so `QUIET` is never older than the lane's own state.
 
 Seams for the tests: `LANEX_WATCH_TRANSCRIPTS` (the folder searched, default `$HOME/.claude/projects`),
 `LANEX_WATCH_PROC` (default `/proc`).
