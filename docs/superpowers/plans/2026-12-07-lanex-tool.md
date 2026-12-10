@@ -488,6 +488,22 @@ Model: sonnet · Lane: lanex-design · After: Task 15 · Needs: nothing
 
 ## Status notes
 
+### Chains (2026-12-10, fable): what Tasks 11, 14, 16, 17 and 18 take over
+
+Design `docs/superpowers/specs/2026-12-10-chains-design.md` ("Engine 4"), plan `2026-12-10-chains.md`. Until the
+queue is built a chain is run by `bin/lanex-chain` (bash), its record in `$LANEX_HOME/chains/`. The contract
+(`docs/lanex/`) was not changed by that plan; each task below changes it first, as its rule says:
+
+- **Task 16 (`plan`):** reads a task's `Limit:`, `Start:`, `Expect:`, `Judge:`, `Allowed:`, `Ask:`, `Not
+  before:` lines and the plan's `Chain:` line; fenced blocks are skipped
+- **Task 11 (`finish`):** in a chain runs the segment's `end` first and refuses on anything but a pass;
+  `start` runs `begin`. `lanex chain ...` takes over `lanex-chain`'s commands with the same words; the record
+  and the history become keys and files of the board (read once from `$LANEX_HOME/chains/`)
+- **Task 14 (the budget):** `Cap:` is enforced by `end` from the chain's `spent`
+- **Task 17 (the starter's trial):** done for chains as the chains plan's Task 8; its finding is written here
+- **Task 18 (`tick`):** a chain's approval is the release of exactly its tasks (the hold returns after its last
+  one); a stopped chain's lane is `waiting` and never started
+
 ### Task 1 (2026-12-07, fable): the contract, merged
 
 `docs/lanex/format.md`, `commands.md`, `hooks.md`. The hooks documentation was read whole (the hooks page and the

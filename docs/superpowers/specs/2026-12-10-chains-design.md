@@ -1,7 +1,7 @@
 # Chains with gates: work that runs on without the owner's yes in between (design)
 
 2026-12-10, lane `chains` (model fable), opened by the coordinator on the owner's yes ("Approve as is"). Design and
-plan only: nothing is built here. The plan is `docs/superpowers/plans/2026-12-10-chains.md`.
+plan only: nothing is built here. Approved by the owner on 2026-12-10 ("approved!"). The plan is `docs/superpowers/plans/2026-12-10-chains.md`.
 
 This repo holds no value of any lab: "the main host" is where the coordinator and most lanes run, "the session
 program" is the program a session runs in, examples are neutral.
@@ -424,7 +424,7 @@ watch's `OVER`. From Task 14 on, `end` compares the chain's cost so far with the
 - **`rules/coordinator.md`** is full (860 of 860). Its part (show the summary in its own session, relay the
   approval quoted, start the chain's session, a stopped chain is a waiting lane) is a section of `chains.md`;
   the coordinator's file gets no new words
-- `template/` gains the chain lines in its plan example, `docs/lanex/` nothing yet
+- `template/` holds no plan example, so it gains nothing; `docs/lanex/` nothing yet
 
 ## Words (open)
 
