@@ -576,5 +576,11 @@ approved; passes; echo 140G > "$CHAIN_T/size"; c begin 2; c end 2
 c end 2 --judged size "   "
 [ "$rc" = 2 ] || miss "a reason of spaces: exit $rc ($err)"
 
+# a second chain of the same name closed the same day keeps the first one's record and history
+approved; c cancel --words one; c approve "$plan" --words w; c cancel --words two
+[ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive" ] && [ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive-2" ] \
+  && [ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive-2.history" ] || miss "a second close overwrote the first: $(ls "$LANEX_HOME/chains/closed")"
+grep -q 'one' "$LANEX_HOME/chains/closed/2026-12-10-chains-archive.history" || miss "the first close's history lost"
+
 [ "$fail" = 0 ] && echo "OK: lanex-chain"
 exit "$fail"

@@ -1073,14 +1073,21 @@ cmd_cancel() {
   echo "chain ${REC[chain]} cancelled"
 }
 
-# close_chain: the record and the history move to chains/closed/<date>-<lane>-<chain>
+# close_chain: the record and the history move to chains/closed/<date>-<lane>-<chain>, with -2, -3 ... when a
+# chain of that name was closed the same day (a second run must not replace the first one's record)
 close_chain() {
-  local d
+  local d base dest i=1
   d=$(now)
   d=${d:0:10}
   mkdir -p "$CHAINS_DIR/closed" || die 3 "cannot make $CHAINS_DIR/closed"
-  mv "$CHAINS_DIR/$LANE" "$CHAINS_DIR/closed/$d-$LANE-${REC[chain]}" || die 3 "cannot move the record"
-  [ ! -e "$CHAINS_DIR/$LANE.history" ] || mv "$CHAINS_DIR/$LANE.history" "$CHAINS_DIR/closed/$d-$LANE-${REC[chain]}.history" || die 3 "cannot move the history"
+  base=$CHAINS_DIR/closed/$d-$LANE-${REC[chain]}
+  dest=$base
+  while [ -e "$dest" ] || [ -e "$dest.history" ]; do
+    i=$((i + 1))
+    dest=$base-$i
+  done
+  mv "$CHAINS_DIR/$LANE" "$dest" || die 3 "cannot move the record"
+  [ ! -e "$CHAINS_DIR/$LANE.history" ] || mv "$CHAINS_DIR/$LANE.history" "$dest.history" || die 3 "cannot move the history"
 }
 
 cmd_status() {
