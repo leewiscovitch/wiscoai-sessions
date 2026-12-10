@@ -13,7 +13,33 @@
 #   lanex-chain end <n>                  the fingerprint, the limit, every Expect:/Judge: check: record the
 #                                        verdict (exit 1 a miss: the lane is set waiting). The last pass prints
 #                                        `chain <name> done: ...` and moves the record to chains/closed/
+#   lanex-chain end <n> --judged <name> "<reason>" ...
+#                                        also: a Judge: value outside its range and inside its bound passes only
+#                                        with a reason given by name (exit 6 says which check, the value, the range
+#                                        and the bound); outside the bound it is a miss, reason or none
+#   lanex-chain stop "<reason>"          the session's own "needs the owner": the begun segment is stopped
+#   lanex-chain answer <n> --words "<the owner's words>" [--accept]
+#                                        the owner's answer to a stop or an Ask:: the segment may `end` (or
+#                                        `begin`) again, its limit counting anew; --accept passes it as his (after a
+#                                        Start: miss: the Start: checks are taken as given). Exit 1: nothing stopped
+#   lanex-chain cancel --words "<the owner's words>"
+#                                        ends the chain; the record moves to chains/closed/, the lane is set stopped
 #   lanex-chain status [--markdown]      where the chain stands, then the history (a table with --markdown)
+# `approve` on a stopped chain records a new approval: a passed segment whose own text and files did not change
+# keeps its pass and its named values, a changed one is open again. A segment begun and not stopped refuses it.
+#
+# The lines of a segment and what each does (a line of its own; Model:, Needs:, Limit: may be joined by ` · `):
+#   Start: <check>        must hold at `begin`; a miss stops the chain with nothing done
+#   Expect: <check>       must hold at `end`; a miss stops the chain
+#   Judge <name>: <check>, up to|down to <bound>
+#                         as Expect:, with an outer bound inside which the session may accept a value with a reason
+#   Limit: <duration>     the working time from `begin` (or the last `answer`) to `end`; over it is a miss
+#   Allowed: `<command>`  an irreversible command the owner approved with the chain, by its text
+#   Ask: <question>       `begin` stops here (exit 5) until the owner's `answer`
+#   Not before: <time>    `begin` waits (exit 4, nothing recorded): HH:MM in the host's zone, or RFC 3339
+# Besides the keys below the record holds answered.<n> (the owner's words, until the next begin or end),
+# skipstart.<n> (an accepted Start: miss) and judge.<n>.<name> (a value waiting for a reason).
+#
 # Every command takes --lane <lane> (else $LANEX_LANE, else the branch= line of `lanex show` here). `lanex show
 # <lane>` gives the worktree= the plan is read in, so `begin` and `end` work out the fingerprint again from the
 # lane's own copy of the plan.
@@ -163,6 +189,7 @@ parse_check() {
     return 1
   fi
   if [ "$PC_KIND" = Judge ]; then
+    [ -n "$PC_NAME" ] || { PC_ERR="a Judge: check has a name (Judge <name>:), its reason is given by name: $line"; return 1; }
     [ "$PC_TEST" = in ] || { PC_ERR="Judge: takes the test in <a>..<b> only: $line"; return 1; }
     { [ -n "$PC_UP" ] || [ -n "$PC_DOWN" ]; } || { PC_ERR="Judge: needs up to or down to: $line"; return 1; }
   elif [ -n "$PC_UP$PC_DOWN" ]; then
@@ -447,6 +474,8 @@ declare -A REC
 LANE='' WORKTREE=''
 OPT_LANE='' OPT_WORDS='' OPT_MARKDOWN=0 OPT_ACCEPT=0
 POS=()
+JUDGED_NAMES=()
+declare -A JUDGED
 
 # now: the clock, RFC 3339 UTC (`$LANEX_NOW` when set)
 now() { if [ -n "${LANEX_NOW:-}" ]; then echo "$LANEX_NOW"; else date -u +%Y-%m-%dT%H:%M:%SZ; fi; }
@@ -464,6 +493,13 @@ parse_args() {
     case $1 in
       --lane) [ $# -ge 2 ] || die 2 "--lane needs a lane"; OPT_LANE=$2; shift 2 ;;
       --words) [ $# -ge 2 ] || die 2 "--words needs the owner's words"; OPT_WORDS=$2; shift 2 ;;
+      --judged)
+        [ $# -ge 3 ] || die 2 "--judged needs a check name and a reason"
+        [ -n "$3" ] || die 2 "--judged $2 needs a reason"
+        JUDGED_NAMES+=("$2")
+        JUDGED[$2]=$3
+        shift 3
+        ;;
       --markdown) OPT_MARKDOWN=1; shift ;;
       --accept) OPT_ACCEPT=1; shift ;;
       --*) die 2 "unknown option $1" ;;
@@ -546,16 +582,17 @@ seg_index() {
   return 1
 }
 
-# stop_chain <n> <event> <text>: the verdict, the history line, state=stopped, the lane set waiting. A lane that
-# cannot be set is exit 3, after the record holds the verdict
+# stop_chain <n> <event> <text> [<separator>]: the verdict, the history line, state=stopped, the lane set waiting
+# (the note is `chain <name>, Task <n><separator><text>`, separator `: ` unless given). A lane that cannot be
+# set is exit 3, after the record holds the verdict
 stop_chain() {
-  local n=$1 ev=$2 text=$3 verdict=$2
+  local n=$1 ev=$2 text=$3 verdict=$2 sep=${4:-: }
   [ "$ev" = stop ] && verdict=stop
   REC[verdict.$n]=$verdict
   REC[state]=stopped
   rec_save
   hist "$n" "$ev" "" "" "$text"
-  lane_state waiting "chain ${REC[chain]}, Task $n: $text" || die 3 "cannot set lane $LANE waiting (the verdict is recorded)"
+  lane_state waiting "chain ${REC[chain]}, Task $n$sep$text" || die 3 "cannot set lane $LANE waiting (the verdict is recorded)"
 }
 
 # ---------------------------------------------------------------------------------------------------------
@@ -596,12 +633,14 @@ trim() {
 }
 
 # run_check <kind> <n> <line>: runs one check line in the worktree, appends its `check` history line. Returns 0
-# held, 1 missed (CK_MSG: what was seen, as `<check>, saw <what>`). A named check's value goes to REC
+# held, 1 missed (CK_MSG: what was seen, as `<check>, saw <what>`), 6 a Judge: value outside its range and inside
+# its bound (CK_SEEN the value, CK_BOUND the bound as written). A named check's value goes to REC
 run_check() {
   local n=$2 line=$3 lim rc val shown arg a b av au bv bu cv cu vv vu lines
   parse_check "$line" || die 2 "Task $n: $PC_ERR"
   CK_MSG=''
   CK_SEEN=''
+  CK_BOUND=''
   lim=${PC_WITHIN:-60s}
   local secs
   secs=$(duration_seconds "$lim")
@@ -659,7 +698,15 @@ run_check() {
               b=${arg#*..}
               if split_num "$a" && av=$NUM_V && au=$NUM_U && split_num "$b" && bv=$NUM_V && bu=$NUM_U \
                 && split_num "$val" && vv=$NUM_V && vu=$NUM_U && [ "$vu" = "$au" ] && [ "$bu" = "$au" ]; then
-                num_le "$av" "$vv" && num_le "$vv" "$bv" && held=1
+                if num_le "$av" "$vv" && num_le "$vv" "$bv"; then
+                  held=1
+                elif [ "$PC_KIND" = Judge ]; then
+                  if num_le "$bv" "$vv" && [ -n "$PC_UP" ] && split_num "$PC_UP" && num_le "$vv" "$NUM_V"; then
+                    CK_BOUND="up to $PC_UP"
+                  elif num_le "$vv" "$av" && [ -n "$PC_DOWN" ] && split_num "$PC_DOWN" && num_le "$NUM_V" "$vv"; then
+                    CK_BOUND="down to $PC_DOWN"
+                  fi
+                fi
               fi
             fi
             ;;
@@ -682,6 +729,10 @@ run_check() {
     hist "$n" check "$line" "$CK_SEEN" held
     return 0
   fi
+  if [ -n "$CK_BOUND" ]; then
+    hist "$n" check "$line" "$CK_SEEN" "outside the range, inside the bound: judged"
+    return 6
+  fi
   CK_MSG="$(describe_check), saw $CK_SEEN"
   hist "$n" check "$line" "$CK_SEEN" missed
   return 1
@@ -703,35 +754,73 @@ cmd_approve() {
   [ -n "$OPT_WORDS" ] || die 2 "approve needs --words \"<the owner's words>\""
   read_chain "${POS[@]}"
   find_lane
-  local n
+  local n k old=() keep=''
+  declare -A OLD
   if rec_exists; then
     rec_load
     [ "${REC[chain]}" = "$CH_NAME" ] || die 1 "lane $LANE has the chain ${REC[chain]} (state ${REC[state]:-?}): it ends first"
-    [ -z "${REC[segment]:-}" ] || [ "${REC[state]}" = stopped ] || die 1 "a segment of chain $CH_NAME is begun: it ends or stops first"
     case ${REC[state]} in
-      approved) ;;
-      *) die 1 "chain $CH_NAME is ${REC[state]}: a new approval is for a stopped chain" ;;
+      approved | stopped) ;;
+      *) die 1 "chain $CH_NAME is ${REC[state]}: a segment is begun or the chain runs; a new approval is for a stopped chain" ;;
     esac
+    # a passed segment whose own text and files did not change keeps its pass and its named values
+    for k in "${!REC[@]}"; do OLD[$k]=${REC[$k]}; done
   fi
   REC=()
+  for n in "${CH_TASKS[@]}"; do
+    REC[print.$n]=${SEG_PRINT[$n]}
+    if [ "${OLD[verdict.$n]:-}" = pass ] && [ "${OLD[print.$n]:-}" = "${SEG_PRINT[$n]}" ]; then
+      REC[verdict.$n]=pass
+      for k in "${!OLD[@]}"; do
+        [[ $k == value.$n.* ]] && REC[$k]=${OLD[$k]}
+      done
+      keep+="$n "
+    fi
+  done
   REC[plan]=$(rel_plan "${POS[0]}")
   REC[chain]=$CH_NAME
   REC[tasks]="${CH_TASKS[*]}"
   REC[print]=$CH_PRINT
-  for n in "${CH_TASKS[@]}"; do REC[print.$n]=${SEG_PRINT[$n]}; done
   REC[approved]=$(now)
   REC[by]=$LANE
   REC[words]=$OPT_WORDS
   REC[state]=approved
   rec_save
-  hist - approve "" "${CH_PRINT:0:12}" "$OPT_WORDS"
+  hist - approve "" "${CH_PRINT:0:12}${keep:+, kept the passes of: ${keep% }}" "$OPT_WORDS"
   echo "chain $CH_NAME approved in lane $LANE: fingerprint ${CH_PRINT:0:12}"
+}
+
+# gate_not_before <n>: exit 4 (nothing recorded) while a `Not before:` line of the segment is in the future
+gate_not_before() {
+  local line v t now_s d
+  now_s=$(epoch "$(now)")
+  while IFS= read -r line; do
+    [[ $line == 'Not before:'* ]] || continue
+    v=${line#Not before:}
+    v=${v#"${v%%[![:space:]]*}"}
+    if [[ $v =~ ^[0-2][0-9]:[0-5][0-9]$ ]]; then
+      d=$(date -d "$(now)" +%F) || die 3 "cannot read the clock"
+      t=$(date -d "$d $v" +%s) || die 3 "cannot read the time '$v'"
+    else
+      t=$(epoch "$v")
+    fi
+    [ "$now_s" -ge "$t" ] || die 4 "Task $1 not before $(date -u -d "@$t" +%Y-%m-%dT%H:%M:%SZ)"
+  done <<< "${SEG_LINES[$1]}"
+}
+
+# set_clock <n>: sets UNTIL_T from the limit, counted from now, and REC's clock.<n>/until.<n>
+set_clock() {
+  local clock
+  clock=$(now)
+  UNTIL_T=$(date -u -d "@$(($(epoch "$clock") + SEG_LIMIT_S[$1]))" +%Y-%m-%dT%H:%M:%SZ)
+  REC[clock.$1]=$clock
+  REC[until.$1]=$UNTIL_T
 }
 
 cmd_begin() {
   parse_args "$@"
   [ "${#POS[@]}" = 1 ] || die 2 "usage: lanex-chain begin <n>"
-  local n=${POS[0]} idx prev line until_t clock k
+  local n=${POS[0]} idx prev line k
   [[ $n =~ ^[0-9]+$ ]] || die 2 "bad task number '$n'"
   find_lane
   rec_exists || die 1 "no chain is approved in lane $LANE"
@@ -755,32 +844,52 @@ cmd_begin() {
     stop_chain "$n" miss "the chain changed since it was approved"
     die 1 "the chain changed since it was approved"
   fi
-  while IFS= read -r line; do
-    [[ $line == Start:* ]] || continue
-    if ! run_check Start "$n" "$line"; then
-      rec_save
-      stop_chain "$n" miss "$CK_MSG"
-      die 1 "Task $n: $CK_MSG"
-    fi
-  done <<< "${SEG_LINES[$n]}"
-  clock=$(now)
-  until_t=$(date -u -d "@$(($(epoch "$clock") + SEG_LIMIT_S[$n]))" +%Y-%m-%dT%H:%M:%SZ)
+  if [ -n "${SEG_ASK[$n]}" ] && [ -z "${REC[answered.$n]:-}" ]; then
+    line=${SEG_ASK[$n]%%$'\n'*}
+    stop_chain "$n" stop "$line" " asks: "
+    die 5 "Task $n asks: $line"
+  fi
+  gate_not_before "$n"
+  if [ -n "${REC[skipstart.$n]:-}" ]; then
+    hist "$n" begin "" "the Start: checks were taken as given" "${REC[answered.$n]:-}"
+  else
+    while IFS= read -r line; do
+      [[ $line == Start:* ]] || continue
+      if ! run_check Start "$n" "$line"; then
+        rec_save
+        stop_chain "$n" miss "$CK_MSG"
+        die 1 "Task $n: $CK_MSG"
+      fi
+    done <<< "${SEG_LINES[$n]}"
+  fi
+  set_clock "$n"
   REC[segment]=$n
-  REC[clock.$n]=$clock
-  REC[until.$n]=$until_t
   REC[state]=running
   REC[verdict.$n]=''
+  REC[answered.$n]=''
+  REC[skipstart.$n]=''
   rec_save
-  hist "$n" begin "" "" "until $until_t"
+  hist "$n" begin "" "" "until $UNTIL_T"
   k=${#CH_TASKS[@]}
-  lane_state running "chain ${REC[chain]} $((idx + 1))/$k: Task $n, until ${until_t:11:5}Z" || die 3 "cannot set lane $LANE running (the begin is recorded)"
-  echo "Task $n begun, until ${until_t:11:5}Z"
+  lane_state running "chain ${REC[chain]} $((idx + 1))/$k: Task $n, until ${UNTIL_T:11:5}Z" || die 3 "cannot set lane $LANE running (the begin is recorded)"
+  echo "Task $n begun, until ${UNTIL_T:11:5}Z"
+}
+
+# done_line: after the last pass: the closing line, the record and history moved
+done_line() {
+  local k=${#CH_TASKS[@]} passed=0 judged n
+  for n in "${CH_TASKS[@]}"; do [ "${REC[verdict.$n]:-}" = pass ] && passed=$((passed + 1)); done
+  judged=$(awk -F'\t' '$3 == "judged"' "$CHAINS_DIR/$LANE.history" | wc -l)
+  close_chain
+  echo "chain ${CH_NAME} done: $passed of $k passed, $judged judged"
 }
 
 cmd_end() {
   parse_args "$@"
-  [ "${#POS[@]}" = 1 ] || die 2 "usage: lanex-chain end <n>"
-  local n=${POS[0]} idx line miss='' over passed=0 judged=0 k
+  [ "${#POS[@]}" = 1 ] || die 2 "usage: lanex-chain end <n> [--judged <name> \"<reason>\"]..."
+  local n=${POS[0]} idx line miss='' over r j pend='' name val bound
+  local -a pendnames=()
+  declare -A PENDVAL PENDBOUND PENDLINE
   [[ $n =~ ^[0-9]+$ ]] || die 2 "bad task number '$n'"
   find_lane
   rec_load
@@ -792,36 +901,138 @@ cmd_end() {
     pass) die 1 "Task $n has passed" ;;
   esac
   [ "${REC[segment]:-}" = "$n" ] || die 1 "Task $n is not begun"
+  for j in "${JUDGED_NAMES[@]}"; do
+    [[ $'\n'${SEG_LINES[$n]} == *$'\nJudge '"$j:"* ]] || die 2 "--judged $j: Task $n has no Judge: check of that name"
+  done
   if [ "$CH_PRINT" != "${REC[print]}" ]; then
     stop_chain "$n" miss "the chain changed since it was approved"
     die 1 "the chain changed since it was approved"
   fi
+  REC[answered.$n]=''
   over=$(($(epoch "$(now)") - $(epoch "${REC[until.$n]}")))
   if [ "$over" -gt 0 ]; then
     miss="over its limit of ${SEG_LIMIT[$n]} by $(((over + 59) / 60)) min"
   fi
   while IFS= read -r line; do
     case $line in Expect:* | Expect\ *:* | Judge:* | Judge\ *:*) ;; *) continue ;; esac
-    if ! run_check Expect "$n" "$line" && [ -z "$miss" ]; then miss=$CK_MSG; fi
+    run_check Expect "$n" "$line"
+    r=$?
+    name=$PC_NAME
+    case $r in
+      1) [ -n "$miss" ] || miss=$CK_MSG ;;
+      6)
+        pendnames+=("$name")
+        PENDVAL[$name]=$CK_SEEN PENDBOUND[$name]=$CK_BOUND PENDLINE[$name]=$line
+        ;;
+      0)
+        for j in "${JUDGED_NAMES[@]}"; do
+          [ "$j" = "$name" ] && die 2 "--judged $j: that check held inside its range, it needs no reason"
+        done
+        ;;
+    esac
   done <<< "${SEG_LINES[$n]}"
   if [ -n "$miss" ]; then
     rec_save
     stop_chain "$n" miss "$miss"
     die 1 "Task $n: $miss"
   fi
+  for j in "${JUDGED_NAMES[@]}"; do
+    [[ " ${pendnames[*]:-} " == *" $j "* ]] || die 2 "--judged $j: that check is not waiting for a reason"
+  done
+  for name in "${pendnames[@]}"; do
+    REC[judge.$n.$name]=${PENDVAL[$name]}
+    if [ -z "${JUDGED[$name]:-}" ]; then
+      parse_check "${PENDLINE[$name]}"
+      pend+="${pend:+; }judge $name: saw ${PENDVAL[$name]}, expected ${PC_ARG}, bound ${PENDBOUND[$name]}: end --judged $name \"<reason>\" or stop"
+    fi
+  done
+  if [ -n "$pend" ]; then
+    rec_save
+    die 6 "$pend"
+  fi
+  for name in "${pendnames[@]}"; do
+    hist "$n" judged "${PENDLINE[$name]}" "${PENDVAL[$name]}" "${JUDGED[$name]}"
+    REC[judge.$n.$name]=''
+  done
   REC[verdict.$n]=pass
   REC[segment]=''
   rec_save
   hist "$n" pass "" "" ""
-  k=${#CH_TASKS[@]}
-  if [ "$idx" = $((k - 1)) ]; then
-    for line in "${CH_TASKS[@]}"; do [ "${REC[verdict.$line]:-}" = pass ] && passed=$((passed + 1)); done
-    judged=$(awk -F'\t' '$3 == "judged"' "$CHAINS_DIR/$LANE.history" | wc -l)
-    close_chain
-    echo "chain ${CH_NAME} done: $passed of $k passed, $judged judged"
+  if [ "$idx" = $((${#CH_TASKS[@]} - 1)) ]; then
+    done_line
   else
     echo "Task $n passed"
   fi
+}
+
+cmd_stop() {
+  parse_args "$@"
+  [ "${#POS[@]}" = 1 ] && [ -n "${POS[0]}" ] || die 2 "usage: lanex-chain stop \"<reason>\""
+  find_lane
+  rec_exists || die 1 "no chain in lane $LANE"
+  rec_load
+  [ -n "${REC[segment]:-}" ] || die 1 "no segment is begun"
+  stop_chain "${REC[segment]}" stop "${POS[0]}" ": stopped: "
+  echo "chain ${REC[chain]} stopped at Task ${REC[segment]}"
+}
+
+cmd_answer() {
+  parse_args "$@"
+  [ "${#POS[@]}" = 1 ] || die 2 "usage: lanex-chain answer <n> --words \"<the owner's words>\" [--accept]"
+  local n=${POS[0]} idx
+  [[ $n =~ ^[0-9]+$ ]] || die 2 "bad task number '$n'"
+  [ -n "$OPT_WORDS" ] || die 2 "answer needs --words \"<the owner's words>\""
+  find_lane
+  rec_exists || die 1 "no chain in lane $LANE"
+  rec_load
+  find_worktree
+  read_chain "$WORKTREE/${REC[plan]}" "${REC[chain]}"
+  idx=$(seg_index "$n") || die 2 "Task $n is not in chain ${REC[chain]}"
+  case ${REC[verdict.$n]:-} in
+    miss | stop) ;;
+    *) die 1 "Task $n is not stopped: nothing to answer" ;;
+  esac
+  hist "$n" answer "" "" "$OPT_WORDS"
+  REC[verdict.$n]=''
+  REC[answered.$n]=$OPT_WORDS
+  if [ "${REC[segment]:-}" = "$n" ]; then
+    if [ "$OPT_ACCEPT" = 1 ]; then
+      REC[verdict.$n]=pass
+      REC[segment]=''
+      REC[answered.$n]=''
+      REC[state]=running
+      rec_save
+      hist "$n" pass "" "" "accepted by the owner: $OPT_WORDS"
+      lane_state running "chain ${REC[chain]} $((idx + 1))/${#CH_TASKS[@]}: Task $n accepted by the owner" \
+        || die 3 "cannot set lane $LANE running (the answer is recorded)"
+      if [ "$idx" = $((${#CH_TASKS[@]} - 1)) ]; then done_line; else echo "Task $n passed (accepted by the owner)"; fi
+      return 0
+    fi
+    set_clock "$n"
+    REC[state]=running
+    rec_save
+    lane_state running "chain ${REC[chain]} $((idx + 1))/${#CH_TASKS[@]}: Task $n, until ${UNTIL_T:11:5}Z" \
+      || die 3 "cannot set lane $LANE running (the answer is recorded)"
+    echo "Task $n: answered, the limit counts anew until ${UNTIL_T:11:5}Z"
+  else
+    [ "$OPT_ACCEPT" = 1 ] && REC[skipstart.$n]=1
+    rec_save
+    echo "Task $n: answered, begin $n may run again"
+  fi
+}
+
+cmd_cancel() {
+  parse_args "$@"
+  [ -n "$OPT_WORDS" ] || die 2 "cancel needs --words \"<the owner's words>\""
+  find_lane
+  rec_exists || die 1 "no chain in lane $LANE"
+  rec_load
+  REC[state]=cancelled
+  rec_save
+  hist - cancel "" "" "$OPT_WORDS"
+  close_chain
+  lane_state stopped "chain ${REC[chain]} cancelled" || die 3 "cannot set lane $LANE stopped (the chain is closed)"
+  echo "chain ${REC[chain]} cancelled"
 }
 
 # close_chain: the record and the history move to chains/closed/<date>-<lane>-<chain>
@@ -861,11 +1072,14 @@ cmd_status() {
   fi
 }
 
-[ $# -ge 1 ] || die 2 "usage: lanex-chain show|approve|begin|end|status (see the script's head)"
+[ $# -ge 1 ] || die 2 "usage: lanex-chain show|approve|begin|end|stop|answer|cancel|status (see the script's head)"
 cmd=$1
 shift
 case $cmd in
   show) cmd_show "$@" ;;
+  stop) cmd_stop "$@" ;;
+  answer) cmd_answer "$@" ;;
+  cancel) cmd_cancel "$@" ;;
   approve) cmd_approve "$@" ;;
   begin) cmd_begin "$@" ;;
   end) cmd_end "$@" ;;

@@ -331,7 +331,7 @@ c begin 2; c end 2
 rm -f "$CHAIN_T/old"
 c begin 3; c end 3
 [ "$rc" = 0 ] || miss "end 3: $rc '$err' $(calls)"
-c begin 4; n=$(calls | wc -l); c end 4
+c begin 4; c answer 4 --words "yes"; c begin 4; n=$(calls | wc -l); c end 4
 [ "$rc" = 0 ] && [ "$out" = 'chain archive done: 3 of 3 passed, 0 judged' ] || miss "last end: $rc '$out' '$err'"
 [ "$(calls | wc -l)" = "$n" ] || miss "the last end called lanex state"
 ls "$LANEX_HOME/chains/closed/" | grep -q '^2026-12-10-chains-archive$' || miss "closed record: $(ls "$LANEX_HOME/chains" "$LANEX_HOME/chains/closed")"
@@ -361,6 +361,151 @@ has "$out" '| time | task | event | check | saw | reason |' || miss "status --ma
 fresh
 c status
 [ "$rc" = 1 ] || miss "status without a chain: exit $rc"
+
+# ---------------------------------------------------------------------------------------------------------
+# Task 3: judgement, stop, answer, Ask:, Not before:, a new approval, cancel
+export TZ=UTC
+lastcall() { calls | tail -1; }
+# to_task3: the chain up to the end of Task 2, ready for Task 3
+to_task3() { approved; passes; c begin 2; c end 2; rm -f "$CHAIN_T/old"; }
+
+# judged checks
+approved; passes; echo 140G > "$CHAIN_T/size"
+c begin 2; c end 2
+[ "$rc" = 6 ] || miss "judged value: exit $rc ($err)"
+has "$err" 'lanex-chain: judge size: saw 140G, expected 90G..120G, bound up to 150G: end --judged size "<reason>" or stop' || miss "judged message: '$err'"
+[ "$(rec judge.2.size)" = 140G ] && [ -z "$(rec verdict.2)" ] || miss "judged: record judge '$(rec judge.2.size)' verdict '$(rec verdict.2)'"
+[ "$(calls | wc -l)" = 1 ] || miss "judged exit 6 touched the lane: $(calls)"
+c end 2 --judged size "the archive grew by the new year's files"
+[ "$rc" = 0 ] && [ "$(rec verdict.2)" = pass ] && [ "$(rec value.2.size)" = 140G ] || miss "judged pass: $rc '$err'"
+grep -P '\tjudged\t' "$hist_file" | grep -q '140G.*new year' || miss "judged history line: $(cat "$hist_file")"
+c begin 3; c end 3; c begin 4; c answer 4 --words "yes"; c begin 4; c end 4
+[ "$out" = 'chain archive done: 3 of 3 passed, 1 judged' ] || miss "judged count: '$out' '$err'"
+approved; passes; echo 151G > "$CHAIN_T/size"
+c begin 2; c end 2 --judged size "grew"
+[ "$rc" = 1 ] || miss "outside the bound with a reason: exit $rc"
+approved; passes
+c begin 2; c end 2 --judged size "no need"
+[ "$rc" = 2 ] || miss "--judged for a check inside its range: exit $rc"
+c end 2 --judged nosuch "x"
+[ "$rc" = 2 ] || miss "--judged for an unknown name: exit $rc"
+approved; passes; mod 's/^Expect: `test -e "\$CHAIN_T\/new"` exit 0/Expect chk: `test -e "$CHAIN_T\/new"` exit 0/'
+c approve "$plan" --words w; c begin 2; c end 2 --judged chk "x"
+[ "$rc" = 2 ] || miss "--judged for an Expect: check: exit $rc"
+# down to, and both bounds
+approved; passes; mod 's/, up to 150G/, down to 80G/'; c approve "$plan" --words w
+echo 85G > "$CHAIN_T/size"; c begin 2; c end 2
+[ "$rc" = 6 ] && has "$err" 'bound down to 80G' || miss "down to 85G: $rc '$err'"
+echo 79G > "$CHAIN_T/size"; c end 2
+[ "$rc" = 1 ] || miss "down to 79G: exit $rc"
+approved; passes; mod 's/, up to 150G/, down to 80G, up to 150G/'; c approve "$plan" --words w
+echo 140G > "$CHAIN_T/size"; c begin 2; c end 2
+[ "$rc" = 6 ] || miss "both bounds 140G: exit $rc ($err)"
+# two judged checks, a reason for one
+approved; passes; mod 's/^(Judge size:.*)$/\1\nJudge other: `cat "$CHAIN_T\/size2"` in 1G..2G, up to 5G/'; c approve "$plan" --words w
+echo 140G > "$CHAIN_T/size"; echo 3G > "$CHAIN_T/size2"
+c begin 2; c end 2 --judged size "grew"
+[ "$rc" = 6 ] && has "$err" 'judge other' && ! has "$err" 'judge size' || miss "two judged, one reason: $rc '$err'"
+rm -f "$CHAIN_T/size2"
+
+# stop
+approved; c stop "no segment"
+[ "$rc" = 1 ] || miss "stop with no segment: exit $rc"
+c begin 2; c stop "about to delete a folder that is not on an Allowed line"
+[ "$rc" = 0 ] && [ "$(rec verdict.2)" = stop ] && [ "$(rec state)" = stopped ] || miss "stop: $rc '$(rec verdict.2)' '$(rec state)'"
+has "$(lastcall)" 'waiting|chain archive, Task 2: stopped: about to delete a folder that is not on an Allowed line' || miss "stop lane call: '$(lastcall)'"
+grep -qP '\tstop\t' "$hist_file" || miss "stop history"
+
+# answer after a miss at end: mended
+approved; passes; echo 164G > "$CHAIN_T/size"
+c begin 2; c end 2
+c answer 2
+[ "$rc" = 2 ] || miss "answer without words: exit $rc"
+echo 100G > "$CHAIN_T/size"
+LANEX_NOW=2026-12-10T10:30:00Z c answer 2 --words "fixed the mount, check again"
+[ "$rc" = 0 ] || miss "answer: exit $rc ($err)"
+grep -qP '\tanswer\t.*fixed the mount' "$hist_file" || miss "answer history"
+[ -z "$(rec verdict.2)" ] && [ "$(rec state)" = running ] || miss "answer: verdict/state"
+[ "$(rec clock.2)" = 2026-12-10T10:30:00Z ] && [ "$(rec until.2)" = 2026-12-10T11:15:00Z ] || miss "answer: clock '$(rec clock.2)' until '$(rec until.2)'"
+has "$(lastcall)" 'state|chains|running|' || miss "answer lane call: '$(lastcall)'"
+LANEX_NOW=2026-12-10T10:40:00Z c end 2
+[ "$rc" = 0 ] || miss "end after an answer: $rc '$err'"
+# after a Start miss
+approved
+CHAIN_T=$dir/none c begin 2
+c answer 2 --words "made it"; passes
+c begin 2
+[ "$rc" = 0 ] || miss "begin after a Start miss and an answer: $rc '$err'"
+# --accept
+approved; passes; echo 164G > "$CHAIN_T/size"
+c begin 2; c end 2
+c answer 2 --accept --words "164 is fine"
+[ "$rc" = 0 ] && [ "$(rec verdict.2)" = pass ] || miss "accept: $rc '$(rec verdict.2)'"
+grep -P '\tpass\t' "$hist_file" | grep -qi 'owner' || miss "accept: the pass line does not name the owner"
+c begin 3
+[ "$rc" = 0 ] || miss "begin after an accept: $rc '$err'"
+approved
+CHAIN_T=$dir/none c begin 2
+CHAIN_T=$dir/none c answer 2 --accept --words "take it as given"
+CHAIN_T=$dir/none c begin 2
+[ "$rc" = 0 ] || miss "accept after a Start miss lets begin go on: $rc '$err'"
+approved
+c answer 2 --words x
+[ "$rc" = 1 ] || miss "answer with nothing stopped: exit $rc"
+
+# Ask:
+to_task3; c begin 3; c end 3
+c begin 4
+[ "$rc" = 5 ] || miss "Ask: exit $rc"
+has "$(lastcall)" 'waiting|chain archive, Task 4 asks: remove the mount?' || miss "Ask lane call: '$(lastcall)'"
+grep -qP '\tstop\t' "$hist_file" || miss "Ask history"
+c answer 4 --words "yes"
+c begin 4
+[ "$rc" = 0 ] || miss "begin after the Ask is answered: $rc '$err'"
+
+# Not before:
+fresh; mod 's/^(Start: `test -d "\$CHAIN_T"` exit 0)$/Not before: 22:00\n\1/'; c approve "$plan" --words w
+LANEX_NOW=2026-12-10T21:00:00Z c begin 2
+[ "$rc" = 4 ] && has "$err" 'lanex-chain: Task 2 not before 2026-12-10T22:00:00Z' && [ -z "$(rec segment)" ] || miss "Not before too early: $rc '$err'"
+LANEX_NOW=2026-12-10T22:00:00Z c begin 2
+[ "$rc" = 0 ] || miss "Not before at the time: $rc '$err'"
+approved; mod 's/^(Start: `test -d "\$CHAIN_T"` exit 0)$/Not before: 22:00\n\1/'; c approve "$plan" --words w
+LANEX_NOW=2026-12-10T23:00:00Z c begin 2
+[ "$rc" = 0 ] || miss "Not before after the time: $rc '$err'"
+approved; mod 's/^(Start: `test -d "\$CHAIN_T"` exit 0)$/Not before: 2026-12-11T01:00:00Z\n\1/'; c approve "$plan" --words w
+c begin 2
+[ "$rc" = 4 ] && has "$err" 'not before 2026-12-11T01:00:00Z' || miss "Not before an RFC 3339 time: $rc '$err'"
+
+# a new approval
+to_task3; echo 101G > "$CHAIN_T/size"; c begin 3; c end 3
+[ "$rc" = 1 ] || miss "Task 3 miss: exit $rc"
+old=$(rec print)
+mod 's/= \{2\.size\}/= 101G/'
+c approve "$plan" --words "the new range"
+[ "$rc" = 0 ] && [ "$(rec print)" != "$old" ] || miss "new approval: $rc"
+[ "$(rec verdict.2)" = pass ] && [ "$(rec value.2.size)" = 100G ] || miss "new approval lost Task 2's pass"
+[ -z "$(rec verdict.3)" ] && [ "$(rec words)" = "the new range" ] || miss "new approval: Task 3 open / words"
+c begin 3
+[ "$rc" = 0 ] || miss "begin 3 after a new approval: $rc '$err'"
+to_task3; echo 101G > "$CHAIN_T/size"; c begin 3; c end 3
+mod 's/= \{2\.size\}/= 101G/'
+mod 's/^- \[ \] \*\*Step 1:\*\* copy it\./- [ ] **Step 1:** copy it twice./'
+c approve "$plan" --words "both changed"
+[ "$rc" = 0 ] && [ -z "$(rec verdict.2)" ] || miss "approve with Task 2 changed: $rc '$(rec verdict.2)'"
+c begin 3
+[ "$rc" = 1 ] || miss "begin 3 with Task 2 open: exit $rc"
+approved; c begin 2
+c approve "$plan" --words x
+[ "$rc" = 1 ] || miss "approve while a segment is begun: exit $rc"
+
+# cancel
+approved
+c cancel
+[ "$rc" = 2 ] || miss "cancel without words: exit $rc"
+c cancel --words "we do the rest by hand"
+[ "$rc" = 0 ] || miss "cancel: exit $rc ($err)"
+[ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive" ] && [ ! -e "$rec_file" ] || miss "cancel: files"
+[ "$(lastcall)" = 'state|chains|stopped|chain archive cancelled' ] || miss "cancel lane call: '$(lastcall)'"
 
 [ "$fail" = 0 ] && echo "OK: lanex-chain"
 exit "$fail"
