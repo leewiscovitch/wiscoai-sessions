@@ -384,6 +384,26 @@ Open, recorded for that phase, not solved here:
 - permissions fixed per job, since nobody can be asked
 - whether the board stays the truth with the scheduler as its engine, or the scheduler's queue becomes the board
 
+**Can a scheduler made for computing carry operations work?** The owner asked: "slurm isn't really designed to
+do things like sysadmin, etc...but really no technical reason it can't right? what about users, permissions,
+accessing other hosts, etc?" The coordinator's notes, kept as the starting point of that phase; none was tried
+here, and each is checked against the scheduler's documentation then:
+
+- **No technical blocker is known.** The scheduler would be the queue, the gates and the history only
+- **Users:** a job runs as the user who submitted it, who must exist on the node: the operations user the
+  sessions already run as, with its existing rights on the hosts; no job runs as root
+- **Permissions:** a partition of its own that only that user's group may submit to, with limits of its own;
+  claims as licences; one writer per lane as a job named after the lane that waits for its namesake
+- **Reaching hosts:** recommended, the main host is that partition's only node, so a job runs where the keys,
+  the secrets and the repos already are and nothing is spread. A separate compute node would be a second main
+  host holding copies of the secrets
+- **For free:** a start time, a time limit, hold and release, the accounting
+- **To watch:** the accounting can store each job's script (keep that off, or keep secrets out of scripts, as
+  the rules already ask); a job has no terminal; a job cannot restart its own node; with the main host down its
+  jobs wait while the queue is kept elsewhere
+- **Tools built for operations work**, for comparison in that phase only: job runners and automation
+  controllers with a queue and a history of their own
+
 ## Ideas from the scheduler, placed
 
 | Idea | Here |
