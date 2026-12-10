@@ -25,7 +25,7 @@ runs a chain, and by the coordinator.
    of the chain still holds, else `lanex-chain stop "<why>"`.
 3. About to run something irreversible that is not on an `Allowed:` line of this segment, or anything
    outside the plan: `lanex-chain stop "<why>"`.
-4. A pass: `lanex merge`, release what the next segment does not need, the next `begin`. No closing message
+4. A pass: `lanex merge` if it committed; release what the next segment does not need, the next `begin`. No closing message
    in between.
 5. **A stop**: the lane is already `waiting`. A log entry (what ran,
    `lanex-chain status --markdown`, what is only on a host, the question), pushed; one notification; the

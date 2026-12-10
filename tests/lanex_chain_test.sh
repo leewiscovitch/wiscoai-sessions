@@ -322,7 +322,7 @@ approved; passes; echo 164G > "$CHAIN_T/size"
 c begin 2; : > "$dir/state.log"; c end 2
 [ "$rc" = 1 ] || miss "end with a miss: exit $rc"
 [ "$(rec verdict.2)" = miss ] && [ "$(rec state)" = stopped ] || miss "miss: verdict/state"
-has "$(calls)" 'waiting|chain archive, Task 2: Judge `cat "$CHAIN_T/size"` in 90G..120G' && has "$(calls)" 'saw 164G' || miss "miss: lane call '$(calls)'"
+has "$(calls)" 'waiting|chain archive, Task 2: Judge size `cat "$CHAIN_T/size"` in 90G..120G' && has "$(calls)" 'saw 164G' || miss "miss: lane call '$(calls)'"
 c begin 3
 [ "$rc" = 1 ] || miss "begin after a miss: exit $rc"
 c end 2
@@ -357,7 +357,8 @@ c begin 3; c end 3
 [ "$rc" = 0 ] || miss "end 3: $rc '$err' $(calls)"
 c begin 4; c answer 4 --words "yes"; c begin 4; n=$(calls | wc -l); c end 4
 [ "$rc" = 0 ] && [ "$out" = 'chain archive done: 3 of 3 passed, 0 judged' ] || miss "last end: $rc '$out' '$err'"
-[ "$(calls | wc -l)" = "$n" ] || miss "the last end called lanex state"
+[ "$(calls | wc -l)" = $((n + 1)) ] && [ "$(calls | tail -1)" = 'state|chains|running|chain archive done: 3 of 3 passed, 0 judged' ] \
+  || miss "the last end's one lane call: $(calls | tail -2)"
 ls "$LANEX_HOME/chains/closed/" | grep -q '^2026-12-10-chains-archive$' || miss "closed record: $(ls "$LANEX_HOME/chains" "$LANEX_HOME/chains/closed")"
 [ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive.history" ] || miss "closed history"
 [ ! -e "$rec_file" ] && [ ! -e "$hist_file" ] || miss "the record stayed behind"
@@ -581,6 +582,21 @@ approved; c cancel --words one; c approve "$plan" --words w; c cancel --words tw
 [ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive" ] && [ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive-2" ] \
   && [ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive-2.history" ] || miss "a second close overwrote the first: $(ls "$LANEX_HOME/chains/closed")"
 grep -q 'one' "$LANEX_HOME/chains/closed/2026-12-10-chains-archive.history" || miss "the first close's history lost"
+
+# the messages the trial found misleading: a later begin after a miss names the stop; a pass and the end reach
+# the board; a miss names its check
+approved; passes; echo 164G > "$CHAIN_T/size"; c begin 2; c end 2
+has "$err" 'Judge size `cat' || miss "a miss without its check's name: '$err'"
+c begin 3
+[ "$rc" = 1 ] && has "$err" 'Task 2 is stopped: the owner answers first' || miss "begin 3 after Task 2's miss: $rc '$err'"
+approved; passes; c begin 2; c end 2
+[ "$(lastcall)" = 'state|chains|running|chain archive 1/3: Task 2 passed' ] || miss "a pass's lane call: '$(lastcall)'"
+rm -f "$CHAIN_T/old"; c begin 3; c end 3; c begin 4; c answer 4 --words yes; c begin 4; c end 4
+[ "$(lastcall)" = 'state|chains|running|chain archive done: 3 of 3 passed, 0 judged' ] || miss "the end's lane call: '$(lastcall)'"
+
+# status --markdown keeps an empty field in its column (tab is IFS whitespace: read collapsed them)
+approved; c status --markdown
+printf '%s\n' "$out" | grep -qE '^\| [^|]+ \| - \| approve \|  \| [0-9a-f]{12} \| yes, run it \|$' || miss "markdown approve row: $out"
 
 [ "$fail" = 0 ] && echo "OK: lanex-chain"
 exit "$fail"

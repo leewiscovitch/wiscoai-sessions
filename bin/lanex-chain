@@ -618,8 +618,8 @@ stop_chain() {
 # describe_check: the check as the notes show it
 describe_check() {
   case $PC_TEST in
-    exit) echo "$PC_KIND \`$PC_CMD\` exit $PC_ARG" ;;
-    *) echo "$PC_KIND \`$PC_CMD\` $PC_TEST $PC_ARG${PC_UP:+, up to $PC_UP}${PC_DOWN:+, down to $PC_DOWN}" ;;
+    exit) echo "$PC_KIND${PC_NAME:+ $PC_NAME} \`$PC_CMD\` exit $PC_ARG" ;;
+    *) echo "$PC_KIND${PC_NAME:+ $PC_NAME} \`$PC_CMD\` $PC_TEST $PC_ARG${PC_UP:+, up to $PC_UP}${PC_DOWN:+, down to $PC_DOWN}" ;;
   esac
 }
 
@@ -867,6 +867,9 @@ cmd_begin() {
   esac
   [ -z "${REC[segment]:-}" ] || {
     [ "${REC[segment]}" = "$n" ] && die 1 "Task $n is begun"
+    case ${REC[verdict.${REC[segment]}]:-} in
+      miss | stop) die 1 "Task ${REC[segment]} is stopped: the owner answers first" ;;
+    esac
     die 1 "Task ${REC[segment]} is begun and not ended"
   }
   if [ "$idx" -gt 0 ]; then
@@ -991,9 +994,14 @@ cmd_end() {
   REC[segment]=''
   rec_save
   hist "$n" pass "" "" ""
+  # the board says what passed: a note left at "Task n, until .." after its pass misled the trial (chains Task 6)
   if [ "$idx" = $((${#CH_TASKS[@]} - 1)) ]; then
-    done_line
+    line=$(done_line) || exit $?
+    lane_state running "$line" || die 3 "cannot set lane $LANE running (the pass is recorded)"
+    echo "$line"
   else
+    lane_state running "chain ${REC[chain]} $((idx + 1))/${#CH_TASKS[@]}: Task $n passed" \
+      || die 3 "cannot set lane $LANE running (the pass is recorded)"
     echo "Task $n passed"
   fi
 }
@@ -1108,9 +1116,9 @@ cmd_status() {
     echo
     echo '| time | task | event | check | saw | reason |'
     echo '|---|---|---|---|---|---|'
-    while IFS=$'\t' read -r t n v c s r; do
-      printf '| %s | %s | %s | %s | %s | %s |\n' "$t" "$n" "$v" "${c//|/\\|}" "${s//|/\\|}" "${r//|/\\|}"
-    done < "$f"
+    # awk, not `read`: a tab is IFS whitespace, so read would collapse an empty field and shift the columns
+    awk -F'\t' '{ for (i = 1; i <= 6; i++) gsub(/\|/, "\\|", $i)
+      printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6 }' "$f"
   else
     echo
     sed 's/\t/  /g' "$f"
