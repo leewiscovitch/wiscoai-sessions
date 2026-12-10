@@ -149,7 +149,7 @@ new_plan; mod 's#^Allowed: `rm -rf /srv/old`#Allowed: `rm -rf /srv/older`#'
 [ "$(print_of)" != "$a" ] || miss "a changed Allowed kept the fingerprint"
 
 # files a check calls
-new_plan; mkdir -p "$dir/repo/scripts"; echo one > "$dir/repo/scripts/size.sh"
+new_plan; mkdir -p "$dir/repo/scripts"; echo one > "$dir/repo/scripts/size.sh"; chmod +x "$dir/repo/scripts/size.sh"
 mod 's#^Judge size: `cat "\$CHAIN_T/size"`#Judge size: `scripts/size.sh "$CHAIN_T"`#'
 show_chain
 has "$out" 'files: scripts/size.sh' || miss "files line: $out"
@@ -162,6 +162,30 @@ has "$out" 'files:' && miss "a word that is no file listed"
 f2=$(print_of)
 mod 's#nosuchfile#nosuchother#'
 [ "$(print_of)" != "$f2" ] || true
+# a file the check only reads (the work's data) is no fingerprinted file: it may appear or change (chains Task 6)
+new_plan; mod 's#^Judge size: `cat "\$CHAIN_T/size"`#Judge size: `wc -c < out/data.txt`#'
+f3=$(print_of)
+mkdir -p "$dir/repo/out"; echo data > "$dir/repo/out/data.txt"
+show_chain
+has "$out" 'files:' && miss "a data file read by a check listed: $out"
+[ "$(print_of)" = "$f3" ] || miss "a data file that appeared changed the fingerprint"
+# a word with no slash runs from the PATH, not the repo: an executable ./test is not the builtin test
+new_plan; printf '#!/bin/sh\n' > "$dir/repo/test"; chmod +x "$dir/repo/test"
+show_chain
+has "$out" 'files: test' && miss "the builtin test taken for the repo's ./test: $out"
+rm -f "$dir/repo/test"
+# a file given to an interpreter is run, executable or not
+for run in 'bash' 'sh' 'python3' 'source' '.'; do
+  new_plan; mkdir -p "$dir/repo/scripts"; echo one > "$dir/repo/scripts/plain.sh"; chmod -x "$dir/repo/scripts/plain.sh"
+  mod "s#^Judge size: \`cat \"\\\$CHAIN_T/size\"\`#Judge size: \`$run scripts/plain.sh\`#"
+  show_chain
+  has "$out" 'files: scripts/plain.sh' || miss "a file run by '$run' not listed: $out"
+done
+# ./x and x name the same file
+new_plan; mod 's#^Judge size: `cat "\$CHAIN_T/size"`#Judge size: `./scripts/size.sh`#'
+show_chain
+has "$out" 'files: scripts/size.sh' || miss "./scripts/size.sh not listed as scripts/size.sh: $out"
+rm -rf "$dir/repo/out" "$dir/repo/scripts"
 
 # a malformed or missing plan
 out=$("$chain" show "$dir/none.md" 2>&1); rc=$?
@@ -506,6 +530,51 @@ c cancel --words "we do the rest by hand"
 [ "$rc" = 0 ] || miss "cancel: exit $rc ($err)"
 [ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive" ] && [ ! -e "$rec_file" ] || miss "cancel: files"
 [ "$(lastcall)" = 'state|chains|stopped|chain archive cancelled' ] || miss "cancel lane call: '$(lastcall)'"
+
+# ---------------------------------------------------------------------------------------------------------
+# chains Task 6: the reviewer's findings, each pinned
+# a check line that is not at the line's start, or bulleted, is refused, never dropped; a named Start: is a check
+new_plan; mod 's/^Expect: `test -e "\$CHAIN_T\/new"` exit 0$/  Expect: `false` exit 0/'
+expect_refused "an indented check line" "a check line stands at the line's start"
+new_plan; mod 's/^Expect: `test -e "\$CHAIN_T\/new"` exit 0$/- Expect: `false` exit 0/'
+expect_refused "a bulleted check line" "a check line stands at the line's start"
+new_plan; mod 's/^Start: `test -d "\$CHAIN_T"` exit 0$/Start pre: `false` exit 0/'
+show_chain
+has "$out" '  Start pre: `false` exit 0' || miss "a named Start: not shown: $rc $out $err"
+# , within 0s is refused (timeout 0 would mean no limit)
+new_plan; mod 's/^Expect: `test -e "\$CHAIN_T\/new"` exit 0$/Expect: `true` exit 0, within 0s/'
+expect_refused "within 0s" "within 0s"
+# answer --accept on an Ask: stop does not skip the Start: checks
+fresh; mod 's/^Ask: remove the mount\?$/Ask: remove the mount?\nStart: `test -e "$CHAIN_T\/nostart"` exit 0/'
+c approve "$plan" --words w; passes; c begin 2; c end 2; rm -f "$CHAIN_T/old"; c begin 3; c end 3
+c begin 4
+[ "$rc" = 5 ] || miss "Ask with Start: exit $rc ($err)"
+c answer 4 --accept --words "yes"
+[ "$rc" = 1 ] && has "$err" 'nothing to accept' || miss "accept on an Ask: stop: $rc '$err'"
+c answer 4 --words "yes"
+c begin 4
+[ "$rc" = 1 ] && has "$err" 'nostart' || miss "Start: after an Ask: answered did not run: $rc '$err'"
+# Not before: HH:MM is the first such time after the approval
+fresh; mod 's/^(Start: `test -d "\$CHAIN_T"` exit 0)$/Not before: 02:00\n\1/'
+LANEX_NOW=2026-12-10T19:00:00Z c approve "$plan" --words w
+LANEX_NOW=2026-12-10T19:00:00Z c begin 2
+[ "$rc" = 4 ] && has "$err" 'not before 2026-12-11T02:00:00Z' || miss "Not before 02:00 approved at 19:00: $rc '$err'"
+LANEX_NOW=2026-12-11T02:00:00Z c begin 2
+[ "$rc" = 0 ] || miss "Not before 02:00 the next night: $rc '$err'"
+# BASH_ENV reaches no check
+approved; passes; rm -f "$CHAIN_T/new"
+echo 'test() { return 0; }' > "$dir/env.sh"
+c begin 2
+BASH_ENV=$dir/env.sh c end 2
+[ "$rc" = 1 ] || miss "BASH_ENV faked a check: exit $rc ($err)"
+# a background child that holds the output ends with the check, by its limit
+t0=$(date +%s)
+form 'Expect: `sleep 20 & echo ok` = ok, within 2s' 0
+[ $(($(date +%s) - t0)) -lt 10 ] || miss "a background child held the check past its limit"
+# a reason of spaces is no reason
+approved; passes; echo 140G > "$CHAIN_T/size"; c begin 2; c end 2
+c end 2 --judged size "   "
+[ "$rc" = 2 ] || miss "a reason of spaces: exit $rc ($err)"
 
 [ "$fail" = 0 ] && echo "OK: lanex-chain"
 exit "$fail"

@@ -36,7 +36,8 @@
 #   Limit: <duration>     the working time from `begin` (or the last `answer`) to `end`; over it is a miss
 #   Allowed: `<command>`  an irreversible command the owner approved with the chain, by its text
 #   Ask: <question>       `begin` stops here (exit 5) until the owner's `answer`
-#   Not before: <time>    `begin` waits (exit 4, nothing recorded): HH:MM in the host's zone, or RFC 3339
+#   Not before: <time>    `begin` waits (exit 4, nothing recorded): HH:MM in the host's zone (the first such
+#                         time after the approval), or RFC 3339
 # Besides the keys below the record holds answered.<n> (the owner's words, until the next begin or end),
 # skipstart.<n> (an accepted Start: miss) and judge.<n>.<name> (a value waiting for a reason).
 #
@@ -60,7 +61,8 @@
 # line inside a fenced block is no segment and no check.
 # Fingerprints: a segment's is the sha256 of its text (from its heading to the next heading of its level or
 # higher, or to a `Chain:` line; step boxes read as `- [ ]`, trailing spaces and empty lines dropped) and one line
-# `file <path> <sha256>` per word of its check and Allowed: commands that is a file of the plan's repo. The
+# `file <path> <sha256>` per file of the plan's repo its check and Allowed: commands run (an executable named with
+# a slash, or a file after bash, sh, python3, python, perl, source or `.`; a file only read is the work's data). The
 # chain's is the sha256 of its `Chain:` line and its segments' fingerprints. Why: the owner approves the text he
 # saw, and a session must not pass a gate by editing a check or the script behind it (rules/chains.md).
 #
@@ -70,6 +72,8 @@
 # cannot read, a plan it cannot parse, a `lanex` call that fails is exit 3 or 2, never 0.
 # shellcheck disable=SC2034  # the PC_* and SEG_* values are read by the commands Tasks 2 and 3 add
 set -u
+# a check's result is the command's own: no startup file of the caller's reaches it or this script (chains Task 6)
+unset BASH_ENV ENV
 
 die() {
   local code=$1
@@ -159,6 +163,7 @@ parse_check() {
   if [[ $rem =~ ^(.*),\ within\ ([0-9]+[smh])$ ]]; then
     rem=${BASH_REMATCH[1]}
     PC_WITHIN=${BASH_REMATCH[2]}
+    [[ $PC_WITHIN =~ ^0+[smh]$ ]] && { PC_ERR="within $PC_WITHIN is no limit (timeout 0 waits for ever): $line"; return 1; }
   fi
   while :; do
     if [[ $rem =~ ^(.*),\ up\ to\ ([^,]+)$ ]]; then
@@ -248,12 +253,21 @@ segment_lines() {
   done < "$tmp/task.$1"
 }
 
-# files_of <n>: the repo files the segment's commands name, one path per line, sorted, each once
+# files_of <n>: the repo files the segment's commands run, one path per line, sorted, each once. A word counts
+# when it is run: an executable file named with a slash (a word without one runs from the PATH: `test` is the
+# builtin, not the repo's ./test), or any file after bash, sh, python3, python, perl, source or `.`. A file a
+# check only reads (the work's own data, `wc -l < out/data.txt`) is no part of it: the work may write it
+# (chains Task 6).
 files_of() {
-  local cmds=$1 w p rp
+  local cmds=$1 w p rp prev=''
   printf '%s\n' "$cmds" | tr ' \t"'"'"';|&()<>' '\n' | while IFS= read -r w; do
     [ -n "$w" ] || continue
     case $w in /*) p=$w ;; *) p=$PLAN_ROOT/$w ;; esac
+    case $prev in
+      bash | sh | python3 | python | perl | source | .) ;;
+      *) if [[ $w != */* ]] || [ ! -x "$p" ]; then prev=$w; continue; fi ;;
+    esac
+    prev=$w
     [ -f "$p" ] || continue
     rp=$(realpath "$p" 2> /dev/null) || continue
     case $rp in "$PLAN_ROOT"/*) echo "${rp#"$PLAN_ROOT"/}" ;; esac
@@ -281,8 +295,11 @@ parse_segment() {
   local n=$1 idx=$2 line entry val cmds='' names='' ref r rn rname i
   local expects=0 lines=''
   SEG_MODEL[$n]='' SEG_NEEDS[$n]='' SEG_LIMIT[$n]='' SEG_ALLOWED[$n]='' SEG_ASK[$n]='' SEG_HAS_START[$n]=0 SEG_NAMES[$n]=''
+  local re_off='^([[:space:]]+|[-*+][[:space:]]+)+(Start|Expect|Judge|Allowed|Ask|Not before)( [a-z0-9-]+)?:([[:space:]]|$)'
   while IFS= read -r line; do
     line=${line%"${line##*[![:space:]]}"}
+    # a check line indented or bulleted would be dropped by the case below: refused, the gate never vanishes
+    [[ $line =~ $re_off ]] && die 2 "Task $n: a check line stands at the line's start, unbulleted: $line"
     case $line in
       Model:* | Needs:* | Limit:*)
         while IFS= read -r entry; do
@@ -294,7 +311,7 @@ parse_segment() {
           esac
         done <<< "${line// · /$'\n'}"
         ;;
-      Start:* | Expect:* | Expect\ *:* | Judge:* | Judge\ *:*)
+      Start:* | Start\ *:* | Expect:* | Expect\ *:* | Judge:* | Judge\ *:*)
         parse_check "$line" || die 2 "Task $n: $PC_ERR"
         cmds+=$PC_CMD$'\n'
         [ "$PC_KIND" = Start ] && SEG_HAS_START[$n]=1
@@ -495,7 +512,7 @@ parse_args() {
       --words) [ $# -ge 2 ] || die 2 "--words needs the owner's words"; OPT_WORDS=$2; shift 2 ;;
       --judged)
         [ $# -ge 3 ] || die 2 "--judged needs a check name and a reason"
-        [ -n "$3" ] || die 2 "--judged $2 needs a reason"
+        [[ $3 =~ [^[:space:]] ]] || die 2 "--judged $2 needs a reason"
         JUDGED_NAMES+=("$2")
         JUDGED[$2]=$3
         shift 3
@@ -656,9 +673,21 @@ run_check() {
   fi
   rm -f "$tmp/out"
   : > "$tmp/out"
-  (cd "$WORKTREE" && timeout -k 1 "$secs" bash -c "$PC_CMD" < /dev/null 2> /dev/null \
-    | { head -c 4096 > "$tmp/out"; cat > /dev/null; }; exit "${PIPESTATUS[0]}")
+  # The check runs in a session of its own (setsid: its process group is its PID); when it ends, by itself or by
+  # its limit, the group is killed, so a child it left behind (`sleep 20 &`) cannot hold the output open and the
+  # check never outlasts its limit (chains Task 6). Its output is read through a FIFO, cut at 4096 bytes, the
+  # rest drained.
+  local pid rpid
+  rm -f "$tmp/fifo"
+  mkfifo "$tmp/fifo" || die 3 "cannot make a FIFO in $tmp"
+  { head -c 4096 > "$tmp/out"; cat > /dev/null; } < "$tmp/fifo" &
+  rpid=$!
+  (cd "$WORKTREE" && exec setsid timeout -k 1 "$secs" bash -c "$PC_CMD") < /dev/null > "$tmp/fifo" 2> /dev/null &
+  pid=$!
+  wait "$pid"
   rc=$?
+  kill -KILL -- "-$pid" 2> /dev/null
+  wait "$rpid"
   val=$(cat "$tmp/out")
   if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
     CK_SEEN="no answer in $lim"
@@ -799,8 +828,12 @@ gate_not_before() {
     v=${line#Not before:}
     v=${v#"${v%%[![:space:]]*}"}
     if [[ $v =~ ^[0-2][0-9]:[0-5][0-9]$ ]]; then
-      d=$(date -d "$(now)" +%F) || die 3 "cannot read the clock"
+      # the first such time after the approval: a chain approved at 19:00 for 02:00 waits for the night
+      local a_s
+      a_s=$(epoch "${REC[approved]}")
+      d=$(date -d "@$a_s" +%F) || die 3 "cannot read the approval's time"
       t=$(date -d "$d $v" +%s) || die 3 "cannot read the time '$v'"
+      [ "$t" -gt "$a_s" ] || t=$(date -d "$d $v next day" +%s) || die 3 "cannot read the time '$v'"
     else
       t=$(epoch "$v")
     fi
@@ -854,7 +887,7 @@ cmd_begin() {
     hist "$n" begin "" "the Start: checks were taken as given" "${REC[answered.$n]:-}"
   else
     while IFS= read -r line; do
-      [[ $line == Start:* ]] || continue
+      [[ $line == Start:* || $line =~ ^Start\ [a-z0-9-]+: ]] || continue
       if ! run_check Start "$n" "$line"; then
         rec_save
         stop_chain "$n" miss "$CK_MSG"
@@ -992,6 +1025,11 @@ cmd_answer() {
     miss | stop) ;;
     *) die 1 "Task $n is not stopped: nothing to answer" ;;
   esac
+  # --accept takes a value or a Start: miss as given; an Ask: (a stop before begin) has nothing to accept, and
+  # accepting it would skip the Start: checks (chains Task 6)
+  if [ "$OPT_ACCEPT" = 1 ] && [ "${REC[segment]:-}" != "$n" ] && [ "${REC[verdict.$n]}" = stop ]; then
+    die 1 "Task $n stopped at its Ask:, nothing to accept: answer it without --accept"
+  fi
   hist "$n" answer "" "" "$OPT_WORDS"
   REC[verdict.$n]=''
   REC[answered.$n]=$OPT_WORDS
