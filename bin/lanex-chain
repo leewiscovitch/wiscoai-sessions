@@ -1,0 +1,426 @@
+#!/usr/bin/env bash
+# lanex-chain: the checker for a chain, a run of a plan's tasks the owner approved once, segment after segment.
+# It reads the chain from a plan, fingerprints it, and (from Task 2 of the chains plan) records the owner's
+# approval and every verdict and runs the check lines. Design: docs/superpowers/specs/2026-12-10-chains-design.md.
+#
+# Usage:
+#   lanex-chain show <plan> [<chain>]    print the summary and the fingerprint; name what is wrong with the chain
+#
+# The plan's reader: a segment is a task, `### Task <n>: <title>`, with these lines, each on a line of its own
+# (Model:, Needs:, Limit: may be joined by ` · `): Start:, Expect:, Judge:, Allowed:, Ask:, Not before:. A check
+# is a command in backticks and a test (`exit <n>`, `= <text>`, `in <a>..<b>`, `~ <regex>`). The chain's line
+# stands before its first task: `Chain: <name> · Tasks <a>-<b> · Cap: <n> · Notify: end|miss`. A heading or a
+# line inside a fenced block is no segment and no check.
+# Fingerprints: a segment's is the sha256 of its text (from its heading to the next heading of its level or
+# higher, or to a `Chain:` line; step boxes read as `- [ ]`, trailing spaces and empty lines dropped) and one line
+# `file <path> <sha256>` per word of its check and Allowed: commands that is a file of the plan's repo. The
+# chain's is the sha256 of its `Chain:` line and its segments' fingerprints. Why: the owner approves the text he
+# saw, and a session must not pass a gate by editing a check or the script behind it (rules/chains.md).
+#
+# Exit codes: 0 done or pass; 1 refused or a miss; 2 usage or a malformed chain; 3 its own state failed;
+# 4 not yet; 5 needs the owner; 6 a judged value waits for a reason. Every message is one line on stderr
+# starting `lanex-chain: `; what was asked for goes to stdout. The script never passes on doubt: a record it
+# cannot read, a plan it cannot parse, a `lanex` call that fails is exit 3 or 2, never 0.
+# shellcheck disable=SC2034  # the PC_* and SEG_* values are read by the commands Tasks 2 and 3 add
+set -u
+
+die() {
+  local code=$1
+  shift
+  echo "lanex-chain: $*" >&2
+  exit "$code"
+}
+
+tmp=$(mktemp -d) || exit 3
+trap 'rm -rf "$tmp"' EXIT
+
+declare -A TASK_TITLE SEG_MODEL SEG_NEEDS SEG_LIMIT SEG_LIMIT_S SEG_PRINT SEG_FILES SEG_NAMES
+declare -A SEG_LINES SEG_ALLOWED SEG_ASK SEG_HAS_START
+PLAN_TASKS=()
+CHAIN_LINES=()
+CH_NAME='' CH_LINE='' CH_CAP='' CH_NOTIFY='' CH_PRINT=''
+CH_TASKS=()
+CH_NOTES=()
+PLAN_ROOT=''
+
+# duration_seconds <45m|2h|30s>: seconds on stdout; exit 1 when it is not a duration
+duration_seconds() {
+  [[ $1 =~ ^([0-9]+)([smh])$ ]] || return 1
+  case ${BASH_REMATCH[2]} in
+    s) echo $((BASH_REMATCH[1])) ;;
+    m) echo $((BASH_REMATCH[1] * 60)) ;;
+    h) echo $((BASH_REMATCH[1] * 3600)) ;;
+  esac
+}
+
+# scan_plan <plan>: the plan's tasks (text to $tmp/task.<n>) and `Chain:` lines, fenced blocks skipped for
+# headings and lines but kept in the text
+scan_plan() {
+  local plan=$1 line fence=0 cur='' curlevel=0 lvl
+  local re_head='^(#+) (.*)$' re_task='^(#+) Task ([0-9]+): (.*)$'
+  [ -r "$plan" ] && [ -f "$plan" ] || die 2 "cannot read plan $plan"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line == '```'* ]]; then
+      fence=$((1 - fence))
+      [ -n "$cur" ] && printf '%s\n' "$line" >> "$tmp/task.$cur"
+      continue
+    fi
+    if [ "$fence" = 0 ]; then
+      if [[ $line =~ $re_head ]]; then
+        lvl=${#BASH_REMATCH[1]}
+        if [ -n "$cur" ] && [ "$lvl" -le "$curlevel" ]; then cur=''; fi
+        if [[ $line =~ $re_task ]]; then
+          cur=${BASH_REMATCH[2]}
+          [ -z "${TASK_TITLE[$cur]+x}" ] || die 2 "Task $cur appears twice in $plan"
+          TASK_TITLE[$cur]=${BASH_REMATCH[3]}
+          curlevel=$lvl
+          PLAN_TASKS+=("$cur")
+          : > "$tmp/task.$cur"
+        fi
+      elif [[ $line == 'Chain: '* ]]; then
+        CHAIN_LINES+=("$line")
+        cur=''
+        continue
+      fi
+    fi
+    [ -n "$cur" ] && printf '%s\n' "$line" >> "$tmp/task.$cur"
+  done < "$plan"
+  return 0
+}
+
+# parse_check <line>: sets PC_KIND (Start|Expect|Judge), PC_NAME, PC_CMD, PC_TEST (exit|=|in|~), PC_ARG, PC_WITHIN,
+# PC_UP, PC_DOWN; returns 1 with PC_ERR set when the line is not a well-formed check
+parse_check() {
+  local line=$1 rest rem re_line='^(Start|Expect|Judge)( ([^:]*))?:[[:space:]]+(.*)$'
+  PC_ERR='' PC_KIND='' PC_NAME='' PC_CMD='' PC_TEST='' PC_ARG='' PC_WITHIN='' PC_UP='' PC_DOWN=''
+  [[ $line =~ $re_line ]] || { PC_ERR="not a check line: $line"; return 1; }
+  PC_KIND=${BASH_REMATCH[1]}
+  PC_NAME=${BASH_REMATCH[3]}
+  rest=${BASH_REMATCH[4]}
+  if [ -n "$PC_NAME" ] && ! [[ $PC_NAME =~ ^[a-z][a-z0-9-]*$ ]]; then
+    PC_ERR="bad check name '$PC_NAME' (a-z, 0-9, -): $line"
+    return 1
+  fi
+  [[ $rest == '`'* ]] || { PC_ERR="a check holds its command in backticks: $line"; return 1; }
+  rest=${rest#\`}
+  [[ $rest == *'`'* ]] || { PC_ERR="a check's command has no closing backtick: $line"; return 1; }
+  PC_CMD=${rest%%\`*}
+  [ -n "$PC_CMD" ] || { PC_ERR="a check has an empty command: $line"; return 1; }
+  rem=${rest#*\`}
+  rem=${rem#"${rem%%[![:space:]]*}"}
+  rem=${rem%"${rem##*[![:space:]]}"}
+  if [[ $rem =~ ^(.*),\ within\ ([0-9]+[smh])$ ]]; then
+    rem=${BASH_REMATCH[1]}
+    PC_WITHIN=${BASH_REMATCH[2]}
+  fi
+  while :; do
+    if [[ $rem =~ ^(.*),\ up\ to\ ([^,]+)$ ]]; then
+      rem=${BASH_REMATCH[1]}
+      PC_UP=${BASH_REMATCH[2]}
+    elif [[ $rem =~ ^(.*),\ down\ to\ ([^,]+)$ ]]; then
+      rem=${BASH_REMATCH[1]}
+      PC_DOWN=${BASH_REMATCH[2]}
+    else
+      break
+    fi
+  done
+  if [[ $rem =~ ^exit\ ([0-9]+)$ ]]; then
+    PC_TEST="exit"
+    PC_ARG=${BASH_REMATCH[1]}
+  elif [[ $rem == '= '* || $rem == '=' ]]; then
+    PC_TEST='='
+    PC_ARG=${rem#=}
+    PC_ARG=${PC_ARG# }
+  elif [[ $rem =~ ^in\ ([^.[:space:]][^[:space:]]*)\.\.([^[:space:]]+)$ ]]; then
+    PC_TEST=in
+    PC_ARG="${BASH_REMATCH[1]}..${BASH_REMATCH[2]}"
+  elif [[ $rem == '~ '* ]]; then
+    PC_TEST='~'
+    PC_ARG=${rem#\~ }
+  else
+    PC_ERR="unknown test word in: $line"
+    return 1
+  fi
+  if [ "$PC_KIND" = Judge ]; then
+    [ "$PC_TEST" = in ] || { PC_ERR="Judge: takes the test in <a>..<b> only: $line"; return 1; }
+    { [ -n "$PC_UP" ] || [ -n "$PC_DOWN" ]; } || { PC_ERR="Judge: needs up to or down to: $line"; return 1; }
+  elif [ -n "$PC_UP$PC_DOWN" ]; then
+    PC_ERR="only Judge: takes up to or down to: $line"
+    return 1
+  fi
+  if [ "$PC_TEST" = in ] && [[ $PC_ARG != *'{'* ]]; then
+    check_range "$line" || return 1
+  fi
+  return 0
+}
+
+# split_num <value>: NUM_V and NUM_U (the unit: every character after the number); returns 1 when not a number
+split_num() {
+  [[ $1 =~ ^(-?[0-9]+(\.[0-9]+)?)([A-Za-z%]*)$ ]] || return 1
+  NUM_V=${BASH_REMATCH[1]}
+  NUM_U=${BASH_REMATCH[3]}
+}
+
+# num_le <a> <b>: exit 0 when a <= b
+num_le() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }
+
+# check_range <line>: the range's ends and bounds are numbers with one unit, the bounds outside the range
+check_range() {
+  local a=${PC_ARG%%..*} b=${PC_ARG#*..} av au bv bu cv cu
+  split_num "$a" || { PC_ERR="not a number '$a' in: $1"; return 1; }
+  av=$NUM_V au=$NUM_U
+  split_num "$b" || { PC_ERR="not a number '$b' in: $1"; return 1; }
+  bv=$NUM_V bu=$NUM_U
+  [ "$au" = "$bu" ] || { PC_ERR="the units of the range differ ('$au' and '$bu') in: $1"; return 1; }
+  num_le "$av" "$bv" || { PC_ERR="the range runs backwards in: $1"; return 1; }
+  if [ -n "$PC_UP" ]; then
+    split_num "$PC_UP" || { PC_ERR="not a number '$PC_UP' in: $1"; return 1; }
+    cv=$NUM_V cu=$NUM_U
+    [ "$cu" = "$au" ] || { PC_ERR="the units of the bound differ ('$cu' and '$au') in: $1"; return 1; }
+    num_le "$bv" "$cv" || { PC_ERR="the bound $PC_UP is inside the range in: $1"; return 1; }
+  fi
+  if [ -n "$PC_DOWN" ]; then
+    split_num "$PC_DOWN" || { PC_ERR="not a number '$PC_DOWN' in: $1"; return 1; }
+    cv=$NUM_V cu=$NUM_U
+    [ "$cu" = "$au" ] || { PC_ERR="the units of the bound differ ('$cu' and '$au') in: $1"; return 1; }
+    num_le "$cv" "$av" || { PC_ERR="the bound $PC_DOWN is inside the range in: $1"; return 1; }
+  fi
+  return 0
+}
+
+# segment_lines <n>: the task's lines outside fenced blocks
+segment_lines() {
+  local line fence=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line == '```'* ]]; then
+      fence=$((1 - fence))
+      continue
+    fi
+    [ "$fence" = 0 ] && printf '%s\n' "$line"
+  done < "$tmp/task.$1"
+}
+
+# files_of <n>: the repo files the segment's commands name, one path per line, sorted, each once
+files_of() {
+  local cmds=$1 w p rp
+  printf '%s\n' "$cmds" | tr ' \t"'"'"';|&()<>' '\n' | while IFS= read -r w; do
+    [ -n "$w" ] || continue
+    case $w in /*) p=$w ;; *) p=$PLAN_ROOT/$w ;; esac
+    [ -f "$p" ] || continue
+    rp=$(realpath "$p" 2> /dev/null) || continue
+    case $rp in "$PLAN_ROOT"/*) echo "${rp#"$PLAN_ROOT"/}" ;; esac
+  done | sort -u
+}
+
+# compute_print <n> <commands>: SEG_PRINT[n] and SEG_FILES[n]
+compute_print() {
+  local n=$1 files f text
+  files=$(files_of "$2")
+  SEG_FILES[$n]=$(printf '%s' "$files" | tr '\n' ' ')
+  SEG_FILES[$n]=${SEG_FILES[$n]% }
+  text=$(sed -E 's/^([[:space:]]*[-*] )\[[xX]\]/\1[ ]/; s/[ \t]+$//' "$tmp/task.$n")
+  {
+    printf '%s\n' "$text"
+    for f in $files; do
+      printf 'file %s %s\n' "$f" "$(sha256sum "$PLAN_ROOT/$f" | cut -d' ' -f1)"
+    done
+  } | sha256sum | cut -d' ' -f1 > "$tmp/print.$n"
+  SEG_PRINT[$n]=$(cat "$tmp/print.$n")
+}
+
+# parse_segment <n> <index in the chain>: fills the segment's fields from its text; dies on a malformed line
+parse_segment() {
+  local n=$1 idx=$2 line entry val cmds='' names='' ref r rn rname i
+  local expects=0 lines=''
+  SEG_MODEL[$n]='' SEG_NEEDS[$n]='' SEG_LIMIT[$n]='' SEG_ALLOWED[$n]='' SEG_ASK[$n]='' SEG_HAS_START[$n]=0 SEG_NAMES[$n]=''
+  while IFS= read -r line; do
+    line=${line%"${line##*[![:space:]]}"}
+    case $line in
+      Model:* | Needs:* | Limit:*)
+        while IFS= read -r entry; do
+          val=${entry#*: }
+          case $entry in
+            Model:*) SEG_MODEL[$n]=$val ;;
+            Needs:*) SEG_NEEDS[$n]=${val%% \[*} ;;
+            Limit:*) SEG_LIMIT[$n]=$val ;;
+          esac
+        done <<< "${line// · /$'\n'}"
+        ;;
+      Start:* | Expect:* | Expect\ *:* | Judge:* | Judge\ *:*)
+        parse_check "$line" || die 2 "Task $n: $PC_ERR"
+        cmds+=$PC_CMD$'\n'
+        [ "$PC_KIND" = Start ] && SEG_HAS_START[$n]=1
+        [ "$PC_KIND" != Start ] && expects=1
+        if [[ $PC_ARG == *'{'* ]]; then
+          rest=$PC_ARG
+          while [[ $rest =~ \{([^}]*)\} ]]; do
+            ref=${BASH_REMATCH[1]}
+            rest=${rest#*\{"$ref"\}}
+            if [[ $ref == *.* ]]; then
+              rn=${ref%%.*}
+              rname=${ref#*.}
+              r=0
+              for ((i = 0; i < idx; i++)); do
+                [ "${CH_TASKS[$i]}" = "$rn" ] && r=1
+              done
+              [ "$r" = 1 ] && [[ " ${SEG_NAMES[$rn]} " == *" $rname "* ]] || die 2 "Task $n: {$ref} names no check of an earlier segment"
+            else
+              [[ " $names " == *" $ref "* ]] || die 2 "Task $n: {$ref} names no earlier check of this segment"
+            fi
+          done
+        fi
+        if [ -n "$PC_NAME" ]; then
+          [[ " $names " != *" $PC_NAME "* ]] || die 2 "Task $n: check name $PC_NAME is used twice"
+          names+="$PC_NAME "
+        fi
+        lines+=$line$'\n'
+        ;;
+      Allowed:*)
+        val=${line#Allowed:}
+        val=${val#"${val%%[![:space:]]*}"}
+        [[ $val == '`'*'`' && ${#val} -gt 2 ]] || die 2 "Task $n: Allowed: holds its command in backticks: $line"
+        val=${val#\`}
+        val=${val%\`}
+        [[ $val != *'`'* ]] || die 2 "Task $n: no backtick inside an Allowed: command: $line"
+        SEG_ALLOWED[$n]+=$val$'\n'
+        cmds+=$val$'\n'
+        ;;
+      Ask:*)
+        val=${line#Ask:}
+        val=${val#"${val%%[![:space:]]*}"}
+        [ -n "$val" ] || die 2 "Task $n: Ask: holds a question"
+        SEG_ASK[$n]+=$val$'\n'
+        ;;
+      'Not before:'*)
+        val=${line#Not before:}
+        val=${val#"${val%%[![:space:]]*}"}
+        [[ $val =~ ^[0-2][0-9]:[0-5][0-9]$ || $val =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$ ]] \
+          || die 2 "Task $n: Not before: wants HH:MM or an RFC 3339 time: $line"
+        lines+=$line$'\n'
+        ;;
+    esac
+  done < <(segment_lines "$n")
+  SEG_NAMES[$n]=$names
+  SEG_LINES[$n]=$lines
+  [ -n "${SEG_MODEL[$n]}" ] || die 2 "Task $n has no Model:"
+  [ -n "${SEG_LIMIT[$n]}" ] || die 2 "Task $n has no Limit:"
+  SEG_LIMIT_S[$n]=$(duration_seconds "${SEG_LIMIT[$n]}") || die 2 "Task $n has a bad Limit: '${SEG_LIMIT[$n]}' (45m, 2h, 30s)"
+  [ "$expects" = 1 ] || die 2 "Task $n has no Expect: or Judge: line"
+  compute_print "$n" "$cmds"
+}
+
+# read_chain <plan> [<chain>]: the chain's name, task numbers (CH_TASKS), and per task its title, model, needs,
+# limit (SEG_LIMIT_S in seconds), check lines (SEG_LINES, as written), Allowed: commands, Ask: questions; the
+# chain's full fingerprint CH_PRINT and each segment's SEG_PRINT[n]; CH_NOTES the notes `show` prints
+read_chain() {
+  local plan=$1 want=${2:-} line entry name tasks cap notify a b i n k sel=-1 first
+  local -a names=() lines=() caps=() notifies=() lo=() hi=()
+  local -A owner=()
+  PLAN_ROOT=$(cd "$(dirname "$plan")" 2> /dev/null && { git rev-parse --show-toplevel 2> /dev/null || pwd -P; })
+  [ -n "$PLAN_ROOT" ] || die 2 "cannot read plan $plan"
+  scan_plan "$plan"
+  [ "${#CHAIN_LINES[@]}" -gt 0 ] || die 2 "$plan holds no Chain: line"
+  for line in "${CHAIN_LINES[@]}"; do
+    name='' tasks='' cap='' notify='' first=1
+    while IFS= read -r entry; do
+      if [ "$first" = 1 ]; then
+        name=${entry#Chain: }
+        first=0
+        continue
+      fi
+      case $entry in
+        Tasks\ *) tasks=${entry#Tasks } ;;
+        Cap:\ *) cap=${entry#Cap: } ;;
+        Notify:\ *) notify=${entry#Notify: } ;;
+        *) die 2 "chain line '$line': unknown part '$entry'" ;;
+      esac
+    done <<< "${line// · /$'\n'}"
+    name=${name%"${name##*[![:space:]]}"}
+    [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || die 2 "chain line '$line': bad chain name '$name'"
+    [ -n "$tasks" ] || die 2 "chain $name has no Tasks part"
+    if [[ $tasks =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]}
+    elif [[ $tasks =~ ^([0-9]+)$ ]]; then
+      a=$tasks b=$tasks
+    else
+      die 2 "chain $name: bad Tasks $tasks"
+    fi
+    [ "$a" -le "$b" ] || die 2 "chain $name: Tasks $a-$b runs backwards"
+    case ${notify:-end} in end | miss) ;; *) die 2 "chain $name: Notify: is end or miss" ;; esac
+    for ((i = a; i <= b; i++)); do
+      [ -n "${TASK_TITLE[$i]+x}" ] || die 2 "chain $name: the plan has no Task $i"
+      [ -z "${owner[$i]+x}" ] || die 2 "Task $i is in two chains (${owner[$i]} and $name)"
+      owner[$i]=$name
+    done
+    [ "$name" = "$want" ] && sel=${#names[@]}
+    names+=("$name") lines+=("${line%"${line##*[![:space:]]}"}") caps+=("$cap") notifies+=("${notify:-end}")
+    lo+=("$a") hi+=("$b")
+  done
+  if [ -z "$want" ]; then
+    [ "${#names[@]}" = 1 ] || die 2 "$plan holds chains $(printf '%s, ' "${names[@]}" | sed 's/, $//'): name one"
+    sel=0
+  fi
+  [ "$sel" -ge 0 ] || die 2 "$plan holds no chain named $want"
+  CH_NAME=${names[$sel]} CH_LINE=${lines[$sel]} CH_CAP=${caps[$sel]} CH_NOTIFY=${notifies[$sel]}
+  CH_TASKS=()
+  for ((n = lo[sel]; n <= hi[sel]; n++)); do CH_TASKS+=("$n"); done
+  k=0
+  for n in "${CH_TASKS[@]}"; do
+    parse_segment "$n" "$k"
+    k=$((k + 1))
+  done
+  CH_NOTES=()
+  local models
+  models=$(for n in "${CH_TASKS[@]}"; do echo "${SEG_MODEL[$n]}"; done | sort -u | wc -l)
+  [ "$models" -le 1 ] || CH_NOTES+=("note: the segments' models differ: needs engine 2 or 3")
+  for n in "${CH_TASKS[@]}"; do
+    if [ -n "${SEG_ALLOWED[$n]}" ] && [ "${SEG_HAS_START[$n]}" = 0 ]; then
+      CH_NOTES+=("note: Task $n has Allowed: and no Start:")
+    fi
+  done
+  CH_PRINT=$(
+    {
+      printf '%s\n' "$CH_LINE"
+      for n in "${CH_TASKS[@]}"; do printf '%s\n' "${SEG_PRINT[$n]}"; done
+    } | sha256sum | cut -d' ' -f1
+  )
+}
+
+# print_segment <n>: the segment's full fingerprint
+print_segment() { printf '%s\n' "${SEG_PRINT[$1]}"; }
+
+# print_chain: the chain's full fingerprint
+print_chain() { printf '%s\n' "$CH_PRINT"; }
+
+# cmd_show <plan> [<chain>]: the summary the owner approves from
+cmd_show() {
+  [ $# -ge 1 ] && [ $# -le 2 ] || die 2 "usage: lanex-chain show <plan> [<chain>]"
+  read_chain "$@"
+  local n line
+  printf 'chain %s of %s: %d segments, fingerprint %s\n' "$CH_NAME" "$1" "${#CH_TASKS[@]}" "${CH_PRINT:0:12}"
+  for n in "${CH_TASKS[@]}"; do
+    printf 'Task %s: %s  %s  needs %s  limit %s\n' "$n" "${TASK_TITLE[$n]}" "${SEG_MODEL[$n]}" \
+      "${SEG_NEEDS[$n]:-(none given)}" "${SEG_LIMIT[$n]}"
+    while IFS= read -r line; do
+      [ -n "$line" ] && printf '  %s\n' "$line"
+    done <<< "${SEG_LINES[$n]}"
+    while IFS= read -r line; do
+      [ -n "$line" ] && printf '  ALLOWED (irreversible): %s\n' "$line"
+    done <<< "${SEG_ALLOWED[$n]}"
+    while IFS= read -r line; do
+      [ -n "$line" ] && printf '  ASK: %s\n' "$line"
+    done <<< "${SEG_ASK[$n]}"
+    [ -z "${SEG_FILES[$n]}" ] || printf '  files: %s\n' "${SEG_FILES[$n]}"
+  done
+  [ -z "$CH_CAP" ] || printf 'cap %s (not enforced yet)\n' "$CH_CAP"
+  printf 'notify %s\n' "$CH_NOTIFY"
+  for line in "${CH_NOTES[@]}"; do printf '%s\n' "$line"; done
+}
+
+[ $# -ge 1 ] || die 2 "usage: lanex-chain show|... (see the script's head)"
+cmd=$1
+shift
+case $cmd in
+  show) cmd_show "$@" ;;
+  *) die 2 "unknown command '$cmd'" ;;
+esac
