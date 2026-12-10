@@ -11,7 +11,11 @@ read-only; this repo follows its own rules.
   `tests/no_lab_values_test.sh` guards it; `tests/rules_test.sh` guards the rule files and `template/` (their key
   phrases, the six rule files at most 1625 words, nothing of one project). `rules/handover-start.md` is a seventh
   file, not imported (a closing session that can start sessions reads it): at most 560 words, counted apart;
-  `rules/coordinator.md` an eighth, not imported (the coordinator session reads it): at most 860, apart
+  `rules/coordinator.md` an eighth, not imported (the coordinator session reads it): at most 860, apart;
+  `rules/chains.md` a ninth, not imported (a session that writes, approves or runs a chain reads it, and the
+  coordinator): at most 500, apart. `bin/lanex-chain` (beside `bin/lanex-watch`, which gains `OVER` for it) checks a
+  chain: `show`, `approve`, `begin`, `end`, `stop`, `answer`, `cancel`, `status`; its tests are
+  `tests/lanex_chain_test.sh`, plan `docs/superpowers/plans/2026-12-10-chains.md`
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before

@@ -8,11 +8,13 @@ rules=(rules/sessions.md rules/handover.md rules/models.md rules/working.md rule
 template=(template/AGENTS.md template/docs/log/.gitkeep template/.lanex/check)
 start=rules/handover-start.md   # not imported: read only by a closing session that can start sessions; counted apart
 coord=rules/coordinator.md      # not imported: read by the coordinator session; counted apart
+chains=rules/chains.md          # not imported: read by a session that writes, approves or runs a chain, and by the
+                                # coordinator; counted apart
 fail=0
 miss() { echo "MISS: $*"; fail=1; }
 
 # 1. The files exist
-for f in "${rules[@]}" "$start" "$coord" "${template[@]}" README.md LICENSE; do
+for f in "${rules[@]}" "$start" "$coord" "$chains" "${template[@]}" README.md LICENSE; do
   [ -f "$f" ] || miss "$f does not exist"
 done
 [ ! -f template/.lanex/check ] || [ -x template/.lanex/check ] || miss "template/.lanex/check is not executable"
@@ -21,7 +23,7 @@ done
 #    text.
 words='Lee|wiscolabx|wisco[a-z0-9]+|tofu|[Aa]nsible|Proxmox|admin'
 texts='10\.42\.|192\.168\.'
-for f in "${rules[@]}" "$start" "$coord" "${template[@]}" hooks/*; do
+for f in "${rules[@]}" "$start" "$coord" "$chains" "${template[@]}" hooks/*; do
   [ -f "$f" ] || continue
   grep -nwE "$words" "$f" | sed "s|^|MISS: $f names something lab-specific: |" | grep . && fail=1
   grep -nE "$texts" "$f" | sed "s|^|MISS: $f names a lab address: |" | grep . && fail=1
@@ -47,6 +49,11 @@ if [ -f "$coord" ]; then
   [ "$c" -le 860 ] || miss "$coord holds $c words (at most 860)"
 fi
 
+if [ -f "$chains" ]; then
+  h=$(wc -w < "$chains")
+  [ "$h" -le 500 ] || miss "$chains holds $h words (at most 500)"
+fi
+
 # 4. Each rule is still in its file
 check() {
   local f=$1; shift
@@ -64,7 +71,10 @@ check "$start" 'Nothing open first' '90 seconds' 'Not now' 'archive nothing' 'do
 check "$coord" 'standard first message' 'send_message' 'lanex state <lane> open' '300k tokens' \
   "Let's talk about" 'End recorded' "Let's work on" 'environment_id' 'Report back' 'approve / edit / cancel' \
   'open "starting"' 'PENDING' 'QUIET' 'fewer than three tasks' 'lanex-watch --carry'
-check rules/models.md 'A model per task' 'Model: sonnet|opus|fable' 'Needs:' 'One model per session' 'only where they pay'
+check rules/models.md 'A model per task' 'Model: sonnet|opus|fable' 'Needs:' 'One model per session' 'only where they pay' \
+  'chains.md'
+check "$chains" 'clear path' 'Expect:' 'Judge:' 'Allowed:' 'never changes a check' 'approve / edit / cancel' \
+  'never run again by itself' 'OVER'
 check rules/working.md 'Automate, and explain' 'comes with its commands' 'The CLI comes first' 'drift' \
   'secrets in plain text' 'Never let a command hang' 'Kill by name or pattern'
 check rules/lanes.md 'A lane is a stream of work' 'One writer per worktree' 'Claim before you touch' 'never taken' \
