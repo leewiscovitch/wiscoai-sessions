@@ -7,7 +7,7 @@
 #   One round, no sleep. Prints every line that stands now and was not in <file> at the last round (a line's key is
 #   its first two words, `FULL:` alone for FULL), then `CLEAR <key>` for each that stood and is gone, and writes
 #   <file> (the standing lines, and server=<start>) through a temporary file and mv. Standing lines are WAITING,
-#   PENDING, QUIET and FULL (FULL whenever it is true); LEFT and DEADLINE belong to the waiting mode. Adds
+#   PENDING, QUIET, OVER and FULL (FULL whenever it is true); LEFT and DEADLINE belong to the waiting mode. Adds
 #   `RESTARTED: the session server started <UTC time>` when the server's start time (the change time of its
 #   /proc/<pid> folder) differs from the one in <file>; the first round only records it. Meant for a timer that
 #   passes later thresholds (--pending 600 --quiet 2700) and hands each line to an alert sender (template/lanex-watch.*).
@@ -19,10 +19,15 @@
 #                                           --quiet s. The file is the newest one with a line, written since the
 #                                           lane's since=, that names the worktree; none: since= stands in, so
 #                                           QUIET is never older than the lane's own state. A flag, not a verdict
+#   OVER <lane>: <n> min past its limit     a lane `running` whose chain record ($LANEX_HOME/chains/<lane>, written by
+#                                           bin/lanex-chain) names a segment begun and not ended (`segment=`) whose
+#                                           `until.<segment>=` time has passed: a segment that hangs never reaches
+#                                           its `end`, so the watch is the only one to see its limit. No record or
+#                                           segment, or one that cannot be read: nothing. Rule: rules/chains.md
 #   FULL: <n> of <N> places                 the session processes are within --spare of the server's --capacity;
 #                                           reported when it becomes true during the run, not if true at the start
 #   DEADLINE                                nothing happened in time
-# Order within a round: LEFT, WAITING, PENDING, QUIET, FULL; the first line found is printed and the script exits.
+# Order within a round: LEFT, WAITING, PENDING, QUIET, OVER, FULL; the first line found is printed and the script exits.
 # --carry <file> (the waiting mode): "the start" is what the last watcher saw, not this one's first look. The file
 #   holds the lanes running or waiting ("<lane> <state>" each), read at the start when it is there and written after
 #   every round (temporary file and mv; a failed write is only logged). So a lane that left or began to wait while
@@ -39,7 +44,8 @@
 # Minutes are whole, rounded down.
 # Seams for the tests: LANEX_WATCH_TRANSCRIPTS (default $HOME/.claude/projects; files <dir>/<folder>/<id>.jsonl, each
 # line naming "cwd":"<folder>" and "timestamp":"<UTC>"; a line without a time counts as new) and LANEX_WATCH_PROC
-# (default /proc; <n>/cmdline, words NUL-separated).
+# (default /proc; <n>/cmdline, words NUL-separated), LANEX_WATCH_CHAINS (the folder of the chain records, default
+# $LANEX_HOME/chains, $LANEX_HOME defaulting to $HOME/.local/state/lanex).
 # Where the traces were seen: the session program 2.1.337 on 2026-12-09 (docs/superpowers/specs/2026-12-09-coord-fix-design.md,
 # part B, "How it reads sessions"): the server is `... remote-control ... --capacity <N>`; a session's process has
 # `--sdk-url` and `--session-id`; the conversation file is ~/.claude/projects/<folder>/<id>.jsonl and may lag a little.
@@ -56,6 +62,7 @@ quiet=1800
 spare=2
 transcripts=${LANEX_WATCH_TRANSCRIPTS:-$HOME/.claude/projects}
 proc=${LANEX_WATCH_PROC:-/proc}
+chains=${LANEX_WATCH_CHAINS:-${LANEX_HOME:-$HOME/.local/state/lanex}/chains}
 once=0
 state=""
 carry=""
@@ -145,7 +152,21 @@ full() {
   return 0
 }
 
-# standing <board>: every line that stands now, in the order WAITING, PENDING, QUIET, FULL (both modes use it)
+# over_by <lane>: prints "OVER <lane>: <n> min past its limit" when the lane's chain record (chains/<lane>) names a
+# segment begun and not ended whose limit (until.<segment>) has passed. No record, no segment, a record or a time
+# that cannot be read: nothing, and the round goes on
+over_by() {
+  local f=$chains/$1 seg until_t until_s now=$EPOCHSECONDS
+  [ -r "$f" ] || return 0
+  seg=$(grep -a -m1 '^segment=' "$f" 2> /dev/null | cut -d= -f2-)
+  [[ $seg =~ ^[0-9]+$ ]] || return 0
+  until_t=$(grep -a -m1 "^until\.$seg=" "$f" 2> /dev/null | cut -d= -f2-)
+  [ -n "$until_t" ] || return 0
+  until_s=$(date -u -d "$until_t" +%s 2> /dev/null) || return 0
+  [ "$now" -gt "$until_s" ] && echo "OVER $1: $(((now - until_s) / 60)) min past its limit"
+  return 0
+}
+# standing <board>: every line that stands now, in the order WAITING, PENDING, QUIET, OVER, FULL (both modes use it)
 standing() {
   local lane st si wt note t now=$EPOCHSECONDS
   while IFS='|' read -r lane st si wt note; do
@@ -158,6 +179,10 @@ standing() {
     [ "$st" = running ] || continue
     t=$(last_touch "$wt" "$si")
     [ $((now - t)) -gt "$quiet" ] && echo "QUIET $lane: $(((now - t) / 60)) min"
+  done <<< "$1"
+  while IFS='|' read -r lane st si wt note; do
+    [ "$st" = running ] || continue
+    over_by "$lane"
   done <<< "$1"
   full
   return 0

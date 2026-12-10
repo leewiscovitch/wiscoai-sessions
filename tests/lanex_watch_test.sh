@@ -207,4 +207,33 @@ rm -rf "$dir"/proc/*
 "$watch" --pending x 2> /dev/null; [ $? -eq 2 ] || miss "bad --pending exit"
 "$watch" --bogus 2> /dev/null; [ $? -eq 2 ] || miss "usage exit"
 "$watch" --deadline x 2> /dev/null; [ $? -eq 2 ] || miss "bad number exit"
+# ---- OVER (a chain's segment past its limit: the record chains/<lane> through the seam LANEX_WATCH_CHAINS)
+export LANEX_WATCH_CHAINS=$dir/chains
+mkdir -p "$dir/chains"
+rm -f "$dir"/lanes/* "$st" "$dir"/tr/p/* "$dir"/chains/*
+over_rec() { # <lane> <segment> <minutes ago the limit ended>
+  printf 'chain=c\nsegment=%s\nuntil.%s=%s\n' "$2" "$2" "$(date -u -d "$3 minutes ago" +%FT%TZ)" > "$dir/chains/$1"
+}
+set_lane a running x 0 /w/r-a; transcript sa /w/r-a 1
+over_rec a 2 7
+out=$(quick); [ "$out" = "OVER a: 7 min past its limit" ] || miss "over, waiting mode: '$out'"
+out=$(once); [ "$out" = "OVER a: 7 min past its limit" ] || miss "over, once: '$out'"
+out=$(once); [ -z "$out" ] || miss "over, once again: '$out'"
+over_rec a 2 -5
+out=$(once); [ "$out" = "CLEAR OVER a:" ] || miss "over, clear when the limit is ahead: '$out'"
+out=$(quick); [ "$out" = DEADLINE ] || miss "limit ahead: '$out'"
+over_rec a 2 7; rm -f "$st"; once > /dev/null
+set_lane a waiting "q?"
+out=$(once); [ "$out" = "$(printf 'WAITING a: q?\nCLEAR OVER a:')" ] || miss "over, the lane left running: '$out'"
+out=$(quick); [ "$out" = DEADLINE ] || miss "over, the lane waiting: '$out'"
+set_lane a running x 0 /w/r-a
+rm -f "$dir/chains/a"
+out=$(quick); [ "$out" = DEADLINE ] || miss "no record: '$out'"
+printf 'chain=c\nsegment=\nuntil.2=%s\n' "$(date -u -d '7 minutes ago' +%FT%TZ)" > "$dir/chains/a"
+out=$(quick); [ "$out" = DEADLINE ] || miss "no segment: '$out'"
+printf 'chain=c\ngarbage\nsegment=2\nuntil.2=not a time\n' > "$dir/chains/a"
+out=$(quick); [ "$out" = DEADLINE ] || miss "a record that cannot be read: '$out'"
+head -c 100 /dev/urandom > "$dir/chains/a"
+out=$(quick); [ "$out" = DEADLINE ] || miss "a binary record: '$out'"
+rm -f "$dir/chains/a"
 exit $fail
