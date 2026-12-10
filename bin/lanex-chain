@@ -5,6 +5,27 @@
 #
 # Usage:
 #   lanex-chain show <plan> [<chain>]    print the summary and the fingerprint; name what is wrong with the chain
+#   lanex-chain approve <plan> [<chain>] --words "<the owner's words>"
+#                                        record the owner's approval (exit 1: the lane has another chain, or
+#                                        the chain is begun or not freshly approved; 2 without --words)
+#   lanex-chain begin <n>                the segment before passed, the fingerprint holds, every Start: check
+#                                        holds: record the begin, set the lane running (exit 1 refused or a miss)
+#   lanex-chain end <n>                  the fingerprint, the limit, every Expect:/Judge: check: record the
+#                                        verdict (exit 1 a miss: the lane is set waiting). The last pass prints
+#                                        `chain <name> done: ...` and moves the record to chains/closed/
+#   lanex-chain status [--markdown]      where the chain stands, then the history (a table with --markdown)
+# Every command takes --lane <lane> (else $LANEX_LANE, else the branch= line of `lanex show` here). `lanex show
+# <lane>` gives the worktree= the plan is read in, so `begin` and `end` work out the fingerprint again from the
+# lane's own copy of the plan.
+#
+# The record, `$LANEX_HOME/chains/<lane>` (default $HOME/.local/state/lanex), key=value lines as
+# docs/lanex/format.md defines them, written through a temporary file and mv: plan (from the repo root), chain,
+# tasks, print and print.<n> (fingerprints), approved, by, words, state (approved, running, stopped), segment (the
+# task begun and not ended), clock.<n> and until.<n> (the limit's clock), verdict.<n> (pass, miss, stop),
+# value.<n>.<name> (what a named check last saw). Beside it `<lane>.history`: one tab-separated line per event
+# (time, task or -, event, check, seen, reason). A chain that is done moves both to chains/closed/. $LANEX_NOW
+# is the clock when set (the tests' seam). A check runs as `timeout <s> bash -c "<command>" < /dev/null` in the
+# lane's worktree (60 s unless `, within <duration>`), its output cut at 4096 bytes; a check only reads.
 #
 # The plan's reader: a segment is a task, `### Task <n>: <title>`, with these lines, each on a line of its own
 # (Model:, Needs:, Limit: may be joined by ` · `): Start:, Expect:, Judge:, Allowed:, Ask:, Not before:. A check
@@ -417,10 +438,437 @@ cmd_show() {
   for line in "${CH_NOTES[@]}"; do printf '%s\n' "$line"; done
 }
 
-[ $# -ge 1 ] || die 2 "usage: lanex-chain show|... (see the script's head)"
+# ---------------------------------------------------------------------------------------------------------
+# The record, the history and the lane
+
+LANEX_HOME=${LANEX_HOME:-$HOME/.local/state/lanex}
+CHAINS_DIR=$LANEX_HOME/chains
+declare -A REC
+LANE='' WORKTREE=''
+OPT_LANE='' OPT_WORDS='' OPT_MARKDOWN=0 OPT_ACCEPT=0
+POS=()
+
+# now: the clock, RFC 3339 UTC (`$LANEX_NOW` when set)
+now() { if [ -n "${LANEX_NOW:-}" ]; then echo "$LANEX_NOW"; else date -u +%Y-%m-%dT%H:%M:%SZ; fi; }
+
+# epoch <time>: seconds since 1970; dies 3 when the time is no time
+epoch() { date -u -d "$1" +%s 2> /dev/null || die 3 "cannot read the time '$1'"; }
+
+# oneline <text>: newlines, carriage returns and tabs turned into spaces (a record's values, a board's notes)
+oneline() { printf '%s' "$1" | tr '\n\r\t' '   '; }
+
+# parse_args <args>: --lane, --words, --markdown, --accept; the rest in POS
+parse_args() {
+  POS=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --lane) [ $# -ge 2 ] || die 2 "--lane needs a lane"; OPT_LANE=$2; shift 2 ;;
+      --words) [ $# -ge 2 ] || die 2 "--words needs the owner's words"; OPT_WORDS=$2; shift 2 ;;
+      --markdown) OPT_MARKDOWN=1; shift ;;
+      --accept) OPT_ACCEPT=1; shift ;;
+      --*) die 2 "unknown option $1" ;;
+      *) POS+=("$1"); shift ;;
+    esac
+  done
+}
+
+# find_lane: LANE from --lane, $LANEX_LANE, or the branch= line of `lanex show` here
+find_lane() {
+  [ -z "$LANE" ] || return 0
+  LANE=${OPT_LANE:-${LANEX_LANE:-}}
+  if [ -z "$LANE" ]; then
+    LANE=$(lanex show 2> /dev/null | sed -n 's/^branch=//p' | head -1)
+    [ -n "$LANE" ] || die 3 "cannot tell which lane this is: --lane <lane> or \$LANEX_LANE"
+  fi
+  [[ $LANE =~ ^[a-z0-9][a-z0-9-]*$ ]] || die 2 "bad lane name '$LANE'"
+}
+
+# find_worktree: WORKTREE from the worktree= line of `lanex show <lane>`
+find_worktree() {
+  find_lane
+  WORKTREE=$(lanex show "$LANE" 2> /dev/null | sed -n 's/^worktree=//p' | head -1)
+  [ -n "$WORKTREE" ] && [ -d "$WORKTREE" ] || die 3 "cannot find lane $LANE's worktree"
+}
+
+# lane_state <state> <note>: lanex state <lane> <state> "<note>", the note on one line; exit 1 when it fails
+lane_state() { lanex state "$LANE" "$1" "$(oneline "$2")" > /dev/null 2>&1; }
+
+rec_path() { echo "$CHAINS_DIR/$LANE"; }
+
+# rec_exists: is there a record for the lane
+rec_exists() { [ -e "$(rec_path)" ]; }
+
+# rec_load: REC from the lane's record; a record that cannot be read ends the run (exit 3, the lane waiting)
+rec_load() {
+  local line f
+  f=$(rec_path)
+  REC=()
+  if [ ! -r "$f" ]; then rec_unreadable; fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    [[ $line == *=* ]] || rec_unreadable
+    REC[${line%%=*}]=${line#*=}
+  done < "$f"
+  [ -n "${REC[chain]:-}" ] && [ -n "${REC[plan]:-}" ] && [ -n "${REC[print]:-}" ] || rec_unreadable
+}
+
+rec_unreadable() {
+  lane_state waiting "chain: its record cannot be read" || true
+  die 3 "the record $(rec_path) cannot be read"
+}
+
+# rec_save: writes REC through a temporary file and mv; empty values are left out
+rec_save() {
+  local f k
+  f=$(rec_path)
+  mkdir -p "$CHAINS_DIR" || die 3 "cannot make $CHAINS_DIR"
+  {
+    for k in "${!REC[@]}"; do
+      [ -n "${REC[$k]}" ] && printf '%s=%s\n' "$k" "$(oneline "${REC[$k]}")"
+    done | sort
+  } > "$f.tmp" || die 3 "cannot write $f"
+  mv "$f.tmp" "$f" || die 3 "cannot write $f"
+}
+
+# hist <task or -> <event> <check> <seen> <reason>: one tab-separated line in the lane's history
+hist() {
+  mkdir -p "$CHAINS_DIR" || die 3 "cannot make $CHAINS_DIR"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(now)" "$1" "$2" "$(oneline "$3")" "$(oneline "$4")" "$(oneline "$5")" \
+    >> "$CHAINS_DIR/$LANE.history" || die 3 "cannot write the history"
+}
+
+# seg_index <n>: the segment's place in the chain (0-based) on stdout; exit 1 when it is not in it
+seg_index() {
+  local i
+  for ((i = 0; i < ${#CH_TASKS[@]}; i++)); do
+    [ "${CH_TASKS[$i]}" = "$1" ] && { echo "$i"; return 0; }
+  done
+  return 1
+}
+
+# stop_chain <n> <event> <text>: the verdict, the history line, state=stopped, the lane set waiting. A lane that
+# cannot be set is exit 3, after the record holds the verdict
+stop_chain() {
+  local n=$1 ev=$2 text=$3 verdict=$2
+  [ "$ev" = stop ] && verdict=stop
+  REC[verdict.$n]=$verdict
+  REC[state]=stopped
+  rec_save
+  hist "$n" "$ev" "" "" "$text"
+  lane_state waiting "chain ${REC[chain]}, Task $n: $text" || die 3 "cannot set lane $LANE waiting (the verdict is recorded)"
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# A check
+
+# describe_check: the check as the notes show it
+describe_check() {
+  case $PC_TEST in
+    exit) echo "$PC_KIND \`$PC_CMD\` exit $PC_ARG" ;;
+    *) echo "$PC_KIND \`$PC_CMD\` $PC_TEST $PC_ARG${PC_UP:+, up to $PC_UP}${PC_DOWN:+, down to $PC_DOWN}" ;;
+  esac
+}
+
+# subst_refs <task> <text>: {name} and {n.name} replaced from the record's values; SUBST holds the result, and
+# returns 1 with SUBST_MISSING set when a value is not there
+subst_refs() {
+  local n=$1 rest=$2 out='' ref key
+  SUBST_MISSING=''
+  while [[ $rest =~ ^([^{]*)\{([^}]*)\}(.*)$ ]]; do
+    out+=${BASH_REMATCH[1]}
+    ref=${BASH_REMATCH[2]}
+    rest=${BASH_REMATCH[3]}
+    if [[ $ref == *.* ]]; then key=value.$ref; else key=value.$n.$ref; fi
+    if [ -z "${REC[$key]:-}" ]; then
+      SUBST_MISSING=$ref
+      return 1
+    fi
+    out+=${REC[$key]}
+  done
+  SUBST=$out$rest
+}
+
+# trim <text>: spaces and newlines at both ends dropped
+trim() {
+  local v=$1
+  v=${v#"${v%%[![:space:]]*}"}
+  printf '%s' "${v%"${v##*[![:space:]]}"}"
+}
+
+# run_check <kind> <n> <line>: runs one check line in the worktree, appends its `check` history line. Returns 0
+# held, 1 missed (CK_MSG: what was seen, as `<check>, saw <what>`). A named check's value goes to REC
+run_check() {
+  local n=$2 line=$3 lim rc val shown arg a b av au bv bu cv cu vv vu lines
+  parse_check "$line" || die 2 "Task $n: $PC_ERR"
+  CK_MSG=''
+  CK_SEEN=''
+  lim=${PC_WITHIN:-60s}
+  local secs
+  secs=$(duration_seconds "$lim")
+  arg=$PC_ARG
+  if [[ $arg == *'{'* ]]; then
+    if ! subst_refs "$n" "$arg"; then
+      CK_SEEN="no value for {$SUBST_MISSING}"
+      CK_MSG="$(describe_check), saw $CK_SEEN"
+      hist "$n" check "$line" "$CK_SEEN" missed
+      return 1
+    fi
+    arg=$SUBST
+  fi
+  rm -f "$tmp/out"
+  : > "$tmp/out"
+  (cd "$WORKTREE" && timeout -k 1 "$secs" bash -c "$PC_CMD" < /dev/null 2> /dev/null \
+    | { head -c 4096 > "$tmp/out"; cat > /dev/null; }; exit "${PIPESTATUS[0]}")
+  rc=$?
+  val=$(cat "$tmp/out")
+  if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+    CK_SEEN="no answer in $lim"
+    CK_MSG="$(describe_check), saw $CK_SEEN"
+    hist "$n" check "$line" "$CK_SEEN" missed
+    return 1
+  fi
+  shown=$(printf '%s' "$val" | tr '\n' ' ')
+  shown=${shown:0:200}
+  case $PC_TEST in
+    exit)
+      CK_SEEN="exit $rc"
+      [ "$rc" = "$arg" ] && held=1 || held=0
+      ;;
+    *)
+      if [ "$rc" != 0 ]; then
+        CK_SEEN="exit $rc"
+        held=0
+      else
+        case $PC_TEST in
+          '=')
+            vv=$(trim "$val")
+            CK_SEEN=${vv:-nothing}
+            CK_SEEN=$(printf '%s' "$CK_SEEN" | tr '\n' ' ')
+            [ "$vv" = "$(trim "$arg")" ] && held=1 || held=0
+            ;;
+          in)
+            held=0
+            lines=$(printf '%s' "$val" | grep -c '' || true)
+            if [ -z "$val" ]; then
+              CK_SEEN=nothing
+            elif [ "$lines" -gt 1 ]; then
+              CK_SEEN="$lines lines"
+            else
+              CK_SEEN=$shown
+              a=${arg%%..*}
+              b=${arg#*..}
+              if split_num "$a" && av=$NUM_V && au=$NUM_U && split_num "$b" && bv=$NUM_V && bu=$NUM_U \
+                && split_num "$val" && vv=$NUM_V && vu=$NUM_U && [ "$vu" = "$au" ] && [ "$bu" = "$au" ]; then
+                num_le "$av" "$vv" && num_le "$vv" "$bv" && held=1
+              fi
+            fi
+            ;;
+          '~')
+            if [ -z "$val" ]; then
+              CK_SEEN=nothing
+            else
+              CK_SEEN=$shown
+            fi
+            printf '%s\n' "$val" | grep -Eq -- "$arg" 2> /dev/null && held=1 || held=0
+            ;;
+        esac
+      fi
+      ;;
+  esac
+  if [ -n "$PC_NAME" ] && [ "$rc" = 0 ] && [ "$PC_TEST" != exit ]; then
+    REC[value.$n.$PC_NAME]=$(trim "$val")
+  fi
+  if [ "$held" = 1 ]; then
+    hist "$n" check "$line" "$CK_SEEN" held
+    return 0
+  fi
+  CK_MSG="$(describe_check), saw $CK_SEEN"
+  hist "$n" check "$line" "$CK_SEEN" missed
+  return 1
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# The commands
+
+# rel_plan <plan>: the plan's path from the repo root
+rel_plan() {
+  local p
+  p=$(realpath "$1") || die 2 "cannot read plan $1"
+  echo "${p#"$PLAN_ROOT"/}"
+}
+
+cmd_approve() {
+  parse_args "$@"
+  [ "${#POS[@]}" -ge 1 ] && [ "${#POS[@]}" -le 2 ] || die 2 "usage: lanex-chain approve <plan> [<chain>] --words \"<the owner's words>\""
+  [ -n "$OPT_WORDS" ] || die 2 "approve needs --words \"<the owner's words>\""
+  read_chain "${POS[@]}"
+  find_lane
+  local n
+  if rec_exists; then
+    rec_load
+    [ "${REC[chain]}" = "$CH_NAME" ] || die 1 "lane $LANE has the chain ${REC[chain]} (state ${REC[state]:-?}): it ends first"
+    [ -z "${REC[segment]:-}" ] || [ "${REC[state]}" = stopped ] || die 1 "a segment of chain $CH_NAME is begun: it ends or stops first"
+    case ${REC[state]} in
+      approved) ;;
+      *) die 1 "chain $CH_NAME is ${REC[state]}: a new approval is for a stopped chain" ;;
+    esac
+  fi
+  REC=()
+  REC[plan]=$(rel_plan "${POS[0]}")
+  REC[chain]=$CH_NAME
+  REC[tasks]="${CH_TASKS[*]}"
+  REC[print]=$CH_PRINT
+  for n in "${CH_TASKS[@]}"; do REC[print.$n]=${SEG_PRINT[$n]}; done
+  REC[approved]=$(now)
+  REC[by]=$LANE
+  REC[words]=$OPT_WORDS
+  REC[state]=approved
+  rec_save
+  hist - approve "" "${CH_PRINT:0:12}" "$OPT_WORDS"
+  echo "chain $CH_NAME approved in lane $LANE: fingerprint ${CH_PRINT:0:12}"
+}
+
+cmd_begin() {
+  parse_args "$@"
+  [ "${#POS[@]}" = 1 ] || die 2 "usage: lanex-chain begin <n>"
+  local n=${POS[0]} idx prev line until_t clock k
+  [[ $n =~ ^[0-9]+$ ]] || die 2 "bad task number '$n'"
+  find_lane
+  rec_exists || die 1 "no chain is approved in lane $LANE"
+  rec_load
+  find_worktree
+  read_chain "$WORKTREE/${REC[plan]}" "${REC[chain]}"
+  idx=$(seg_index "$n") || die 2 "Task $n is not in chain ${REC[chain]}"
+  case ${REC[verdict.$n]:-} in
+    pass) die 1 "Task $n has passed" ;;
+    miss | stop) die 1 "Task $n is stopped: the owner answers first" ;;
+  esac
+  [ -z "${REC[segment]:-}" ] || {
+    [ "${REC[segment]}" = "$n" ] && die 1 "Task $n is begun"
+    die 1 "Task ${REC[segment]} is begun and not ended"
+  }
+  if [ "$idx" -gt 0 ]; then
+    prev=${CH_TASKS[$((idx - 1))]}
+    [ "${REC[verdict.$prev]:-}" = pass ] || die 1 "Task $prev has not passed"
+  fi
+  if [ "$CH_PRINT" != "${REC[print]}" ]; then
+    stop_chain "$n" miss "the chain changed since it was approved"
+    die 1 "the chain changed since it was approved"
+  fi
+  while IFS= read -r line; do
+    [[ $line == Start:* ]] || continue
+    if ! run_check Start "$n" "$line"; then
+      rec_save
+      stop_chain "$n" miss "$CK_MSG"
+      die 1 "Task $n: $CK_MSG"
+    fi
+  done <<< "${SEG_LINES[$n]}"
+  clock=$(now)
+  until_t=$(date -u -d "@$(($(epoch "$clock") + SEG_LIMIT_S[$n]))" +%Y-%m-%dT%H:%M:%SZ)
+  REC[segment]=$n
+  REC[clock.$n]=$clock
+  REC[until.$n]=$until_t
+  REC[state]=running
+  REC[verdict.$n]=''
+  rec_save
+  hist "$n" begin "" "" "until $until_t"
+  k=${#CH_TASKS[@]}
+  lane_state running "chain ${REC[chain]} $((idx + 1))/$k: Task $n, until ${until_t:11:5}Z" || die 3 "cannot set lane $LANE running (the begin is recorded)"
+  echo "Task $n begun, until ${until_t:11:5}Z"
+}
+
+cmd_end() {
+  parse_args "$@"
+  [ "${#POS[@]}" = 1 ] || die 2 "usage: lanex-chain end <n>"
+  local n=${POS[0]} idx line miss='' over passed=0 judged=0 k
+  [[ $n =~ ^[0-9]+$ ]] || die 2 "bad task number '$n'"
+  find_lane
+  rec_load
+  find_worktree
+  read_chain "$WORKTREE/${REC[plan]}" "${REC[chain]}"
+  idx=$(seg_index "$n") || die 2 "Task $n is not in chain ${REC[chain]}"
+  case ${REC[verdict.$n]:-} in
+    miss | stop) die 1 "Task $n is stopped: the owner answers first" ;;
+    pass) die 1 "Task $n has passed" ;;
+  esac
+  [ "${REC[segment]:-}" = "$n" ] || die 1 "Task $n is not begun"
+  if [ "$CH_PRINT" != "${REC[print]}" ]; then
+    stop_chain "$n" miss "the chain changed since it was approved"
+    die 1 "the chain changed since it was approved"
+  fi
+  over=$(($(epoch "$(now)") - $(epoch "${REC[until.$n]}")))
+  if [ "$over" -gt 0 ]; then
+    miss="over its limit of ${SEG_LIMIT[$n]} by $(((over + 59) / 60)) min"
+  fi
+  while IFS= read -r line; do
+    case $line in Expect:* | Expect\ *:* | Judge:* | Judge\ *:*) ;; *) continue ;; esac
+    if ! run_check Expect "$n" "$line" && [ -z "$miss" ]; then miss=$CK_MSG; fi
+  done <<< "${SEG_LINES[$n]}"
+  if [ -n "$miss" ]; then
+    rec_save
+    stop_chain "$n" miss "$miss"
+    die 1 "Task $n: $miss"
+  fi
+  REC[verdict.$n]=pass
+  REC[segment]=''
+  rec_save
+  hist "$n" pass "" "" ""
+  k=${#CH_TASKS[@]}
+  if [ "$idx" = $((k - 1)) ]; then
+    for line in "${CH_TASKS[@]}"; do [ "${REC[verdict.$line]:-}" = pass ] && passed=$((passed + 1)); done
+    judged=$(awk -F'\t' '$3 == "judged"' "$CHAINS_DIR/$LANE.history" | wc -l)
+    close_chain
+    echo "chain ${CH_NAME} done: $passed of $k passed, $judged judged"
+  else
+    echo "Task $n passed"
+  fi
+}
+
+# close_chain: the record and the history move to chains/closed/<date>-<lane>-<chain>
+close_chain() {
+  local d
+  d=$(now)
+  d=${d:0:10}
+  mkdir -p "$CHAINS_DIR/closed" || die 3 "cannot make $CHAINS_DIR/closed"
+  mv "$CHAINS_DIR/$LANE" "$CHAINS_DIR/closed/$d-$LANE-${REC[chain]}" || die 3 "cannot move the record"
+  [ ! -e "$CHAINS_DIR/$LANE.history" ] || mv "$CHAINS_DIR/$LANE.history" "$CHAINS_DIR/closed/$d-$LANE-${REC[chain]}.history" || die 3 "cannot move the history"
+}
+
+cmd_status() {
+  parse_args "$@"
+  find_lane
+  rec_exists || die 1 "no chain in lane $LANE"
+  rec_load
+  local n v t f
+  echo "chain ${REC[chain]} (${REC[plan]}): ${REC[state]}"
+  for n in ${REC[tasks]}; do
+    v=${REC[verdict.$n]:-open}
+    [ "${REC[segment]:-}" = "$n" ] && [ "$v" = open ] && v=begun
+    printf 'Task %s: %s\n' "$n" "$v"
+  done
+  f=$CHAINS_DIR/$LANE.history
+  [ -e "$f" ] || return 0
+  if [ "$OPT_MARKDOWN" = 1 ]; then
+    echo
+    echo '| time | task | event | check | saw | reason |'
+    echo '|---|---|---|---|---|---|'
+    while IFS=$'\t' read -r t n v c s r; do
+      printf '| %s | %s | %s | %s | %s | %s |\n' "$t" "$n" "$v" "${c//|/\\|}" "${s//|/\\|}" "${r//|/\\|}"
+    done < "$f"
+  else
+    echo
+    sed 's/\t/  /g' "$f"
+  fi
+}
+
+[ $# -ge 1 ] || die 2 "usage: lanex-chain show|approve|begin|end|status (see the script's head)"
 cmd=$1
 shift
 case $cmd in
   show) cmd_show "$@" ;;
+  approve) cmd_approve "$@" ;;
+  begin) cmd_begin "$@" ;;
+  end) cmd_end "$@" ;;
+  status) cmd_status "$@" ;;
   *) die 2 "unknown command '$cmd'" ;;
 esac

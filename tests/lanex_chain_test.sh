@@ -3,7 +3,7 @@
 # plan's reader: segments, checks, notes, every malformed chain refused with exit 2) and the fingerprints (what
 # changes them and what does not). Task 2 and 3 of the chains plan add the record and the checks below.
 # Usage: tests/lanex_chain_test.sh (or ./test). Exit codes: 0 all hold, 1 a miss (each one printed).
-# shellcheck disable=SC2016  # the plans' check lines hold literal $ and backticks on purpose
+# shellcheck disable=SC2016,SC2015,SC2010  # (SC2015: `[ x ] && has .. || miss` is meant) # the plans' check lines hold literal $ and backticks on purpose
 set -u
 cd "$(dirname "$0")/.." || exit 1
 chain="$PWD/bin/lanex-chain"
@@ -168,6 +168,199 @@ out=$("$chain" show "$dir/none.md" 2>&1); rc=$?
 [ "$rc" = 2 ] || miss "missing plan: exit $rc"
 out=$("$chain" nosuch 2>&1); rc=$?
 [ "$rc" = 2 ] || miss "unknown command: exit $rc"
+
+
+# ---------------------------------------------------------------------------------------------------------
+# approve, begin, end, status: a fake `lanex` on the PATH (show prints the branch and the worktree; state
+# appends its arguments, joined by |, one call per line, to $dir/state.log; a file fail-state makes it fail)
+mkdir -p "$dir/bin"
+cat > "$dir/bin/lanex" <<'F'
+#!/usr/bin/env bash
+case ${1:-} in
+  show) printf 'branch=chains\nworktree=%s\n' "$FAKE_WT" ;;
+  state)
+    [ -e "$FAKE/fail-state" ] && exit 1
+    (IFS='|'; printf '%s\n' "$*") >> "$FAKE/state.log" ;;
+  *) exit 1 ;;
+esac
+F
+chmod +x "$dir/bin/lanex"
+export FAKE=$dir FAKE_WT=$dir/repo PATH="$dir/bin:$PATH"
+export LANEX_HOME=$dir/home LANEX_NOW=2026-12-10T10:00:00Z
+rec_file=$LANEX_HOME/chains/chains
+hist_file=$LANEX_HOME/chains/chains.history
+rec() { grep -m1 "^$1=" "$rec_file" | cut -d= -f2-; }
+c() {
+  out=$("$chain" "$@" 2> "$dir/err")
+  rc=$?
+  err=$(cat "$dir/err")
+}
+calls() { cat "$dir/state.log" 2> /dev/null; }
+fresh() { rm -rf "$LANEX_HOME" "$dir/state.log" "$dir/fail-state"; rm -f "$CHAIN_T"/*; LANEX_NOW=2026-12-10T10:00:00Z; new_plan; }
+approved() { fresh; c approve "$plan" --words "yes, run it"; }
+passes() { # make the checks of Task 2 hold
+  touch "$CHAIN_T/new"; echo 100G > "$CHAIN_T/size"
+}
+
+# approve
+fresh
+c approve "$plan"
+[ "$rc" = 2 ] || miss "approve without words: exit $rc"
+c approve "$plan" --words "yes, run it"
+[ "$rc" = 0 ] || miss "approve: exit $rc ($err)"
+[ "$(rec state)" = approved ] || miss "approve: state '$(rec state)'"
+[[ $(rec print) =~ ^[0-9a-f]{64}$ ]] || miss "approve: print '$(rec print)'"
+[ "$(rec by)" = chains ] && [ "$(rec words)" = "yes, run it" ] || miss "approve: by/words"
+[ "$(rec chain)" = archive ] && [ "$(rec tasks)" = "2 3 4" ] || miss "approve: chain/tasks"
+[[ $(rec print.2) =~ ^[0-9a-f]{64}$ ]] || miss "approve: print.2"
+[ "$(rec plan)" = plan.md ] || miss "approve: plan '$(rec plan)'"
+grep -qP '^2026-12-10T10:00:00Z\t-\tapprove\t' "$hist_file" || miss "approve: no history line"
+c approve "$plan" --words "again"
+[ "$rc" = 0 ] && [ "$(rec words)" = again ] || miss "second approve: exit $rc words '$(rec words)'"
+sed -i 's/^chain=archive$/chain=other/; s/^state=approved$/state=running/' "$rec_file"
+c approve "$plan" --words "x"
+[ "$rc" = 1 ] || miss "approve over another chain: exit $rc"
+
+# begin
+approved
+c begin 3
+[ "$rc" = 1 ] && has "$err" 'Task 2 has not passed' || miss "begin 3 early: $rc '$err'"
+[ -z "$(calls)" ] || miss "begin 3 early touched the lane: $(calls)"
+[ -z "$(rec segment)" ] || miss "begin 3 early recorded"
+c begin 2
+[ "$rc" = 0 ] || miss "begin 2: exit $rc ($err)"
+[ "$(rec segment)" = 2 ] && [ "$(rec state)" = running ] || miss "begin 2: segment/state"
+[ "$(rec clock.2)" = 2026-12-10T10:00:00Z ] && [ "$(rec until.2)" = 2026-12-10T10:45:00Z ] || miss "begin 2: clock/until"
+[ "$(calls)" = 'state|chains|running|chain archive 1/3: Task 2, until 10:45Z' ] || miss "begin 2: lane call '$(calls)'"
+c begin 2
+[ "$rc" = 1 ] && has "$err" 'Task 2 is begun' || miss "begin twice: $rc '$err'"
+fresh
+c begin 2
+[ "$rc" = 1 ] || miss "begin without approval: exit $rc"
+approved
+CHAIN_T=$dir/none c begin 2
+[ "$rc" = 1 ] && [ "$(rec verdict.2)" = miss ] || miss "begin with a Start miss: $rc '$(rec verdict.2)'"
+[ "$(calls)" = 'state|chains|waiting|chain archive, Task 2: Start `test -d "$CHAIN_T"` exit 0, saw exit 1' ] || miss "Start miss lane call: '$(calls)'"
+
+# end, passing
+approved; passes
+c begin 2; c end 2
+[ "$rc" = 0 ] || miss "end 2: exit $rc ($err)"
+[ "$(rec verdict.2)" = pass ] && [ -z "$(rec segment)" ] || miss "end 2: verdict/segment"
+[ "$(rec value.2.size)" = 100G ] || miss "end 2: value '$(rec value.2.size)'"
+grep -qP '\tcheck\t' "$hist_file" && grep -qP '\t2\tpass\t' "$hist_file" || miss "end 2: history"
+grep -P '\tcheck\t' "$hist_file" | grep -q '100G' || miss "end 2: check line lacks what was seen"
+
+# the test forms, each as a one-segment chain
+form() { # <check line> <rc wanted> [<part of the message>]
+  rm -rf "$LANEX_HOME" "$dir/state.log"
+  cat > "$plan" <<P
+Chain: f · Tasks 1
+
+### Task 1: form
+
+Model: sonnet · Limit: 1m
+$1
+P
+  "$chain" approve "$plan" --words w > /dev/null 2>&1
+  "$chain" begin 1 > /dev/null 2>&1
+  c end 1
+  [ "$rc" = "$2" ] || miss "form [$1]: exit $rc, wanted $2 ($err)"
+  [ -z "${3:-}" ] || { has "$(calls)$err" "$3" || miss "form [$1]: lacks '$3': '$(calls)' '$err'"; }
+}
+form 'Expect: `exit 1` exit 1' 0
+form 'Expect: `true` exit 1' 1 'saw exit 0'
+form 'Expect: `exit 2` = x' 1 'saw exit 2'
+form "Expect: \`printf '  ok \\n\\n'\` = ok" 0
+form 'Expect: `printf bad` = ok' 1 'saw bad'
+form 'Expect: `printf 90G` in 90G..120G' 0
+form 'Expect: `printf 120G` in 90G..120G' 0
+form 'Expect: `printf 89G` in 90G..120G' 1 'saw 89G'
+form 'Expect: `printf 121G` in 90G..120G' 1 'saw 121G'
+form 'Expect: `printf 100` in 90G..120G' 1 'saw 100'
+form 'Expect: `printf 100M` in 90G..120G' 1 'saw 100M'
+form 'Expect: `printf " 100G "` in 90G..120G' 1 'saw'
+form 'Expect: `printf ""` in 90G..120G' 1 'saw nothing'
+form "Expect: \`printf '1G\\n2G\\n'\` in 90G..120G" 1 'saw 2 lines'
+form 'Expect: `printf 2` in 1.5..2.5' 0
+form 'Expect: `printf 164G` in 90G..120G' 1 'saw 164G'
+form "Expect: \`printf 'a\\nok done\\nb\\n'\` ~ ^ok" 0
+form "Expect: \`printf 'a\\nb\\n'\` ~ ^ok" 1 'saw'
+form 'Expect: `cat` in 1..2' 1 'saw nothing'
+form 'Expect: `sleep 5` exit 0, within 2s' 1 'saw no answer in 2s'
+form 'Expect: `yes` ~ ^n, within 2s' 1 'no answer in 2s'
+form "Expect: \`printf 'a\$x\"b\\nc'\` = nope" 1 'b c'
+[ "$(calls | grep -c '^state|chains|waiting|')" = 1 ] && [ "$(calls | wc -l)" = 2 ] || miss "a note with quotes and a newline made several lines: '$(calls)'"
+has "$(calls)" 'a$x"b c' || miss "the note changed the value: '$(calls)'"
+
+# a miss at end
+approved; passes; echo 164G > "$CHAIN_T/size"
+c begin 2; : > "$dir/state.log"; c end 2
+[ "$rc" = 1 ] || miss "end with a miss: exit $rc"
+[ "$(rec verdict.2)" = miss ] && [ "$(rec state)" = stopped ] || miss "miss: verdict/state"
+has "$(calls)" 'waiting|chain archive, Task 2: Judge `cat "$CHAIN_T/size"` in 90G..120G' && has "$(calls)" 'saw 164G' || miss "miss: lane call '$(calls)'"
+c begin 3
+[ "$rc" = 1 ] || miss "begin after a miss: exit $rc"
+c end 2
+[ "$rc" = 1 ] && has "$err" 'Task 2 is stopped: the owner answers first' || miss "end after a miss: $rc '$err'"
+
+# the limit
+approved; passes
+c begin 2
+LANEX_NOW=2026-12-10T10:46:00Z c end 2
+[ "$rc" = 1 ] && has "$err$(calls)" 'over its limit of 45m by 1 min' || miss "limit: $rc '$err' '$(calls)'"
+grep -qP '\tcheck\t' "$hist_file" || miss "limit: the checks did not run"
+LANEX_NOW=2026-12-10T10:00:00Z
+
+# the fingerprint
+approved; passes
+c begin 2
+mod 's/^Expect: `test -e "\$CHAIN_T\/mount"` exit 1/Expect: `test -e "$CHAIN_T\/mount2"` exit 1/'
+c end 2
+[ "$rc" = 1 ] && has "$err$(calls)" 'the chain changed since it was approved' || miss "changed chain: $rc '$err'"
+[ "$(calls | grep -c waiting)" = 1 ] || miss "changed chain: lane not set waiting"
+approved; passes
+c begin 2
+mod 's/^- \[ \] \*\*Step 1:\*\* copy it\./- [x] **Step 1:** copy it./'
+c end 2
+[ "$rc" = 0 ] || miss "a ticked box stopped the chain: $rc '$err'"
+
+# the whole chain
+approved; passes
+c begin 2; c end 2
+rm -f "$CHAIN_T/old"
+c begin 3; c end 3
+[ "$rc" = 0 ] || miss "end 3: $rc '$err' $(calls)"
+c begin 4; n=$(calls | wc -l); c end 4
+[ "$rc" = 0 ] && [ "$out" = 'chain archive done: 3 of 3 passed, 0 judged' ] || miss "last end: $rc '$out' '$err'"
+[ "$(calls | wc -l)" = "$n" ] || miss "the last end called lanex state"
+ls "$LANEX_HOME/chains/closed/" | grep -q '^2026-12-10-chains-archive$' || miss "closed record: $(ls "$LANEX_HOME/chains" "$LANEX_HOME/chains/closed")"
+[ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive.history" ] || miss "closed history"
+[ ! -e "$rec_file" ] && [ ! -e "$hist_file" ] || miss "the record stayed behind"
+
+# a record that is gone or unreadable
+approved; passes
+c begin 2; rm -f "$rec_file"; : > "$dir/state.log"; c end 2
+[ "$rc" = 3 ] && has "$(calls)" 'waiting|chain: its record cannot be read' || miss "record gone: $rc '$(calls)'"
+approved; passes
+c begin 2; echo "garbage" >> "$rec_file"; : > "$dir/state.log"; c end 2
+[ "$rc" = 3 ] && has "$(calls)" 'chain: its record cannot be read' || miss "record unreadable: $rc '$(calls)'"
+# lanex state failing: the verdict is recorded all the same
+approved; passes; echo 164G > "$CHAIN_T/size"
+c begin 2; touch "$dir/fail-state"; c end 2
+[ "$rc" = 3 ] && [ "$(rec verdict.2)" = miss ] || miss "lanex state failing: $rc '$(rec verdict.2)'"
+rm -f "$dir/fail-state"
+
+# status
+approved; passes
+c begin 2
+c status
+[ "$rc" = 0 ] && has "$out" 'chain archive' && has "$out" 'running' && has "$out" 'Task 2' || miss "status: $rc '$out'"
+c status --markdown
+has "$out" '| time | task | event | check | saw | reason |' || miss "status --markdown: '$out'"
+fresh
+c status
+[ "$rc" = 1 ] || miss "status without a chain: exit $rc"
 
 [ "$fail" = 0 ] && echo "OK: lanex-chain"
 exit "$fail"
