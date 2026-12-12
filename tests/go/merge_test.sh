@@ -249,4 +249,62 @@ is 2 "$lanex" log 'Bad Slug' --lane five
 is 2 "$lanex" log
 is 0 "$lanex" close five
 
+# merge_ff_after_local_commit: a commit lands on the main checkout (no lock guards a plain commit) while the check
+# runs; after the push the fast-forward to the lane cannot happen. The merge goes on: main is rebased onto
+# origin/main (it holds the lane), the local commit kept on top, the lane merged.
+fx="$tmp/fx"
+git clone -q "$origin" "$fx"
+wt=$("$lanex" open fixa --repo "$fx" --task "a task")
+commit "$wt" fa "lane fixa's change"
+mkdir -p "$wt/.lanex"
+cat > "$wt/.lanex/check" << CHECK
+#!/usr/bin/env bash
+echo local > "$fx/local-note"
+git -C "$fx" add local-note
+git -C "$fx" commit -q -m "a local commit on main"
+CHECK
+chmod +x "$wt/.lanex/check"
+git -C "$wt" add .lanex/check
+git -C "$wt" commit -q -m "check"
+is 0 "$lanex" merge fixa
+git -C "$origin" log --oneline main | grep -q "lane fixa's change" || miss "merge_ff_after_local_commit: lane not on origin/main"
+git -C "$fx" merge-base --is-ancestor refs/heads/fixa main || miss "merge_ff_after_local_commit: main lacks the lane"
+git -C "$fx" log --oneline main | grep -q "a local commit on main" || miss "merge_ff_after_local_commit: lost the local commit"
+[ -z "$(git -C "$fx" status --porcelain)" ] || miss "merge_ff_after_local_commit: main checkout dirty"
+[ ! -d "$fx/.git/rebase-merge" ] && [ ! -d "$fx/.git/rebase-apply" ] || miss "merge_ff_after_local_commit: rebase left"
+in_fx() { (cd "$fx" && "$@"); }
+is 0 in_fx "$lanex" push
+[ "$(git -C "$fx" rev-parse main)" = "$(omain)" ] || miss "merge_ff_after_local_commit: push did not take the local commit"
+is 0 "$lanex" close fixa
+
+# merge_rebase_refused: the rebase of a retry is refused by an untracked file the check left (not a conflict): exit 1,
+# the file named, the lane where it was, no rebase half-done
+wt=$("$lanex" open fixb --repo "$fx" --task "a task")
+commit "$wt" fb "lane fixb's change"
+mkdir -p "$wt/.lanex"
+cat > "$wt/.lanex/check" << CHECK
+#!/usr/bin/env bash
+[ ! -e "$tmp/fixb-ran" ] || exit 0
+touch "$tmp/fixb-ran"
+echo mine > in-the-way
+echo theirs > "$other/in-the-way"
+git -C "$other" pull -q
+git -C "$other" add in-the-way
+git -C "$other" commit -q -m "theirs in-the-way"
+git -C "$other" push -q origin main
+CHECK
+chmod +x "$wt/.lanex/check"
+git -C "$wt" add .lanex/check
+git -C "$wt" commit -q -m "check"
+before=$(git -C "$wt" rev-parse HEAD)
+is 1 "$lanex" merge fixb
+has in-the-way "merge_rebase_refused"
+case $out in *conflicts*) miss "merge_rebase_refused: called a refusal a conflict: $out" ;; esac
+[ "$(git -C "$wt" rev-parse HEAD)" = "$before" ] || miss "merge_rebase_refused: the lane moved"
+git -C "$wt" status | grep -qi "rebase in progress" && miss "merge_rebase_refused: rebase left"
+git -C "$origin" log --oneline main | grep -q "lane fixb's change" && miss "merge_rebase_refused: merged anyway"
+rm "$wt/in-the-way"
+is 0 "$lanex" merge fixb
+is 0 "$lanex" close fixb
+
 finish

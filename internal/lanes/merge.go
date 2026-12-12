@@ -2,6 +2,7 @@ package lanes
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -92,26 +93,56 @@ func fetchOrigin(repo string) error {
 	return nil
 }
 
-// rebaseLane rebases the lane onto base; a conflict is aborted (exit 1), never half-done.
-func rebaseLane(wt, base string) error {
-	old, err := g(wt, "rev-parse", "HEAD")
+// rebaseIn rebases the checkout in dir onto base. Any failure stops the command (exit 1) with git's own words (they
+// name the untracked or changed files in the way) and, for a conflict, the files; the rebase is aborted, never
+// half-done, and a branch left stale is never gone on with.
+func rebaseIn(dir, base string) error {
+	old, err := g(dir, "rev-parse", "HEAD")
 	if err != nil {
-		return exit.New(exit.Failed, "cannot read the lane's HEAD")
+		return exit.New(exit.Failed, "cannot read the HEAD of %s", dir)
 	}
 	old = strings.TrimSpace(old)
-	if _, err := g(wt, "rebase", "-q", base); err == nil {
+	_, err = g(dir, "rebase", "-q", base)
+	if err == nil {
 		return nil
 	}
-	files, _ := g(wt, "diff", "--name-only", "--diff-filter=U")
-	g(wt, "rebase", "--abort")
-	if now, _ := g(wt, "rev-parse", "HEAD"); strings.TrimSpace(now) != old {
-		return exit.New(exit.Failed, "the rebase was aborted but the lane is not at %s: look at %s", old, wt)
+	said := err.Error()
+	var ge *gitx.Error
+	if errors.As(err, &ge) {
+		said = ge.Stderr
 	}
-	files = strings.TrimSpace(files)
-	if files == "" {
-		files = "-"
+	files, _ := g(dir, "diff", "--name-only", "--diff-filter=U")
+	g(dir, "rebase", "--abort")
+	if now, _ := g(dir, "rev-parse", "HEAD"); strings.TrimSpace(now) != old {
+		return exit.New(exit.Failed, "the rebase was aborted but %s is not at %s: look at it", dir, old)
 	}
-	return exit.New(exit.Refused, "the rebase onto %s conflicts, nothing changed; in:\n%s", base, files)
+	if files = strings.TrimSpace(files); files != "" {
+		return exit.New(exit.Refused, "the rebase onto %s conflicts, nothing changed; in:\n%s", base, files)
+	}
+	return exit.New(exit.Refused, "the rebase onto %s was refused, nothing changed; git said:\n%s", base, strings.TrimSpace(said))
+}
+
+// ffMain fast-forwards the main checkout to target (the lane, or origin/main). When it cannot (a commit landed on
+// main while the lane was checked, or origin moved) and hasOrigin: fetch; when target is contained in origin/main,
+// fast-forward to origin/main, or replay main's own commits onto it (rebaseIn: a refusal stops, loudly); else exit 3.
+// Called with the merge lock still held.
+func ffMain(repo, target string, hasOrigin bool) error {
+	if _, err := g(repo, "merge", "-q", "--ff-only", target); err == nil {
+		return nil
+	}
+	if hasOrigin {
+		if _, err := gnet(repo, "fetch", "-q", "origin"); err != nil {
+			return exit.New(exit.Failed, "git fetch failed")
+		}
+		if _, err := g(repo, "merge-base", "--is-ancestor", target, "origin/main"); err == nil {
+			if _, err := g(repo, "merge", "-q", "--ff-only", "origin/main"); err == nil {
+				return nil
+			}
+			fmt.Fprintf(os.Stderr, "lanex: main in %s holds commits of its own; replaying them onto origin/main\n", repo)
+			return rebaseIn(repo, "origin/main")
+		}
+	}
+	return exit.New(exit.Failed, "the main checkout could not fast-forward to %s", target)
 }
 
 // runCheck runs the lane's .lanex/check (when it is executable), its output on stderr; since, when not empty, is
@@ -183,13 +214,13 @@ func MergeCmd(args []string, stdout io.Writer) error {
 	}
 	since := ""
 	for tries := 1; ; tries++ {
-		if err := rebaseLane(wt, base); err != nil {
+		if err := rebaseIn(wt, base); err != nil {
 			return err
 		}
 		if _, err := g(repo, "merge-base", "--is-ancestor", "refs/heads/"+lane, base); err == nil {
 			if hasOrigin {
-				if _, err := g(repo, "merge", "-q", "--ff-only", "origin/main"); err != nil {
-					return exit.New(exit.Failed, "the main checkout could not fast-forward to origin/main")
+				if err := ffMain(repo, "origin/main", true); err != nil {
+					return err
 				}
 			}
 			fmt.Fprintf(os.Stderr, "lanex: nothing to merge, %s is on %s; the main checkout is at it\n", lane, base)
@@ -221,8 +252,9 @@ func MergeCmd(args []string, stdout io.Writer) error {
 		}
 		fmt.Fprintf(os.Stderr, "lanex: main moved during the check (a push that bypassed the lock); rebasing %s and checking again (retry %d of 2)\n", lane, tries)
 	}
-	if _, err := g(repo, "merge", "-q", "--ff-only", "refs/heads/"+lane); err != nil {
-		return exit.New(exit.Failed, "the main checkout could not fast-forward to %s", lane)
+	// still under the lock (the deferred release): the main checkout is brought up before it is let go
+	if err := ffMain(repo, "refs/heads/"+lane, hasOrigin); err != nil {
+		return err
 	}
 	pushed := ""
 	if hasOrigin {
@@ -282,19 +314,14 @@ func PushCmd(args []string, stdout io.Writer) error {
 			return exit.New(exit.Failed, "git fetch failed")
 		}
 		if _, err := g(repo, "merge-base", "--is-ancestor", "main", "origin/main"); err == nil {
-			if _, err := g(repo, "merge", "-q", "--ff-only", "origin/main"); err != nil {
-				return exit.New(exit.Failed, "the main checkout could not fast-forward to origin/main")
+			if err := ffMain(repo, "origin/main", true); err != nil {
+				return err
 			}
 			fmt.Fprintln(os.Stderr, "lanex: nothing to push, main is at origin/main")
 			return nil
 		}
-		if _, err := g(repo, "rebase", "-q", "origin/main"); err != nil {
-			files, _ := g(repo, "diff", "--name-only", "--diff-filter=U")
-			g(repo, "rebase", "--abort")
-			if files = strings.TrimSpace(files); files == "" {
-				files = "-"
-			}
-			return exit.New(exit.Refused, "the rebase onto origin/main conflicts, nothing changed; in:\n%s", files)
+		if err := rebaseIn(repo, "origin/main"); err != nil {
+			return err
 		}
 		c, _ := g(repo, "rev-list", "--count", "origin/main..main")
 		n = strings.TrimSpace(c)

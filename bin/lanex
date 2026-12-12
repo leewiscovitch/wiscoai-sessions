@@ -16,7 +16,9 @@
 #                              it to main, fast-forward the main checkout; refused when either side is dirty. Under the
 #                              merge lock (waits for another merge or push of the repo on this host; --no-wait: exit 1);
 #                              a push refused because main moved meanwhile is rebased, checked again (LANEX_CHECK_SINCE=
-#                              the origin/main checked before) and pushed, at most twice
+#                              the origin/main checked before) and pushed, at most twice. The lock is held until the
+#                              main checkout is fast-forwarded too (when it cannot: fetch, origin/main, or main's own
+#                              commits replayed on it). A rebase that fails for any reason stops with exit 1
 #   lanex push [main|HEAD] [--no-wait]  in a main checkout on main: a direct commit (a doc, a log entry) under the
 #                              merge lock: pull --rebase and push; no check; refused when the checkout is dirty
 #   lanex close [<lane>]       remove the worktree, the branch and the lane; refused, each reason named, while it
@@ -37,7 +39,8 @@
 #   not given another lane's claims; the board shows every lane and every claim in one place, so nobody has to ask;
 #   a lane reaches main only rebased, checked and fast-forward (a conflict is aborted, never half-done), so main
 #   stays working for every host that follows it; merges and pushes of a repo queue on one lock, so a long check is
-#   not lost to a push that lands meanwhile; a lane is closed only when nothing in it would be lost.
+#   not lost to a push that lands meanwhile, and held until the main checkout is up to date; a failed rebase stops
+#   the command, naming the files, so no one goes on with a stale branch; a lane is closed only when nothing in it would be lost.
 set -u
 
 home=${LANEX_HOME:-$HOME/.local/state/lanex}
@@ -430,16 +433,40 @@ no_wait_arg() {
   done
 }
 
-# rebase_lane <wt> <base>: rebases the lane onto base; a conflict is aborted (exit 1), never half-done
-rebase_lane() {
-  local old files
-  old=$(git -C "$1" rev-parse HEAD) || die 3 "cannot read the lane's HEAD"
-  git -C "$1" rebase -q "$2" > /dev/null 2>&1 && return 0
+# rebase_in <dir> <base>: rebases the checkout in dir onto base. Any failure stops the command (exit 1) with git's own
+# words (it names the untracked or changed files in the way) and, for a conflict, the files; the rebase is aborted,
+# never half-done, and a branch left stale is never gone on with
+rebase_in() {
+  local old files err
+  old=$(git -C "$1" rev-parse HEAD) || die 3 "cannot read the HEAD of $1"
+  err=$(git -C "$1" rebase -q "$2" 2>&1) && return 0
   files=$(git -C "$1" diff --name-only --diff-filter=U)
   git -C "$1" rebase --abort > /dev/null 2>&1
-  [ "$(git -C "$1" rev-parse HEAD)" = "$old" ] || die 3 "the rebase was aborted but the lane is not at $old: look at $1"
-  printf 'lanex: the rebase onto %s conflicts, nothing changed; in:\n%s\n' "$2" "${files:--}" >&2
+  [ "$(git -C "$1" rev-parse HEAD)" = "$old" ] || die 3 "the rebase was aborted but $1 is not at $old: look at it"
+  if [ -n "$files" ]; then
+    printf 'lanex: the rebase onto %s conflicts, nothing changed; in:\n%s\n' "$2" "$files" >&2
+  else
+    printf 'lanex: the rebase onto %s was refused, nothing changed; git said:\n%s\n' "$2" "$err" >&2
+  fi
   exit 1
+}
+
+# ff_main <repo> <target> <has_origin>: fast-forwards the main checkout to target (the lane, or origin/main). When it
+# cannot (a commit landed on main while the lane was checked, or origin moved), and has_origin: fetch; when target is
+# contained in origin/main, fast-forward to origin/main, or replay main's own commits onto it (rebase_in: a refusal
+# stops, loudly); else exit 3. Called with the merge lock still held
+ff_main() {
+  git -C "$1" merge -q --ff-only "$2" > /dev/null 2>&1 && return 0
+  if [ -n "$3" ]; then
+    git -C "$1" fetch -q origin {lock_fd}>&- >&2 || die 3 "git fetch failed"
+    if git -C "$1" merge-base --is-ancestor "$2" origin/main; then
+      git -C "$1" merge -q --ff-only origin/main > /dev/null 2>&1 && return 0
+      echo "lanex: main in $1 holds commits of its own; replaying them onto origin/main" >&2
+      rebase_in "$1" origin/main
+      return 0
+    fi
+  fi
+  die 3 "the main checkout could not fast-forward to $2"
 }
 
 # fetch_origin <repo>: fetches origin; main must not hold commits origin lacks (a rebase onto origin/main would
@@ -473,10 +500,9 @@ cmd_merge() {
     fetch_origin "$repo"
   fi
   while :; do
-    rebase_lane "$wt" "$base"
+    rebase_in "$wt" "$base"
     if git -C "$repo" merge-base --is-ancestor "refs/heads/$lane" "$base"; then
-      [ -z "$has_origin" ] || git -C "$repo" merge -q --ff-only origin/main >&2 ||
-        die 3 "the main checkout could not fast-forward to origin/main"
+      [ -z "$has_origin" ] || ff_main "$repo" origin/main "$has_origin"
       echo "lanex: nothing to merge, $lane is on $base; the main checkout is at it" >&2
       exit 0
     fi
@@ -496,7 +522,8 @@ cmd_merge() {
       { echo "lanex: the push of $lane to main was refused (main moved?); run lanex merge again" >&2; exit 1; }
     echo "lanex: main moved during the check (a push that bypassed the lock); rebasing $lane and checking again (retry $tries of 2)" >&2
   done
-  git -C "$repo" merge -q --ff-only "refs/heads/$lane" >&2 || die 3 "the main checkout could not fast-forward to $lane"
+  # still under the lock: the main checkout is brought up before it is let go
+  ff_main "$repo" "refs/heads/$lane" "$has_origin"
   echo "lanex: $lane merged into main${has_origin:+ and pushed}; once the lane is done: cd $repo && lanex close $lane"
 }
 
@@ -523,16 +550,11 @@ cmd_push() {
   while :; do
     git -C "$repo" fetch -q origin {lock_fd}>&- >&2 || die 3 "git fetch failed"
     if git -C "$repo" merge-base --is-ancestor main origin/main; then
-      git -C "$repo" merge -q --ff-only origin/main >&2 || die 3 "the main checkout could not fast-forward to origin/main"
+      ff_main "$repo" origin/main 1
       echo "lanex: nothing to push, main is at origin/main" >&2
       exit 0
     fi
-    if ! git -C "$repo" rebase -q origin/main > /dev/null 2>&1; then
-      files=$(git -C "$repo" diff --name-only --diff-filter=U)
-      git -C "$repo" rebase --abort > /dev/null 2>&1
-      printf 'lanex: the rebase onto origin/main conflicts, nothing changed; in:\n%s\n' "${files:--}" >&2
-      exit 1
-    fi
+    rebase_in "$repo" origin/main
     n=$(git -C "$repo" rev-list --count origin/main..main)
     git -C "$repo" push -q origin main:main {lock_fd}>&- >&2 && break
     tries=$((tries + 1))

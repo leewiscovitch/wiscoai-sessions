@@ -156,7 +156,8 @@ fast-forwards the main checkout. Writes nothing on the board. Every message is o
 
 **The merge lock.** After the lane's own checks (its branch, clean) and before anything else, `merge` takes the
 repo's merge lock: an exclusive `flock` on `<git dir of the main checkout>/lanex-merge.lock`, held through the
-fetch, the rebase, the check, the push and the fast-forward, and let go at exit. `lanex push` takes the same lock,
+fetch, the rebase, the check, the push and the fast-forward of the main checkout, and let go at exit (never
+before the main checkout is up to date). `lanex push` takes the same lock,
 so per repo and host one merge or push to `main` runs at a time and the others queue. The file holds `pid=`,
 `lane=`, `cmd=` (`merge` or `push`) and `since=` (UTC) of its holder, and is emptied when it lets go. A second
 caller waits (checking each second) and says so once; with `--no-wait` it refuses at once instead. A holder whose
@@ -171,6 +172,15 @@ retries. `LANEX_CHECK_SINCE` is a hint: a project's check may run only what the 
 ignores it simply runs again. The first check runs with it unset. A refusal while `origin/main` did not move is not
 retried.
 
+**The fast-forward.** After the push the main checkout is fast-forwarded to the lane. When it cannot (a commit was
+made on `main` meanwhile, which no lock guards, or `origin/main` moved), `merge` fetches; when the lane is
+contained in `origin/main` it fast-forwards to `origin/main`, or, when `main` holds commits of its own, replays them
+onto `origin/main` (`lanex: main in <repo> holds commits of its own; replaying them onto origin/main`; they stay
+unpushed for `lanex push`). Not contained: exit 3.
+
+**A failed rebase** (here and in `push`) never goes on: it is aborted, the command exits 1 and git's own words
+(naming an untracked or changed file in the way) are printed; a conflict names its files as before.
+
 | Case | Exit | Prints |
 |---|---|---|
 | merged | 0 | `lanex: <lane> merged into main and pushed; once the lane is done: cd <repo> && lanex close <lane>` (without ` and pushed` when there is no `origin`) |
@@ -181,6 +191,7 @@ retried.
 | the main checkout is dirty | 1 | `lanex: the main checkout <repo> is dirty:` and its files |
 | `main` has commits `origin` lacks | 1 | `lanex: main in <repo> has unpushed commits; push or drop them first` |
 | the rebase conflicts | 1 | `lanex: the rebase onto <base> conflicts, nothing changed; in:` and the files; the rebase is aborted |
+| the rebase is refused without a conflict (an untracked file in the way, any other failure) | 1 | `lanex: the rebase onto <base> was refused, nothing changed; git said:` and git's message, which names the files |
 | the check fails | 1 | `lanex: .lanex/check failed, nothing merged` |
 | waiting for the lock | - | `lanex: waiting for <holder>` once, then goes on when it is free; `<holder>` is `the merge of <lane> (since HH:MM <zone>)`, `the push of main (since ...)` or `another merge or push` (an empty file); the time in `LANEX_DISPLAY_TZ` (America/New_York when unset) |
 | the lock is held, `--no-wait` | 1 | `lanex: busy: <holder> holds the merge lock; nothing done (--no-wait)` |
@@ -209,6 +220,7 @@ board. Every message is on stderr.
 | no `origin` | 1 | `lanex: <repo> has no origin; nothing to push` |
 | the lock is held, `--no-wait` | 1 | `lanex: busy: <holder> holds the merge lock; nothing done (--no-wait)` |
 | the rebase conflicts | 1 | `lanex: the rebase onto origin/main conflicts, nothing changed; in:` and the files; aborted, the commit kept |
+| the rebase is refused without a conflict | 1 | `lanex: the rebase onto origin/main was refused, nothing changed; git said:` and git's message |
 | the push is refused 3 times | 1 | `lanex: the push of main was refused (main moved?); run lanex push again` |
 | an argument other than `main`, `HEAD`, `--no-wait` | 2 | `lanex: usage: lanex push [main|HEAD] [--no-wait] (main only, from its main checkout)`; another option: `lanex: unknown option <x>` |
 | git failed | 3 | `lanex: git fetch failed`, `lanex: the main checkout could not fast-forward to origin/main`, the lock file's |
