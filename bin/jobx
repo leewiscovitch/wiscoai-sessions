@@ -1,0 +1,1570 @@
+#!/usr/bin/env python3
+"""jobx: a plan's task, a chain or a script from a repo run as Slurm jobs, with the owner's yes as a held job
+released. It only starts things and carries exit codes: `lanex-chain` stays the gate (its checks, fingerprints and
+verdicts), `lanex` stays the truth for claims.
+
+  jobx submit <plan> <task> [--lane <lane>] [--repo <repo>] [--after <job>]   one task: a claude job (and a
+                                 script job per Allowed:); --after: it starts once <job> passed (afterok)
+  jobx submit --chain <plan> [<chain>] [--lane ..] [--repo ..]  every task of the lane's chain, joined by afterok
+  jobx submit --script <file> [args ...] [--lane ..] [--repo ..] [--after <job>]  a script of the repo, as it is
+                                 on main; held, unless the owner's standing yes names it (file, sha256, args)
+  jobx queue [--needs-owner]     the queue in plain words; --needs-owner (or --needs-lee): the held jobs only,
+                                 one line each
+  jobx show <job>                the task, its rights, its checks, its output so far, its cost
+  jobx run <key>                 what the batch script calls, inside the job (never by hand)
+  jobx approve <job>|<chain> --words "<the owner's words>" [--lane ..]   the words in the comment, the hold lifted
+  jobx answer <job> --words "<the owner's words>" [--accept]      after a stop: the task's job anew (or passed)
+  jobx cancel <job>|<chain> --words "<the owner's words>" [--lane ..]    scancel (and lanex-chain cancel)
+  jobx history [--day]           what ran (sacct): as what, how long, its verdict, its cost; a week, or today
+
+Every command that changes something prints the Slurm command it ran ("$ sbatch ..."), so the real one is learnt
+beside it.
+
+What it carries and why (the design's "Rights" and "What `jobx run` does, in order"):
+- The rules are fixed at submit, outside the run: from the plan as it is on origin/main, into files in the rules
+  folder written as root's (by sudo): <key>.json (the claude settings: the allow list), <key>.job.json (what the
+  job is: kind, lane, task, model, mode, needs, command, why it is held, the chain's fingerprint) and <key>.sh (the
+  batch script; a resubmit is built from it). The run reads them and cannot change them; `approve` and `answer`
+  read the hold and the fingerprint from them, never from the index (the user's).
+- `run` runs only its own job's key (Slurm's `Command=` for SLURM_JOB_ID names the key's script), passes
+  `--setting-sources user` (a worktree's .claude/settings*.json never widens a job), and on Slurm's SIGTERM releases
+  its claims, stops a begun segment and books a killed run at its budget. A `Not before:` (begin's 4) defers it.
+- A `Run:` line is normalised before it is checked: a wrapper as its first word (bash, env, python3, ssh, timeout,
+  sudo, jobx, lanex-chain ...), a wildcard as the command, or a tool other than Edit/Write/Read of `./` is refused.
+- A chain is submitted only when the lane's worktree holds main's plan (its jobs' rules come from main, its
+  fingerprint from the worktree).
+- Profiles: a model in `fixed_models` runs `dontAsk` with the base list and the task's `Run:` lines; any other runs
+  `auto` (the classifier, told what the project is by the machine's managed settings) with only the `Run:` lines. A
+  `Run:` line that overlaps the deny list is refused (a narrow allow rule wins over the classifier).
+- An irreversible command (an `Allowed:` line) never runs inside a claude job: it is a script job of its own after
+  the task's claude job, its command word for word. The task's gate opens in its first job (`lanex-chain begin`)
+  and closes in its last (`lanex-chain end`).
+- Held: an `Ask:` task, every job of a chain that is not approved, an `Allowed:` job outside an approved chain,
+  every `--script` job but one the owner's standing yes names: an entry of `standing_scripts` (root's settings)
+  with the same file, the sha256 of its text on main and the same arguments. Such a job carries the owner's words
+  in its comment, is checked against the settings again when it starts (an entry withdrawn since: not run, a stop),
+  runs only when the lane's tree is main's own (the hash pins the script, not the files it runs)
+  and its result goes to the hooks (`done ...`), since nobody saw it before it ran. The hold is the
+  administrator's (`scontrol hold` as the Slurm user, through sudo), so a plain `scontrol release` by the job's user
+  does not lift it.
+- A job is never run again by itself (`--no-requeue`). Only a held claim before anything began puts it back: the
+  same key submitted anew with `--begin=now+<retry>minutes`, the jobs that waited on it pointed at the new one, and
+  this one ends with 75 (so nothing that still waits on it can start).
+- A claude job outside an approved chain has no gate: the last line of the run's last message is its verdict
+  (`verdict: pass` or `verdict: fail`; none is a fail), since a run that did not finish still exits 0.
+- `run` makes the session id before the run and writes it down: a run killed at its limit prints nothing, and is
+  booked in the ledger at its budget, its cost unknown. A job is booked once.
+- The owner's side (approve, answer, cancel, submit) refuses inside a job: SLURM_JOB_ID set, or the process in a
+  Slurm job's cgroup (`/job_<n>/` in /proc/self/cgroup; unsetting a variable does not leave it). A fence, not a
+  lock: jobs run as the user who may approve (the design's "What this is and is not").
+- `approve` of a chain checks the chain's fingerprint (`lanex-chain show`) against the one seen at submit: the
+  owner approves what was submitted, so a plan changed since is refused and nothing is released. In an approved
+  chain an `Ask:` task is not held: its gate (`lanex-chain begin`, exit 5) stops it and records the stop that
+  `lanex-chain answer` needs; `jobx answer` then puts the job on the queue anew.
+- The day's cap (`day_cap_usd`, the ledger's `booked` for the UTC day): past it `submit` holds new claude jobs and
+  `run` of a claude job defers it to the next UTC day; script jobs go on. A usage limit in a run's result is a stop
+  (the reset's time in the note and in the stop); later claude jobs defer themselves to the reset (unknown: an
+  hour). Both only move the job's start: nothing is run again by itself.
+- Hooks: each executable file in `hooks_dir` gets one line on its input when a job is held (`held <job> ...`),
+  when a run ends as anything but a pass (`stop <job> ...`), when a chain is done (`chain-end <job> ...`) and when
+  a standing-yes script passed (`done <job> ...`).
+
+Settings: /etc/jobx/jobx.json ($JOBX_CONF): repos_dir (the clones; a lane's worktree is <repo>-<lane> beside its
+clone), default_repo, state_dir (<job>/result.json, out/<job>.out, jobs/<job>.json, ledger, limit), rules_dir (and the batch scripts),
+partition, account, mem_mb, margin_minutes (Slurm's --time is the task's Limit: and this), max_turns, budget_usd
+(per model), fixed_models, model_licences, session_licence, owner_licence (the older name lee_licence is read
+too), base_allow, deny, sudo (the prefix, a
+list), rules_owner and rules_group (root), slurm_user, retry_minutes, seconds_per_minute (60; the tests' seam for a
+limit's length), day_cap_usd (none: no cap), hooks_dir, cgroup_file (/proc/self/cgroup; the tests' seam), limit_retry_minutes,
+standing_scripts (the owner's standing yes: a list of {file, sha256, args, words}; none: every script is held).
+
+Exit codes: 0 done; 1 refused (inside or outside a job, a plan not on main, a dirty worktree, a script changed, a
+deny-list Run: line, a miss); 2 usage, an unknown task, a task without Model: or Limit:; 3 its own state failed;
+75 put back (a claim was held, the day's cap, a usage limit); `run` otherwise exits with the gate's code. Standard library only; every outside
+command runs under a time limit."""
+import datetime
+import fnmatch
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import uuid
+import zoneinfo
+
+DEFAULT_CONF = "/etc/jobx/jobx.json"
+PUT_BACK = 75
+CMD_TIMEOUT = 120
+EXPORT = ("PATH", "HOME", "USER", "LOGNAME", "LANG")   # what a job takes from its submitter's environment
+USAGE_LIMIT = re.compile(r"usage limit|hit your limit|limit reached|limit will reset", re.I)
+WALL = ("You run as a job on a queue: nobody can be asked and nobody can approve anything. If you cannot finish "
+        "the task, do not ask a question and do not look for another way: run `lanex-chain stop \"<your question, "
+        "one line>\"` and end.")
+
+
+class Refused(Exception):
+    def __init__(self, code, text):
+        super().__init__(text)
+        self.code = code
+
+
+def say(text):
+    print("jobx: " + text, file=sys.stderr)
+
+
+def conf():
+    c = json.loads(pathlib.Path(os.environ.get("JOBX_CONF", DEFAULT_CONF)).read_text())
+    c.setdefault("seconds_per_minute", 60)
+    c.setdefault("retry_minutes", 10)
+    c.setdefault("margin_minutes", 5)
+    c.setdefault("rules_owner", "root")
+    c.setdefault("rules_group", "root")
+    c.setdefault("day_cap_usd", None)
+    c.setdefault("hooks_dir", "/etc/jobx/hooks")
+    c.setdefault("cgroup_file", "/proc/self/cgroup")
+    c.setdefault("limit_retry_minutes", 60)
+    c.setdefault("standing_scripts", [])
+    c.setdefault("display_tz", "America/New_York")
+    return c
+
+
+def standing_yes(c, path, sha, args):
+    """The owner's words when a standing yes names this script exactly (file, sha256 of its text, arguments)."""
+    for e in c.get("standing_scripts") or []:
+        if (isinstance(e, dict) and e.get("file") == path and e.get("sha256") == sha
+                and list(e.get("args") or []) == list(args) and e.get("words")):
+            return str(e["words"])
+    return None
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.UTC)
+
+
+def local_stamp(t):
+    """A UTC time as Slurm's --begin reads it: the machine's local time, to the second."""
+    return t.astimezone().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def shown(c, naive):
+    """A time sacct printed (the machine's zone, no offset) as the display zone's, to the minute: what a person reads.
+    Only displays use it; the ledger, the index and the hold times stay UTC or the machine's."""
+    try:
+        t = datetime.datetime.fromisoformat(naive).astimezone(zoneinfo.ZoneInfo(c["display_tz"]))
+    except (ValueError, zoneinfo.ZoneInfoNotFoundError):
+        return naive[:16]
+    return t.strftime("%Y-%m-%dT%H:%M")
+
+
+def hook(c, line):
+    """One line to each executable file of the hooks folder (held, stop, chain end); a failing hook is said only."""
+    d = pathlib.Path(c["hooks_dir"])
+    if not d.is_dir():
+        return
+    for f in sorted(d.iterdir()):
+        if not (f.is_file() and os.access(f, os.X_OK)):
+            continue
+        try:
+            r = subprocess.run([str(f)], input=line.replace("\n", " ") + "\n", capture_output=True, text=True,
+                               timeout=30)
+            if r.returncode != 0:
+                say(f"hook {f.name}: exit {r.returncode} {r.stderr.strip()}")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            say(f"hook {f.name}: {e}")
+
+
+# -- the ledger and the day's cap ----------------------------------------------------------------------------
+def ledger_lines(c):
+    try:
+        text = (pathlib.Path(c["state_dir"]) / "ledger").read_text()
+    except OSError:
+        return []
+    out = []
+    for line in text.splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def spent_today(c):
+    """The day's booked dollars (UTC day), each job once."""
+    day, seen, total = utcnow().strftime("%Y-%m-%d"), set(), 0.0
+    for e in ledger_lines(c):
+        if e.get("day") != day or e.get("job") in seen:
+            continue
+        seen.add(e.get("job"))
+        total += float(e.get("booked") or 0)
+    return total
+
+
+def over_cap(c):
+    """None under the cap (or no cap), else the reason, for a comment."""
+    cap = c.get("day_cap_usd")
+    if cap is None:
+        return None
+    spent = spent_today(c)
+    if spent < cap:
+        return None
+    return f"the day's cap: ${spent:.2f} of ${cap} booked today (UTC)"
+
+
+def limit_until(c):
+    """The usage limit's reset as a UTC time while it is ahead, else None."""
+    try:
+        d = json.loads((pathlib.Path(c["state_dir"]) / "limit").read_text())
+        t = datetime.datetime.fromisoformat(d["until"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return t if t > utcnow() else None
+
+
+def run(cmd, cwd=None, timeout=CMD_TIMEOUT, show=False, **kw):
+    """An outside command under a time limit; show=True prints it first (the Slurm line beside jobx's)."""
+    if show:
+        print("  $ " + shlex.join(cmd))
+    try:
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL, **kw)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {timeout} s")
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not found")
+
+
+# -- the plan ------------------------------------------------------------------------------------------------
+HEADING = re.compile(r"^(#+)\s")
+TASK = re.compile(r"^(#+)\s+Task\s+(\d+):\s*(.*)$")
+LIMIT = re.compile(r"^(\d+)([smh])$")
+
+
+def tasks_of(text):
+    """{n: {title, text, lines}} from a plan: a task runs from its heading to the next heading of its level or
+    higher, or a `Chain:` line; lines inside fenced blocks are text, never a heading or a field."""
+    out, cur, level, fence = {}, None, 0, False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        if not fence:
+            m = TASK.match(line)
+            h = HEADING.match(line)
+            if m:
+                cur, level = m.group(2), len(m.group(1))
+                out[cur] = {"title": m.group(3).strip(), "text": [line], "lines": []}
+                continue
+            if cur and ((h and len(h.group(1)) <= level) or line.startswith("Chain:")):
+                cur = None
+        if cur:
+            out[cur]["text"].append(line)
+            if not fence:
+                out[cur]["lines"].append(line)
+    for t in out.values():
+        t["text"] = "\n".join(t["text"]).rstrip() + "\n"
+        fields = {"Run": [], "Allowed": [], "Ask": [], "checks": []}
+        for line in t["lines"]:
+            for part in line.split(" · "):
+                key, sep, value = part.partition(":")
+                key, value = key.strip(), value.strip()
+                if not sep:
+                    continue
+                if key in ("Model", "Limit", "Needs"):
+                    fields[key] = value
+                elif key in ("Run", "Allowed", "Ask"):
+                    fields[key].append(value)
+                elif key in ("Start", "Expect", "Not before") or key.startswith("Judge") or key.startswith(
+                        "Expect "):
+                    fields["checks"].append(line.strip())
+                    break
+        t.update(fields)
+        del t["lines"]
+    return out
+
+
+def unquote(value):
+    """`a command` -> a command (a Run:/Allowed: line in backticks or bare)."""
+    v = value.strip()
+    if len(v) >= 2 and v[0] == "`" and v[-1] == "`":
+        return v[1:-1]
+    m = re.match(r"^`([^`]*)`", v)
+    return m.group(1) if m else v
+
+
+def minutes(limit):
+    m = LIMIT.match(limit or "")
+    if not m:
+        return None
+    n, unit = int(m.group(1)), m.group(2)
+    return {"s": max(1, -(-n // 60)), "m": n, "h": n * 60}[unit]
+
+
+def needs_of(value):
+    """Needs: -> [{"thing": x} | {"pool": p} | {"licence": "owner"}]; reasons in brackets dropped. "owner" (or "lee",
+    the older word) is the owner's hands: the owner's licence."""
+    out = []
+    if not value:
+        return out
+    clean = re.sub(r"\([^)]*\)", "", value)
+    for item in clean.split(","):
+        item = item.strip()
+        if not item or item == "nothing":
+            continue
+        if item.startswith("any "):
+            out.append({"pool": item[4:].strip()})
+        elif item in ("owner", "lee"):
+            out.append({"licence": "owner"})
+        else:
+            out.append({"thing": item.split()[0]})
+    return out
+
+
+def bash_rule(pattern):
+    return pattern if re.match(r"^[A-Z][A-Za-z]*\(", pattern) else f"Bash({pattern})"
+
+
+# A Run: line's first word that runs whatever follows it: refused in both profiles (dontAsk would run anything after
+# it, and in auto an allow rule wins over the classifier and its hard_deny sentences)
+WRAPPERS = {"bash", "sh", "dash", "zsh", "ksh", "fish", "env", "xargs", "python", "python3", "perl", "ruby", "node",
+            "ssh", "scp", "timeout", "nohup", "command", "exec", "eval", "nice", "ionice", "stdbuf", "setsid", "su",
+            "sudo", "doas", "jobx", "lanex-chain", "scontrol", "sbatch", "scancel", "srun", "salloc", "sacctmgr",
+            "systemd-run", "at", "batch", "crontab", "busybox", "find", "watch", "script", "flock", "chroot"}
+FILE_TOOLS = ("Edit", "Write", "Read")
+
+
+def run_line_refused(rule, deny):
+    """Why a Run: rule may not be allowed, or None. The pattern is normalised first (the legacy `:*`, the
+    first word's directory, `VAR=` prefixes, spaces); a wrapper or a wildcard as the first word is refused; a
+    tool other than Bash only as Edit/Write/Read of the worktree (`./...`); then the deny list, either way round."""
+    m = re.match(r"^([A-Za-z]+)\((.*)\)$", rule.strip())
+    tool, pattern = (m.group(1), m.group(2)) if m else ("Bash", rule)
+    if tool != "Bash":
+        if tool in FILE_TOOLS and pattern.startswith("./") and ".." not in pattern:
+            return None
+        return f"{rule}: a tool other than Bash only as Edit, Write or Read of the worktree (./...)"
+    pat = pattern.strip()
+    if pat.endswith(":*"):
+        pat = pat[:-2] + " *"
+    words = pat.split()
+    while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+        words.pop(0)
+    if not words:
+        return f"{rule}: no command"
+    first = os.path.basename(words[0])
+    if any(ch in first for ch in "*?["):
+        return f"{rule}: a wildcard as the command"
+    if first in WRAPPERS:
+        return f"{rule}: {first} runs whatever follows it"
+    norm = " ".join([first] + words[1:])
+    for d in deny:
+        if overlaps(f"Bash({norm})", d):
+            return f"{rule} overlaps the deny list's {d}"
+    return None
+
+
+def overlaps(rule, deny):
+    """A Run: rule overlaps a deny rule when either pattern matches the other (Bash(x *) vs Bash(*))."""
+    def inner(r):
+        m = re.match(r"^([A-Za-z]+)\((.*)\)$", r)
+        return (m.group(1), m.group(2)) if m else ("Bash", r)
+    (t1, a), (t2, b) = inner(rule), inner(deny)
+    return t1 == t2 and (fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(b, a))
+
+
+# -- places --------------------------------------------------------------------------------------------------
+def lane_of(opts):
+    lane = opts.get("lane") or os.environ.get("LANEX_LANE", "")
+    if not re.match(r"^[a-z0-9][a-z0-9-]*$", lane):
+        raise Refused(2, "which lane? --lane <lane> or $LANEX_LANE")
+    return lane
+
+
+def clone_of(c, opts):
+    repo = opts.get("repo") or c["default_repo"]
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", repo):
+        raise Refused(2, f"bad repo name '{repo}'")
+    return repo, pathlib.Path(c["repos_dir"]) / repo
+
+
+def fetch(clone):
+    r = run(["git", "fetch", "-q", "origin"], cwd=clone)
+    if r.returncode != 0:
+        raise Refused(1, f"git fetch in {clone} failed: {r.stderr.strip()}")
+
+
+def on_main(clone, path):
+    r = run(["git", "show", f"origin/main:{path}"], cwd=clone)
+    if r.returncode != 0:
+        raise Refused(1, f"{path} is not on main")
+    return r.stdout
+
+
+def repo_path(path):
+    p = pathlib.PurePosixPath(path)
+    if p.is_absolute() or ".." in p.parts or not p.parts:
+        raise Refused(1, f"{path} is not a file of the repo")
+    return str(p)
+
+
+# -- submit --------------------------------------------------------------------------------------------------
+def inside_job(c=None):
+    """SLURM_JOB_ID set, or this process in a Slurm job's cgroup (a variable is unset in a word; the cgroup stays)."""
+    if os.environ.get("SLURM_JOB_ID"):
+        return True
+    # the process's own cgroup always (a settings file of the caller's cannot point it away), and the settings'
+    # file besides (the tests' seam); an unreadable /proc is a refusal
+    files = ["/proc/self/cgroup"] + ([c["cgroup_file"]] if c and c.get("cgroup_file") else [])
+    for i, f in enumerate(files):
+        try:
+            text = pathlib.Path(f).read_text()
+        except OSError:
+            if i == 0:
+                return True
+            continue
+        if re.search(r"/job_\d+(/|$)", text, re.M):
+            return True
+    return False
+
+
+def refuse_inside(c, what):
+    if inside_job(c):
+        raise Refused(1, f"{what} refuses inside a job (SLURM_JOB_ID, or a Slurm job's cgroup): only the owner's "
+                         "side starts or releases jobs")
+
+
+def put_root(c, name, data):
+    """A file of the rules folder, root's, written through sudo (the run reads it, cannot change it)."""
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".tmp") as f:
+        if isinstance(data, str):
+            f.write(data)
+        else:
+            json.dump(data, f, indent=2)
+        tmp = f.name
+    os.chmod(tmp, 0o644)
+    dest = pathlib.Path(c["rules_dir"]) / name
+    r = run([*c["sudo"], "install", "-o", c["rules_owner"], "-g", c["rules_group"], "-m", "0644", tmp, str(dest)])
+    os.unlink(tmp)
+    if r.returncode != 0:
+        raise Refused(3, f"cannot write {dest}: {r.stderr.strip()}")
+
+
+def new_key(lane):
+    return f"{lane}-{utcnow():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
+
+
+def write_index(c, jid, data):
+    index = pathlib.Path(c["state_dir"]) / "jobs"
+    index.mkdir(parents=True, exist_ok=True)
+    (index / f"{jid}.json").write_text(json.dumps(data))
+
+
+def sbatch(c, script, extra, held=False, comment=""):
+    """sbatch of a batch script; the hold and the comment on sbatch's own line (a resubmit of the script is neither
+    held nor commented by it). Held: the administrator's hold on top. Returns the job id."""
+    cmd = ["sbatch", "--parsable", "--export=" + ",".join(EXPORT), *extra]
+    if held:
+        cmd.append("--hold")
+    if comment:
+        cmd.append("--comment=" + oneline(comment)[:250])
+    r = run([*cmd, str(script)], show=True)
+    jid = r.stdout.strip().split(";")[0]
+    if r.returncode != 0 or not jid.isdigit():
+        raise Refused(3, f"sbatch failed: {r.stderr.strip() or r.stdout.strip()}")
+    if held:
+        h = run([*c["sudo"], "-u", c["slurm_user"], "scontrol", "hold", jid], show=True)
+        if h.returncode != 0:
+            run(["scancel", jid], show=True)
+            raise Refused(3, f"the administrator's hold on job {jid} failed ({h.stderr.strip()}): the job is "
+                             "cancelled, nothing waits held by its user only")
+    return jid
+
+
+def oneline(text):
+    return " ".join(str(text).split())
+
+
+class Submitter:
+    def __init__(self, c, lane, repo, clone, plan=None, fingerprint=None):
+        self.c, self.lane, self.repo, self.clone, self.plan = c, lane, repo, clone, plan
+        self.fingerprint = fingerprint
+        self.state = pathlib.Path(c["state_dir"])
+        self.rules = pathlib.Path(c["rules_dir"])
+        self.ids = []
+
+    def job(self, spec, settings, name, licences, minutes_, after=None, held=False, asks="", hold="", note=""):
+        key = new_key(self.lane)
+        spec = {**spec, "key": key, "lane": self.lane, "repo": self.repo, "hold": hold if held else "",
+                "print": self.fingerprint}
+        put_root(self.c, f"{key}.json", settings)
+        put_root(self.c, f"{key}.job.json", spec)
+        lines = ["#!/bin/bash",
+                 f"#SBATCH --job-name={name}",
+                 f"#SBATCH --partition={self.c['partition']}",
+                 f"#SBATCH --account={self.c['account']}",
+                 f"#SBATCH --time={minutes_}",
+                 f"#SBATCH --mem={self.c['mem_mb']}M",
+                 "#SBATCH --cpus-per-task=1",
+                 "#SBATCH --no-requeue",
+                 f"#SBATCH --output={self.state}/out/%j.out"]
+        if licences:
+            lines.append("#SBATCH --licenses=" + ",".join(f"{x}:1" for x in licences))
+        if after:
+            lines.append(f"#SBATCH --dependency=afterok:{after}")
+        lines += [f"# {spec['kind']} job {key} (jobx)", f"exec jobx run {key}", ""]
+        script = self.rules / f"{key}.sh"            # root's: a job cannot change what a resubmit runs
+        put_root(self.c, f"{key}.sh", "\n".join(lines))
+        jid = sbatch(self.c, script, [], held, asks if held else note)
+        self.ids.append(jid)
+        write_index(self.c, jid, {"job": int(jid), "key": key, "kind": spec["kind"], "model": spec.get("model", ""),
+                                  "lane": self.lane, "name": name, "asks": asks if held else "", "held": held,
+                                  "hold": hold if held else "", "plan": self.plan, "chain": spec.get("chain"),
+                                  "task": spec.get("task"), "print": self.fingerprint,
+                                  "standing": spec.get("standing")})
+        print(f"job {jid}: {name} ({spec['kind']}{' ' + spec['model'] if spec.get('model') else ''})"
+              f"{', held: ' + asks if held else ''}{', ' + note if note and not held else ''}")
+        if held:
+            hook(self.c, f"held {jid} {name}: {asks}")
+        return jid
+
+    def task_jobs(self, n, t, after=None, chain=None, approved=False):
+        """The jobs of one task: its claude job, then a script job per Allowed: line. Returns the last id."""
+        if not t.get("Model"):
+            raise Refused(2, f"Task {n} has no Model: line")
+        mins = minutes(t.get("Limit"))
+        if not mins:
+            raise Refused(2, f"Task {n} has no Limit: line (a number and s, m or h)")
+        model = t["Model"].split()[0]
+        fixed = model in self.c["fixed_models"]
+        runs = [bash_rule(unquote(x)) for x in t["Run"]]
+        for r in runs:
+            why = run_line_refused(r, self.c["deny"])
+            if why:
+                raise Refused(1, f"Task {n}: the Run: line {why}")
+        allow = (list(self.c["base_allow"]) if fixed else []) + runs
+        needs = needs_of(t.get("Needs"))
+        licences = [self.c["session_licence"]]
+        if model in self.c["model_licences"]:
+            licences.append(self.c["model_licences"][model])
+        if any(x.get("licence") == "owner" for x in needs):
+            licences.append(self.c.get("owner_licence", self.c.get("lee_licence")))
+        needs = [x for x in needs if "licence" not in x]
+        allowed = [unquote(x) for x in t["Allowed"]]
+        base = {"plan": self.plan, "task": n, "title": t["title"], "text": t["text"], "checks": t["checks"],
+                "limit": t["Limit"], "chain": chain, "needs": needs}
+        total = mins + self.c["margin_minutes"]
+        ask = "; ".join(t["Ask"])
+        cap = over_cap(self.c)
+        # held, and why: a chain not approved (its approval releases it); an Ask: outside a chain (inside an approved
+        # one the gate stops it, lanex-chain answer needs that stop); past the day's cap
+        if chain is not None and not approved:
+            hold, why = "chain", f"the chain {chain} is not approved"
+        elif ask and chain is None:
+            hold, why = "ask", f"Ask: {ask}"
+        elif cap:
+            hold, why = "cap", cap
+        else:
+            hold, why = "", ""
+        jid = self.job({**base, "kind": "claude", "model": model, "profile": "fixed" if fixed else "judged",
+                        "mode": "dontAsk" if fixed else "auto", "allow": allow, "begin": chain is not None,
+                        "end": chain is not None and not allowed, "after_me": allowed},
+                       {"permissions": {"allow": allow}}, f"{self.lane}:{n}", licences, total, after, bool(hold),
+                       why, hold)
+        for i, cmd in enumerate(allowed):
+            if chain is not None and approved:
+                hold_a, why_a = "", ""
+            elif chain is not None:
+                hold_a, why_a = "chain", f"the chain {chain} is not approved; Allowed: {cmd}"
+            else:
+                hold_a, why_a = "allowed", f"Allowed: {cmd}"
+            jid = self.job({**base, "kind": "script", "command": cmd, "begin": False,
+                            "end": chain is not None and i == len(allowed) - 1},
+                           {"permissions": {"allow": []}}, f"{self.lane}:{n}", [], total, jid, bool(hold_a),
+                           why_a, hold_a)
+        return jid
+
+
+def cmd_submit(c, args):
+    refuse_inside(c, "submit")
+    opts, pos, mode = {}, [], "task"
+    rest = list(args)
+    while rest:
+        a = rest.pop(0)
+        if a in ("--lane", "--repo", "--after") and mode != "script-args":
+            if not rest:
+                raise Refused(2, f"{a} needs a value")
+            opts[a[2:]] = rest.pop(0)
+        elif a == "--chain" and not pos:
+            mode = "chain"
+        elif a == "--script" and not pos:
+            mode = "script"
+        else:
+            pos.append(a)
+    after = opts.get("after")
+    if after is not None:
+        if not re.match(r"^[0-9]+$", after):
+            raise Refused(2, f"--after takes a job id, not '{after}'")
+        if mode == "chain":
+            raise Refused(2, "--after is for one task or a script, not a chain")
+    lane = lane_of(opts)
+    repo, clone = clone_of(c, opts)
+    fetch(clone)
+    if mode == "script":
+        if not pos:
+            raise Refused(2, "usage: jobx submit --script <file> [args ...]")
+        path = repo_path(pos[0])
+        r = run(["git", "show", f"origin/main:{path}"], cwd=clone)
+        if r.returncode != 0:
+            raise Refused(1, f"{path} is not on main")
+        sha = hashlib.sha256(r.stdout.encode()).hexdigest()
+        s = Submitter(c, lane, repo, clone)
+        words = standing_yes(c, path, sha, pos[1:])
+        spec = {"kind": "script", "file": path, "args": pos[1:], "sha256": sha, "begin": False, "end": False,
+                "needs": [], "limit": None, "standing": words}
+        s.job(spec, {"permissions": {"allow": []}}, f"{lane}:script", [], 60 + c["margin_minutes"], after,
+              words is None, "script " + shlex.join(pos), "script", note=f"standing yes: {words}" if words else "")
+        return 0
+    if mode == "chain":
+        if not pos:
+            raise Refused(2, "usage: jobx submit --chain <plan> [<chain>]")
+        plan = repo_path(pos[0])
+        text = on_main(clone, plan)
+        wt = worktree(c, repo, lane, clone)
+        same_plan(wt, plan, text)
+        show = run(["lanex-chain", "show", plan, *pos[1:2]], cwd=wt, show=True)  # show takes no --lane: the plan is read here
+        if show.returncode != 0:
+            raise Refused(1, f"lanex-chain show failed ({show.returncode}): {show.stderr.strip()}; nothing "
+                             "submitted")
+        m = re.match(r"^chain (\S+) of ", show.stdout)
+        name = m.group(1) if m else (pos[1] if len(pos) > 1 else "")
+        fp = re.search(r"fingerprint (\S+)", show.stdout.splitlines()[0] if show.stdout else "")
+        order = re.findall(r"^Task (\d+): ", show.stdout, re.M)
+        if not order:
+            raise Refused(1, "lanex-chain show listed no task; nothing submitted")
+        cur = chain_state(lane, wt)
+        approved = cur is not None and cur["name"] == name and cur["approved"]
+        tasks = tasks_of(text)
+        missing = [n for n in order if n not in tasks]
+        if missing:
+            raise Refused(2, f"Task {', '.join(missing)} not in {plan} on main")
+        for n in order:                       # every task checked before any job is submitted
+            Submitter(c, lane, repo, clone, plan).check(n, tasks[n])
+        s = Submitter(c, lane, repo, clone, plan, fp.group(1) if fp else None)
+        last = None
+        for n in order:
+            last = s.task_jobs(n, tasks[n], last, chain=name, approved=approved)
+        if not approved:
+            print(f"chain {name} is not approved: every job is held")
+        return 0
+    if len(pos) != 2:
+        raise Refused(2, "usage: jobx submit <plan> <task>")
+    plan = repo_path(pos[0])
+    tasks = tasks_of(on_main(clone, plan))
+    if pos[1] not in tasks:
+        raise Refused(2, f"no Task {pos[1]} in {plan} on main")
+    # the gate (lanex-chain begin/end) only for a task of the lane's approved chain: lanex-chain keeps no record
+    # for any other, and its begin refuses one
+    cur = chain_state(lane, clone)
+    if cur and cur["approved"] and cur["plan"] == plan and pos[1] in cur["tasks"]:
+        Submitter(c, lane, repo, clone, plan).task_jobs(pos[1], tasks[pos[1]], after, chain=cur["name"],
+                                                         approved=True)
+    else:
+        Submitter(c, lane, repo, clone, plan).task_jobs(pos[1], tasks[pos[1]], after)
+    return 0
+
+
+def same_plan(wt, plan, main_text):
+    """The jobs' rules come from main, lanex-chain's fingerprint from the lane's worktree: both must be one text."""
+    try:
+        here = (pathlib.Path(wt) / plan).read_text()
+    except OSError:
+        here = None
+    if here != main_text:
+        raise Refused(1, f"{plan} in the lane's worktree is not the one on main: the jobs' rules and the chain's "
+                         "fingerprint would come from two texts. Bring the lane to main first; nothing done")
+
+
+def chain_state(lane, cwd):
+    """The lane's chain from `lanex-chain status`: {name, plan, approved, state, tasks}, or None."""
+    st = run(["lanex-chain", "status", "--lane", lane], cwd=cwd)
+    lines = st.stdout.splitlines()
+    m = re.match(r"^chain (\S+) \((.*)\): (\S+)$", lines[0]) if st.returncode == 0 and lines else None
+    if not m:
+        return None
+    tasks = [x.group(1) for x in (re.match(r"^Task (\d+): ", ln) for ln in lines[1:]) if x]
+    return {"name": m.group(1), "plan": m.group(2), "approved": m.group(3) == "approved", "state": m.group(3),
+            "tasks": tasks}
+
+
+def repoint(old, new, skip=()):
+    """Every pending job that waits on `old` (afterok) waits on `new` instead, or (new None) no longer on it."""
+    q = run(["squeue", "-h", "-t", "PENDING", "-o", "%i %E"])
+    for line in q.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2 or parts[0] in skip or not re.search(rf"\bafterok:(\d+:)*{old}\b", parts[1]):
+            continue
+        groups = []
+        for dep in re.sub(r"\([^)]*\)", "", parts[1]).split(","):
+            kind, _, ids = dep.partition(":")
+            ids = [x for x in ([new] if i == str(old) and new else [] if i == str(old) else [i]
+                               for i in ids.split(":") if i) for x in x]
+            if ids:
+                groups.append(kind + ":" + ":".join(ids))
+        run(["scontrol", "update", f"JobId={parts[0]}", "Dependency=" + ",".join(groups)], show=True)
+
+
+def resubmit(c, key, old, extra, comment, new_key_=None):
+    """The batch script of `key` submitted anew (under `new_key_` when given: its own rules, already written), with
+    no dependency and no hold of its own; the jobs that waited on `old` wait on it. Returns the new id."""
+    rules = pathlib.Path(c["rules_dir"])
+    script = rules / f"{key}.sh"
+    if not script.exists():
+        # a job that was itself an answer has only <key>.<stamp>.sh (below): the newest of them
+        stamped = sorted(rules.glob(f"{key}.*.sh"))
+        if not stamped:
+            raise Refused(3, f"no batch script of {key} in {rules}")
+        script = stamped[-1]
+    text = script.read_text()
+    lines = [x for x in text.splitlines() if not x.startswith(("#SBATCH --dependency", "#SBATCH --hold"))]
+    if new_key_:
+        lines = [x.replace(key, new_key_) for x in lines]
+    name = f"{new_key_ or key}.{utcnow():%Y%m%dT%H%M%S%f}.sh"
+    put_root(c, name, "\n".join(lines) + "\n")
+    new = sbatch(c, rules / name, extra, False, comment)
+    repoint(old, new)
+    idx = index(c, old)
+    if idx:
+        write_index(c, new, {**idx, "job": int(new), "key": new_key_ or idx.get("key"), "held": False, "hold": "",
+                             "asks": "", "from": int(old)})
+    return new
+
+
+def _check(self, n, t):
+    """What task_jobs refuses, without submitting (a chain is checked whole first)."""
+    if not t.get("Model"):
+        raise Refused(2, f"Task {n} has no Model: line")
+    if not minutes(t.get("Limit")):
+        raise Refused(2, f"Task {n} has no Limit: line (a number and s, m or h)")
+    for r in [bash_rule(unquote(x)) for x in t["Run"]]:
+        why = run_line_refused(r, self.c["deny"])
+        if why:
+            raise Refused(1, f"Task {n}: the Run: line {why}")
+
+
+Submitter.check = _check
+
+
+# -- run -----------------------------------------------------------------------------------------------------
+def worktree(c, repo, lane, clone):
+    """The lane's worktree beside the clone, made when missing (jobx's: `git worktree add` of branch <lane>)."""
+    wt = pathlib.Path(c["repos_dir"]) / f"{repo}-{lane}"
+    if wt.exists():
+        return wt
+    has_local = run(["git", "rev-parse", "--verify", "-q", f"refs/heads/{lane}"], cwd=clone).returncode == 0
+    has_remote = run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{lane}"],
+                     cwd=clone).returncode == 0
+    if has_local:
+        cmd = ["git", "worktree", "add", "-q", str(wt), lane]
+    elif has_remote:
+        cmd = ["git", "worktree", "add", "-q", "--track", "-b", lane, str(wt), f"origin/{lane}"]
+    else:
+        cmd = ["git", "worktree", "add", "-q", "-b", lane, str(wt), "origin/main"]
+    r = run(cmd, cwd=clone)
+    if r.returncode != 0:
+        raise Refused(1, f"cannot make the worktree {wt}: {r.stderr.strip()}")
+    return wt
+
+
+class Runner:
+    def __init__(self, c, key):
+        self.c = c
+        self.job = os.environ["SLURM_JOB_ID"]
+        self.state = pathlib.Path(c["state_dir"])
+        self.rules = pathlib.Path(c["rules_dir"])
+        self.settings_file = self.rules / f"{key}.json"
+        try:
+            self.spec = json.loads((self.rules / f"{key}.job.json").read_text())
+        except (OSError, ValueError) as e:
+            raise Refused(3, f"cannot read the job's rules {key}: {e}")
+        self.lane, self.task = self.spec["lane"], self.spec.get("task")
+        self.dir = self.state / str(self.job)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.claimed = []
+        self.limit = None
+        self.released = []
+        self.begun = False                    # this run holds a begun segment of a chain (stop it on a kill)
+        self.chain_out = ""
+        self.wt = None
+        self.result = {"job": int(self.job), "key": key, "kind": self.spec["kind"], "lane": self.lane,
+                       "task": self.task, "model": self.spec.get("model"), "session_id": None,
+                       "total_cost_usd": None, "num_turns": None, "permission_denials": [], "killed": False,
+                       "exit": None, "steps": []}
+
+    def note(self, text):
+        self.result["steps"].append(text)
+        print(f"jobx run: {text}", flush=True)
+
+    def save(self):
+        tmp = self.dir / "result.json.tmp"
+        tmp.write_text(json.dumps(self.result, indent=2))
+        tmp.replace(self.dir / "result.json")
+
+    def chain(self, *args):
+        r = run(["lanex-chain", *args, "--lane", self.lane], cwd=self.wt, timeout=600)
+        self.note(f"lanex-chain {' '.join(args[:2])}: exit {r.returncode} {r.stderr.strip()}")
+        self.chain_out = r.stdout
+        self.chain_err = r.stderr.strip()
+        if args and args[0] in ("stop", "end"):
+            self.begun = False
+        return r.returncode
+
+    # step 1
+    def place(self):
+        _, clone = clone_of(self.c, {"repo": self.spec["repo"]})
+        fetch(clone)
+        self.wt = worktree(self.c, self.spec["repo"], self.lane, clone)
+        st = run(["git", "status", "--porcelain"], cwd=self.wt)
+        if st.returncode != 0 or st.stdout.strip():
+            raise Refused(1, f"the worktree {self.wt} is dirty; nothing begun:\n{st.stdout.rstrip()}")
+        run(["git", "fetch", "-q", "origin"], cwd=self.wt)
+        if run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.lane}"],
+               cwd=self.wt).returncode == 0:
+            m = run(["git", "merge", "--ff-only", "-q", f"origin/{self.lane}"], cwd=self.wt)
+            if m.returncode != 0:
+                raise Refused(1, f"the worktree is not at origin/{self.lane}'s head: {m.stderr.strip()}")
+        self.note(f"place: {self.wt}")
+        self.collections()
+
+    def collections(self):
+        """The worktree's Ansible collections (ignored by git, so a new worktree has none), installed when
+        ansible/requirements.yml differs from the one they were installed for (a stamp beside them). Node 3's
+        Task 22 (2026-12-12): a playbook in a job stopped on a worktree with none."""
+        req = self.wt / "ansible" / "requirements.yml"
+        if not req.exists():
+            return
+        want = hashlib.sha256(req.read_bytes()).hexdigest()
+        stamp = self.wt / "ansible" / "collections" / ".jobx-requirements"
+        if stamp.exists() and stamp.read_text().strip() == want:
+            return
+        r = run(["ansible-galaxy", "collection", "install", "-r", "requirements.yml", "-p", "./collections",
+                 "--force"], cwd=self.wt / "ansible", timeout=900)
+        if r.returncode != 0:
+            raise Refused(1, f"the worktree's collections not installed (ansible-galaxy exit {r.returncode}): "
+                             f"{(r.stderr or r.stdout).strip()[-400:]}; nothing begun")
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(want + "\n")
+        self.note(f"collections: installed for requirements.yml {want[:12]}")
+
+    # step 2
+    def claims(self):
+        for need in self.spec.get("needs", []):
+            text = f"job {self.job} ({self.lane}:{self.task})"
+            if "pool" in need:
+                r = run(["lanex", "claim", "--any", need["pool"], "--lane", self.lane, "--for", text])
+            else:
+                r = run(["lanex", "claim", need["thing"], "--lane", self.lane, "--for", text])
+            if r.returncode == 1:
+                holder = (r.stdout.strip() or r.stderr.strip()).replace("\n", " ")
+                return holder
+            if r.returncode != 0:
+                raise Refused(3, f"lanex claim failed ({r.returncode}): {r.stderr.strip()}")
+            self.claimed.append(r.stdout.strip() if "pool" in need else need["thing"])
+        if self.claimed:
+            self.note("claimed: " + " ".join(self.claimed))
+        return None
+
+    def release(self):
+        for thing in self.claimed:
+            r = run(["lanex", "release", thing])
+            if r.returncode != 0:
+                say(f"lanex release {thing}: exit {r.returncode} {r.stderr.strip()}")
+        self.claimed = []
+
+    def put_back(self, holder):
+        """A claim is held: again in retry_minutes."""
+        return self.defer(f"now+{self.c['retry_minutes']}minutes", f"put back from {self.job}: {holder}")
+
+    def defer(self, begin, why):
+        """Not begun: the same key anew, starting at `begin`; who waited on this job waits on the new one; this one
+        ends with PUT_BACK, so nothing still waiting on it can start."""
+        try:
+            new = resubmit(self.c, self.spec["key"], self.job, ["--begin=" + begin], why)
+        except Refused as e:
+            raise Refused(1, f"{why}, and the job could not be put back: {e}")
+        self.note(f"put back as job {new}, from {begin}: {why}")
+        return PUT_BACK
+
+    # step 4
+    def message(self):
+        s = self.spec
+        lines = [f"You are lane {self.lane}, working Task {s['task']} of the plan {s['plan']} in this worktree, as a "
+                 "job on the queue (jobx): nobody can be asked and nobody can approve anything.", "",
+                 "Do the task's steps, commit each, and write the lane's log entry as the repo's rules say, "
+                 "committed. Anything irreversible that the task does not name, or anything outside the plan: "
+                 "stop and end.", "",
+                 "Never change a task's text in the plan (its heading, its lines, its steps' words): lanex-chain "
+                 "fingerprints that text, and a change stops the chain at its next gate. Tick a step's box only "
+                 "(`- [ ]` to `- [x]`); a value you read goes into the log entry, never into the plan."]
+        if s.get("chain"):
+            lines += ["", WALL, "The runner opened the task's gate (`lanex-chain begin`) and closes it after you "
+                      "(`lanex-chain end`): do not run either. The gate runs the task's Start:, Expect: and "
+                      "Judge lines: never run them yourself (they are not on your allow list); do the steps."]
+        else:
+            lines += ["", "No chain gate checks this task: run its checks (the Start:, Expect: and Judge: lines "
+                      "below) yourself and give each one's result in your last message. You cannot ask a question: "
+                      "say what you needed in your last message and end. The last line of your last message is "
+                      "the job's verdict, alone: `verdict: pass` when every step is done and every check held, "
+                      "else `verdict: fail`. No such line is a fail."]
+        if s.get("mode") == "dontAsk":
+            lines += ["", "Only the commands on your allow list run, each matched whole: a compound command (&&, "
+                      ";, |, a redirection) is denied unless every part is allowed. Run each command alone; after a "
+                      "denial, try its parts one by one before you give up. Write files with the file tools."]
+        if s.get("after_me"):
+            lines += ["", "These commands run after you, as a job of their own: never run them yourself: " +
+                      "; ".join(f"`{x}`" for x in s["after_me"])]
+        if s.get("chain"):
+            lines += [f"This task is a segment of the chain {s['chain']} (the repo's rules/chains.md)."]
+        if s.get("answered"):
+            # the owner's words to the stop this run answers: they may say how to go on (nodes-2-3 Task 20)
+            lines += ["", "The owner's answer to the stop before this run, his words: " + oneline(s["answered"])]
+        lines += ["", "The task, as it is on main:", "", s["text"]]
+        return "\n".join(lines)
+
+    def work_claude(self):
+        s = self.spec
+        sid = str(uuid.uuid4())
+        self.result["session_id"] = sid
+        budget = self.c["budget_usd"].get(s["model"])
+        self.save()                                   # the id is written down before the run starts
+        limit = minutes(s["limit"]) * self.c["seconds_per_minute"]
+        cmd = ["claude", "-p", self.message(), "--model", s["model"], "--permission-mode", s["mode"],
+               "--settings", str(self.settings_file), "--output-format", "json",
+               "--max-turns", str(self.c["max_turns"]), "--session-id", sid,
+               "--setting-sources", "user"]           # a worktree's own .claude/settings*.json never widens a job
+        if budget is not None:
+            cmd += ["--max-budget-usd", str(budget)]
+        self.note(f"claude {s['model']} ({s['profile']}, {s['mode']}), session {sid}, limit {s['limit']}")
+        held_before = self.held_jobs()
+        with open(self.dir / "claude.json", "w") as out, open(self.dir / "claude.err", "w") as err:
+            try:
+                p = subprocess.run(["timeout", "-k", "30", str(limit), *cmd], cwd=self.wt, stdout=out, stderr=err,
+                                   stdin=subprocess.DEVNULL)
+                rc = p.returncode
+            except OSError as e:
+                err.write(str(e))
+                rc = 127
+            except Refused:                               # Slurm's SIGTERM during the run: booked at its budget
+                self.result["killed"] = True
+                self.book(None, budget)
+                raise
+        self.result["claude_exit"] = rc
+        self.released = self.released_during(held_before)
+        try:
+            data = json.loads((self.dir / "claude.json").read_text())
+        except ValueError:
+            data = None
+        if rc in (124, 137) or data is None:
+            self.result["killed"] = rc in (124, 137)
+            self.note(f"claude ended with {rc}{' (killed at its limit)' if rc in (124, 137) else ''}, no result")
+            self.book(None, budget)
+            return False
+        for k in ("total_cost_usd", "num_turns", "permission_denials", "subtype", "is_error", "result"):
+            self.result[k] = data.get(k)
+        if data.get("session_id") and data["session_id"] != sid:
+            self.result["session_id_seen"] = data["session_id"]
+        self.book(data.get("total_cost_usd"), budget)
+        denied = len(data.get("permission_denials") or [])
+        self.note(f"claude done: {data.get('subtype')}, {data.get('num_turns')} turns, "
+                  f"${data.get('total_cost_usd')}, {denied} denied")
+        ok = rc == 0 and not data.get("is_error")
+        if data.get("is_error") and USAGE_LIMIT.search(data.get("result") or ""):
+            self.limit = self.usage_limit(data.get("result") or "")
+            return False
+        if not s.get("chain"):
+            # no gate: the run's own verdict, its last line, decides (a run that failed still exits 0)
+            last = [x.strip() for x in (data.get("result") or "").splitlines() if x.strip()]
+            verdict = last[-1].strip("`*_ ").lower() if last else ""
+            self.result["verdict"] = verdict if verdict in ("verdict: pass", "verdict: fail") else "none"
+            self.note(f"the run's verdict: {self.result['verdict']}")
+            ok = ok and verdict == "verdict: pass"
+        return ok
+
+    def held_jobs(self):
+        """jobx's jobs held by the administrator now (their ids)."""
+        return {j for j, r in held_rows(self.c).items() if r["reason"] == "JobHeldAdmin" and index(self.c, j)}
+
+    def released_during(self, before):
+        """Jobs held before the run that left their hold with no approval noted: a job ran something that released
+        them (a fixed job's own test script with sudo: seen on the board, Task 8's reviewer). Made visible, a stop."""
+        now = self.held_jobs()
+        out = sorted(j for j in before - now if not index(self.c, j).get("approved"))
+        if out:
+            self.note(f"released without approval during this run: job {', '.join(out)}")
+        return out
+
+    def usage_limit(self, text):
+        """The run hit the plan's usage limit: the reset written down for the claude jobs after it, and named."""
+        m = re.search(r"\|(\d{9,})", text)
+        until = None
+        if m:
+            until = datetime.datetime.fromtimestamp(int(m.group(1)), datetime.UTC)
+            when = until.strftime("%Y-%m-%dT%H:%MZ")
+        else:
+            r = re.search(r"resets?\s+(?:at\s+)?(.+?)\s*$", text, re.I | re.M)
+            when = r.group(1) if r else "unknown"
+        wait = until or utcnow() + datetime.timedelta(minutes=self.c["limit_retry_minutes"])
+        (self.state / "limit").write_text(json.dumps({"until": wait.isoformat(), "reset": when, "job": int(self.job)}))
+        note = f"usage limit: resets {when}"
+        self.note(note)
+        return note
+
+    def book(self, cost, budget):
+        if any(e.get("job") == int(self.job) for e in ledger_lines(self.c)):
+            self.note("already booked in the ledger: not again")
+            return
+        entry = {"day": utcnow().strftime("%Y-%m-%d"), "job": int(self.job),
+                 "lane": self.lane, "task": self.task, "model": self.spec.get("model"),
+                 "session_id": self.result["session_id"], "cost": cost,
+                 "booked": cost if cost is not None else budget}
+        with open(self.state / "ledger", "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+    def work_script(self):
+        s = self.spec
+        if s.get("file"):
+            path = self.wt / s["file"]
+            try:
+                sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                sha = ""
+            if sha != s["sha256"]:
+                raise Refused(1, f"{s['file']} changed since it was submitted (sha256 {sha[:12]} not "
+                                 f"{s['sha256'][:12]}): not run")
+            if s.get("standing") and not standing_yes(self.c, s["file"], s["sha256"], s.get("args", [])):
+                raise Refused(1, f"{s['file']} was submitted on a standing yes that the settings no longer hold: "
+                                 "not run (submit it again, held)")
+            if s.get("standing"):
+                # the hash pins the script, not what it runs (the repo's other files): only on main's own tree
+                d = run(["git", "diff", "--quiet", "origin/main", "HEAD"], cwd=self.wt)
+                if d.returncode != 0:
+                    raise Refused(1, f"{s['file']} has a standing yes only on main's own tree, and the lane "
+                                     f"{self.lane} differs from origin/main: not run (submit it held)")
+            cmd = [str(path), *s.get("args", [])]
+        else:
+            cmd = ["bash", "-c", s["command"]]
+        self.note("script: " + (shlex.join([s["file"], *s.get("args", [])]) if s.get("file") else s["command"]))
+        p = subprocess.run(cmd, cwd=self.wt, stdin=subprocess.DEVNULL)
+        self.result["script_exit"] = p.returncode
+        return p.returncode
+
+    def push(self):
+        ahead = run(["git", "rev-list", "--count", f"origin/{self.lane}..HEAD"], cwd=self.wt)
+        if ahead.returncode != 0:
+            ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=self.wt)
+        if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):
+            r = run(["git", "push", "-q", "origin", f"HEAD:{self.lane}"], cwd=self.wt)
+            self.note(f"pushed {ahead.stdout.strip()} commit(s): exit {r.returncode}")
+
+    def go(self):
+        code = None
+        try:
+            code = self.steps()
+        except Refused as e:
+            self.result["exit"] = e.code
+            code = e.code
+            if self.begun and self.wt:
+                self.chain("stop", f"the job ended before its gate closed: {e}")
+            raise
+        finally:
+            self.release()                                        # 6
+            self.save()
+            name = f"{self.lane}:{self.task if self.task is not None else 'script'}"
+            if code == 0 and self.chain_out and "done" in self.chain_out.split("\n", 1)[0]:
+                hook(self.c, f"chain-end {self.job} {name}: {self.chain_out.splitlines()[0]}")
+            elif code not in (0, PUT_BACK):
+                last = self.result["steps"][-1] if self.result["steps"] else ""
+                hook(self.c, f"stop {self.job} {name}: exit {code}: {last}")
+            elif code == 0 and self.spec.get("standing"):
+                hook(self.c, f"done {self.job} {name}: exit 0 (standing yes)")
+        return code
+
+    def steps(self):
+        self.place()                                          # 1
+        if self.spec["kind"] == "claude":                     # the day's cap and the usage limit: not begun
+            cap = over_cap(self.c)
+            if cap:
+                tomorrow = (utcnow() + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0,
+                                                                          microsecond=0)
+                code = self.defer(local_stamp(tomorrow), cap)
+                self.result["exit"] = code
+                return code
+            until = limit_until(self.c)
+            if until:
+                code = self.defer(local_stamp(until), f"the usage limit, until {until:%Y-%m-%dT%H:%MZ}")
+                self.result["exit"] = code
+                return code
+        holder = self.claims()                                # 2
+        if holder:
+            self.release()
+            code = self.put_back(holder)
+            self.result["exit"] = code
+            return code
+        if self.spec.get("begin"):                            # 3
+            rc = self.chain("begin", str(self.task))
+            if rc == 4:                                       # Not before: not yet, nothing recorded
+                code = self.defer(f"now+{self.c['retry_minutes']}minutes", "Not before: " + self.chain_err)
+                self.result["exit"] = code
+                return code
+            if rc != 0:
+                self.result["exit"] = rc
+                return rc
+        self.begun = bool(self.spec.get("chain"))
+        if self.spec["kind"] == "claude":                     # 4
+            ok = self.work_claude()
+            work_rc = 0 if ok else 1
+        else:
+            work_rc = self.work_script()
+        if self.released:                                     # a hold lifted by the run: a stop for the owner
+            why = "released without approval during the run: job " + ", ".join(self.released)
+            if self.spec.get("chain"):
+                self.chain("stop", why)
+            self.note("a stop: " + why)
+            self.result["exit"] = 1
+            self.push()
+            return 1
+        if self.limit:                                        # a usage limit: a stop, not a verdict
+            if self.spec.get("chain"):
+                self.chain("stop", self.limit)
+            self.result["exit"] = 1
+            self.push()
+            return 1
+        if self.spec.get("end"):                              # 5
+            rc = self.chain("end", str(self.task))
+            if rc == 6:
+                self.chain("stop", "a judged value waits for a reason, and nobody in the run can give one")
+                code = 1
+            elif rc == 0:
+                code = 0
+            elif rc in (1, 4, 5):
+                code = rc
+            else:
+                code = 1                                      # no verdict is a miss
+        elif self.spec.get("chain"):
+            code = work_rc                                    # the gate closes in a later job of the task
+            if code != 0:
+                self.chain("stop", "the run ended without finishing; the jobs after it wait")
+            else:
+                # the run may have stopped the chain itself (lanex-chain stop) and still ended well: then the
+                # task's Allowed: jobs must not run (nodes-2-3 Task 19, job 71). A chain that can't be read: the same
+                st = chain_state(self.lane, self.wt)
+                if not st or st["state"] == "stopped":
+                    self.note("the chain is " + (st["state"] if st else "unreadable") + " after the run: the jobs "
+                              "after it wait")
+                    code = 1
+        else:
+            code = work_rc
+        self.result["exit"] = code
+        if self.spec["kind"] == "claude":
+            self.push()
+        return code
+
+
+def cmd_run(c, args):
+    if not inside_job():
+        raise Refused(1, "run is called by the batch script inside a job; SLURM_JOB_ID is not set")
+    if len(args) != 1:
+        raise Refused(2, "usage: jobx run <key>")
+    key = args[0]
+    if not re.match(r"^[a-z0-9][a-zA-Z0-9-]*$", key):
+        raise Refused(2, f"bad key '{key}'")
+    # the key must be this job's own: Slurm's record of the running job names the batch script it runs
+    job = os.environ["SLURM_JOB_ID"]
+    show = run(["scontrol", "show", "job", job])
+    m = re.search(r"\bCommand=(\S+)", show.stdout)
+    script = os.path.basename(m.group(1)) if m else ""
+    if not (script == f"{key}.sh" or script.startswith(f"{key}.")):
+        raise Refused(1, f"job {job} runs {script or 'nothing Slurm shows'}, not {key}: jobx run only runs a job's "
+                         "own key")
+
+    def term(signum, frame):
+        raise Refused(1, f"stopped by Slurm (signal {signum}): the time limit, or scancel")
+    signal.signal(signal.SIGTERM, term)
+    return Runner(c, key).go()
+
+
+# -- queue, show ---------------------------------------------------------------------------------------------
+REASONS = {"Licenses": "waits for a free licence", "Resources": "waits for memory",
+           "Priority": "waits its turn", "Dependency": "waits for the job before",
+           "DependencyNeverSatisfied": "stopped: the job before did not pass",
+           "JobHeldAdmin": "held for the owner", "JobHeldUser": "held (by its user)", "BeginTime": "put back: starts later",
+           "None": ""}
+
+
+def index(c, jid):
+    p = pathlib.Path(c["state_dir"]) / "jobs" / f"{jid}.json"
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def squeue(c, jid=None):
+    cmd = ["squeue", "-h", "-o", "%i|%j|%T|%r|%W"]
+    if jid:
+        cmd += ["-j", str(jid)]
+    r = run(cmd)
+    rows = []
+    for line in r.stdout.splitlines():
+        f = line.split("|")
+        if len(f) >= 4:
+            rows.append({"job": f[0], "name": f[1], "state": f[2], "reason": f[3],
+                         "licences": f[4] if len(f) > 4 else ""})
+    return [r for r in rows if r["job"] == str(jid)] if jid else rows
+
+
+def describe(c, row):
+    idx = index(c, row["job"])
+    kind = idx.get("kind", "?")
+    what = kind + (" " + idx["model"] if idx.get("model") else "")
+    reason = REASONS.get(row["reason"], row["reason"])
+    if row["reason"] == "Licenses" and row["licences"]:
+        reason += f" ({row['licences']})"
+    held = row["reason"] in ("JobHeldAdmin", "JobHeldUser")
+    asks = f": {idx['asks']}" if held and idx.get("asks") else ""
+    return f"{row['job']:>6}  {row['name']:<24} {what:<14} {row['state'].lower():<9} {reason}{asks}".rstrip(), held
+
+
+def cmd_queue(c, args):
+    needs_owner = "--needs-owner" in args or "--needs-lee" in args
+    for row in squeue(c):
+        line, held = describe(c, row)
+        if needs_owner and not held and row["reason"] != "DependencyNeverSatisfied":
+            continue
+        print(line)
+    return 0
+
+
+def cmd_show(c, args):
+    if len(args) != 1 or not args[0].isdigit():
+        raise Refused(2, "usage: jobx show <job>")
+    jid = args[0]
+    idx = index(c, jid)
+    rows = squeue(c, jid)
+    if rows:
+        print(describe(c, rows[0])[0])
+    else:
+        r = run(["sacct", "-n", "-X", "-P", "-j", jid, "-o", "JobID,JobName,State,ExitCode,Elapsed,Comment"])
+        print(r.stdout.strip() or f"job {jid}: not in the queue or the history")
+    if not idx:
+        return 0
+    key = idx["key"]
+    rules = pathlib.Path(c["rules_dir"])
+    try:
+        spec = json.loads((rules / f"{key}.job.json").read_text())
+        settings = json.loads((rules / f"{key}.json").read_text())
+    except (OSError, ValueError):
+        spec, settings = {}, {}
+    print(f"key {key}, lane {idx.get('lane')}")
+    if spec.get("task"):
+        print(f"Task {spec['task']} of {spec.get('plan')}: {spec.get('title')}"
+              f"{', chain ' + spec['chain'] if spec.get('chain') else ''}")
+    if spec.get("kind") == "claude":
+        print(f"rights: {spec.get('profile')} ({spec.get('mode')}); allowed: "
+              f"{', '.join(settings.get('permissions', {}).get('allow', [])) or 'nothing beyond the mode'}")
+    elif spec.get("command"):
+        print(f"command: {spec['command']}")
+    elif spec.get("file"):
+        print(f"command: {shlex.join([spec['file'], *spec.get('args', [])])} (sha256 {spec['sha256'][:12]})")
+    for chk in spec.get("checks", []):
+        print(f"  check: {chk}")
+    if spec.get("needs"):
+        print("needs: " + ", ".join(x.get("thing") or "any " + x.get("pool", "") for x in spec["needs"]))
+    state = pathlib.Path(c["state_dir"])
+    out = state / "out" / f"{jid}.out"
+    if out.exists():
+        print("output (last 20 lines):")
+        for line in out.read_text(errors="replace").splitlines()[-20:]:
+            print("  " + line)
+    res = state / jid / "result.json"
+    if res.exists():
+        d = json.loads(res.read_text())
+        cost = d.get("total_cost_usd")
+        if d.get("kind") == "script":
+            print(f"result: exit {d.get('exit')}, no model")
+        else:
+            print(f"result: exit {d.get('exit')}, cost {'$' + str(cost) if cost is not None else 'unknown'}, "
+                  f"session {d.get('session_id')}, {len(d.get('permission_denials') or [])} denied"
+                  f"{', verdict ' + d['verdict'] if d.get('verdict') else ''}"
+                  f"{', killed at its limit' if d.get('killed') else ''}")
+    return 0
+
+
+# -- the owner's side: approve, answer, cancel ---------------------------------------------------------------
+def owner_args(args, flags=("--accept",)):
+    """<target> --words "..." [--lane l] [--repo r] [--accept]: (target, words, opts); no words: exit 2."""
+    opts, pos, rest = {}, [], list(args)
+    while rest:
+        a = rest.pop(0)
+        if a in ("--words", "--lane", "--repo"):
+            if not rest:
+                raise Refused(2, f"{a} needs a value")
+            opts[a[2:]] = rest.pop(0)
+        elif a in flags:
+            opts[a[2:]] = True
+        else:
+            pos.append(a)
+    if len(pos) != 1:
+        raise Refused(2, "which job or chain? one, by its id or its name")
+    if not opts.get("words", "").strip():
+        raise Refused(2, "the owner's words are needed: --words \"<what the owner said>\"")
+    return pos[0], opts["words"].strip(), opts
+
+
+def held_rows(c):
+    return {r["job"]: r for r in squeue(c) if r["state"] == "PENDING" and r["reason"] in ("JobHeldAdmin",
+                                                                                          "JobHeldUser")}
+
+
+def note_index(c, jid, key, value):
+    idx = index(c, jid)
+    if idx:
+        idx[key] = value
+        write_index(c, jid, idx)
+
+
+def release(c, jid, words):
+    """The words in the job's comment, then the administrator's hold lifted as the Slurm user (the sudo rule)."""
+    run(["scontrol", "update", f"JobId={jid}", "Comment=" + oneline(f"approved: {words}")[:250]], show=True)
+    r = run([*c["sudo"], "-u", c["slurm_user"], "scontrol", "release", str(jid)], show=True)
+    if r.returncode != 0:
+        raise Refused(3, f"the release of job {jid} failed: {r.stderr.strip()}")
+    note_index(c, jid, "approved", {"words": words, "at": utcnow().isoformat(timespec="seconds")})
+    print(f"job {jid}: released")
+
+
+def chain_jobs(c, lane, name):
+    """The index's jobs of a lane's chain, oldest first."""
+    out = []
+    for p in sorted((pathlib.Path(c["state_dir"]) / "jobs").glob("*.json"), key=lambda x: int(x.stem)
+                    if x.stem.isdigit() else 0):
+        try:
+            d = json.loads(p.read_text())
+        except ValueError:
+            continue
+        if d.get("lane") == lane and d.get("chain") == name:
+            out.append(d)
+    return out
+
+
+def spec_of(c, idx):
+    """The job's spec from the rules folder (root's), not the index (the user's)."""
+    try:
+        return json.loads((pathlib.Path(c["rules_dir"]) / f"{idx['key']}.job.json").read_text())
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def cmd_approve(c, args):
+    refuse_inside(c, "approve")
+    target, words, opts = owner_args(args, ())
+    if target.isdigit():
+        idx = index(c, target)
+        if not idx:
+            raise Refused(2, f"job {target} is not one of jobx's")
+        if target not in held_rows(c):
+            raise Refused(1, f"job {target} is not held: nothing to approve")
+        if spec_of(c, idx).get("hold") == "chain":
+            raise Refused(1, f"job {target} waits for its chain's approval: jobx approve {idx.get('chain')} "
+                             f"--lane {idx.get('lane')} --words \"...\"")
+        release(c, target, words)
+        return 0
+    lane = lane_of(opts)
+    jobs = chain_jobs(c, lane, target)
+    if not jobs:
+        raise Refused(2, f"no job of a chain {target} in lane {lane}")
+    held = held_rows(c)
+    waiting = [j for j in jobs if str(j["job"]) in held and spec_of(c, j).get("hold") == "chain"]
+    if not waiting:
+        raise Refused(1, f"no job of the chain {target} waits for its approval")
+    spec0 = spec_of(c, waiting[0])
+    plan, seen = spec0.get("plan"), spec0.get("print")
+    repo, clone = clone_of(c, opts)
+    fetch(clone)
+    wt = worktree(c, repo, lane, clone)
+    same_plan(wt, plan, on_main(clone, plan))
+    show = run(["lanex-chain", "show", plan, target], cwd=wt, show=True)
+    fp = re.search(r"fingerprint (\S+)", show.stdout.splitlines()[0] if show.stdout else "")
+    if show.returncode != 0 or not fp:
+        raise Refused(1, f"lanex-chain show failed ({show.returncode}): {show.stderr.strip()}; nothing released")
+    if not seen or fp.group(1) != seen:
+        raise Refused(1, f"the chain {target} changed since it was submitted (fingerprint {fp.group(1)}, submitted "
+                         f"{seen}): nothing released; cancel it and submit it again")
+    cur = chain_state(lane, wt)
+    if cur and cur["name"] == target and cur["state"] in ("approved", "running"):
+        # approved already at this fingerprint (a release failed half-way): only the rest is released
+        print(f"chain {target} is {cur['state']} already: the jobs still held are released")
+    else:
+        r = run(["lanex-chain", "approve", plan, target, "--words", words, "--lane", lane], cwd=wt, show=True)
+        if r.returncode != 0:
+            raise Refused(1, f"lanex-chain approve refused ({r.returncode}): {r.stderr.strip()}; nothing released")
+        print(r.stdout.rstrip())
+    for j in waiting:
+        release(c, j["job"], words)
+    return 0
+
+
+def cmd_answer(c, args):
+    refuse_inside(c, "answer")
+    target, words, opts = owner_args(args)
+    if not target.isdigit():
+        raise Refused(2, "answer takes a job's id")
+    idx = index(c, target)
+    if not idx:
+        raise Refused(2, f"job {target} is not one of jobx's")
+    key = idx["key"]
+    rules = pathlib.Path(c["rules_dir"])
+    try:
+        spec = json.loads((rules / f"{key}.job.json").read_text())
+        settings = json.loads((rules / f"{key}.json").read_text())
+    except (OSError, ValueError) as e:
+        raise Refused(3, f"cannot read the job's rules {key}: {e}")
+    if squeue(c, target):
+        raise Refused(1, f"job {target} is still in the queue: nothing to answer (approve or cancel it)")
+    acct = run(["sacct", "-n", "-X", "-P", "-j", target, "-o", "State,ExitCode"])
+    states = [x.split("|")[0] for x in acct.stdout.splitlines() if x.strip()]
+    if not states:
+        raise Refused(1, f"job {target} is not in Slurm's history: nothing to answer")
+    if states[0] == "COMPLETED":
+        raise Refused(1, f"job {target} passed: nothing to answer")
+    begin = spec.get("begin", False)
+    try:
+        steps = json.loads((pathlib.Path(c["state_dir"]) / target / "result.json").read_text()).get("steps", [])
+    except (OSError, ValueError):
+        steps = None                         # no record of the run: lanex-chain's record decides
+    reached = steps is None or any(x.startswith("lanex-chain begin") for x in steps)
+    if spec.get("chain") and begin and not reached and not opts.get("accept"):
+        print(f"job {target} ended before its gate (lanex-chain has nothing stopped): the job anew, its gate first")
+    elif spec.get("chain"):
+        repo, clone = clone_of(c, {"repo": spec.get("repo")})
+        wt = worktree(c, repo, spec["lane"], clone)
+        cmd = ["lanex-chain", "answer", str(spec["task"]), "--words", words]
+        if opts.get("accept"):
+            cmd.append("--accept")
+        r = run([*cmd, "--lane", spec["lane"]], cwd=wt, show=True)
+        if r.returncode != 0:
+            raise Refused(1, f"lanex-chain answer refused ({r.returncode}): {r.stderr.strip()}; nothing submitted")
+        print(r.stdout.rstrip())
+        if "passed" in r.stdout:
+            # accepted as a pass: no new job. The task's own later jobs (its Allowed: commands) are cancelled: the
+            # task is passed without them. Who waited on this one, or on them, waits on nothing more from them
+            later = [str(j["job"]) for j in chain_jobs(c, spec["lane"], spec["chain"])
+                     if str(j.get("task")) == str(spec["task"]) and int(j["job"]) > int(target)]
+            queued = {r_["job"] for r_ in squeue(c)}
+            gone = [j for j in later if j in queued]
+            for j in gone:
+                run(["scontrol", "update", f"JobId={j}", "Comment=" + oneline(f"cancelled: Task accepted: {words}")],
+                    show=True)
+                run(["scancel", j], show=True)
+            repoint(target, None, skip=gone)
+            for j in gone:
+                repoint(j, None, skip=gone)
+            note_index(c, target, "answered", {"words": words, "accept": True})
+            return 0
+        if "counts anew" in r.stdout:
+            begin = False                    # the segment is begun: the new job only works and closes the gate
+    elif opts.get("accept"):
+        raise Refused(1, "--accept is for a task of a chain (lanex-chain's verdict); outside one there is nothing "
+                         "to accept: cancel the job instead")
+    key2 = new_key(spec["lane"])
+    put_root(c, f"{key2}.json", settings)
+    put_root(c, f"{key2}.job.json", {**spec, "key": key2, "begin": begin, "answered": words})
+    new = resubmit(c, key, target, [], f"answer to {target}: {words}", key2)
+    note_index(c, target, "answered", {"words": words, "new": int(new)})
+    print(f"job {new}: {idx.get('name')} anew (the answer to job {target})")
+    return 0
+
+
+def cmd_cancel(c, args):
+    refuse_inside(c, "cancel")
+    target, words, opts = owner_args(args, ())
+    if target.isdigit():
+        jobs = [target]
+    else:
+        lane = lane_of(opts)
+        mine = {str(j["job"]) for j in chain_jobs(c, lane, target)}
+        if not mine:
+            raise Refused(2, f"no job of a chain {target} in lane {lane}")
+        jobs = [r["job"] for r in squeue(c) if r["job"] in mine]
+    for jid in jobs:
+        run(["scontrol", "update", f"JobId={jid}", "Comment=" + oneline(f"cancelled: {words}")[:250]], show=True)
+        r = run(["scancel", str(jid)], show=True)
+        if r.returncode != 0:
+            say(f"scancel {jid}: exit {r.returncode} {r.stderr.strip()}")
+        note_index(c, jid, "cancelled", {"words": words, "at": utcnow().isoformat(timespec="seconds")})
+    if target.isdigit():
+        print(f"job {target}: cancelled; the jobs after it stay pending (jobx cancel <chain> ends them all)")
+        return 0
+    repo, clone = clone_of(c, opts)
+    wt = worktree(c, repo, lane, clone)
+    r = run(["lanex-chain", "cancel", "--words", words, "--lane", lane], cwd=wt, show=True)
+    if r.returncode != 0:
+        say(f"lanex-chain cancel ({r.returncode}): {r.stderr.strip()}")
+        return 1
+    print(r.stdout.rstrip())
+    return 0
+
+
+# -- history -------------------------------------------------------------------------------------------------
+def cmd_history(c, args):
+    start = "today" if "--day" in args else "now-7days"
+    r = run(["sacct", "-n", "-X", "-P", "-S", start, "-o", "JobID,JobName,State,ExitCode,Elapsed,Start,Comment"],
+            show=True)
+    state = pathlib.Path(c["state_dir"])
+    for line in r.stdout.splitlines():
+        f = line.split("|")
+        if len(f) < 6 or not f[0].isdigit():
+            continue
+        jid, name, st, code, elapsed, started = f[:6]
+        idx = index(c, jid)
+        what = (idx.get("kind", "?") + (" " + idx["model"] if idx.get("model") else "")) if idx else "-"
+        try:
+            res = json.loads((state / jid / "result.json").read_text())
+        except (OSError, ValueError):
+            res = {}
+        cost = res.get("total_cost_usd")
+        tail = []
+        if res.get("verdict"):
+            tail.append(res["verdict"].replace("verdict: ", "verdict "))
+        if idx.get("kind") == "claude" or cost is not None:
+            tail.append(f"${cost}" if cost is not None else ("cost unknown" if res.get("killed") else "no cost"))
+        for word, key in (("approved", "approved"), ("answered", "answered"), ("cancelled", "cancelled")):
+            if isinstance(idx.get(key), dict) and idx[key].get("words"):
+                tail.append(f"{word}: {idx[key]['words']}")
+        print(f"{jid:>6}  {shown(c, started):<16} {name:<24} {what:<14} {st.lower():<10} {code:<5} {elapsed}  "
+              f"{', '.join(tail)}".rstrip())
+    return 0
+
+
+COMMANDS = {"submit": cmd_submit, "run": cmd_run, "queue": cmd_queue, "show": cmd_show, "approve": cmd_approve,
+            "answer": cmd_answer, "cancel": cmd_cancel, "history": cmd_history}
+
+
+def main(argv):
+    if not argv or argv[0] not in COMMANDS:
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    try:
+        c = conf()
+        if argv[0] in ("approve", "answer", "cancel", "submit"):
+            refuse_inside(c, argv[0])
+        return COMMANDS[argv[0]](c, argv[1:])
+    except Refused as e:
+        say(str(e))
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

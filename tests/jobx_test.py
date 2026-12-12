@@ -1,0 +1,1495 @@
+#!/usr/bin/env python3
+"""Offline tests of bin/jobx (moved here from the owner's lab repo, where its plan's Tasks 7 and 8 made it). No Slurm, no model, no network: stand-ins for
+sbatch, squeue, scontrol, scancel, sacct, claude, lanex, lanex-chain and sudo sit at the front of PATH. Each records its
+arguments (one JSON list a line in <tmp>/rec/<command>, and "<command> <args>" in <tmp>/rec/ALL, in call order)
+and answers by the rules in $FAKE_RULES ({"<command>": [{"match": "<substring of its arguments>", "out": "...",
+"rc": 0, "sleep": 0}]}, the first rule that matches wins; none: empty output, exit 0). sbatch prints the next job id
+(1001, 1002, ...) and keeps a copy of the batch script it was given; sudo drops its own options and runs the rest.
+git is the real one, on repositories made in the temporary folder (an origin and its clone).
+    python3 tests/jobx_test.py        (from the repo root; tests/jobx_test.sh runs it for ./test)"""
+import datetime
+import grp
+import json
+import os
+import pathlib
+import pwd
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+TOOL = HERE.parent / "bin" / "jobx"
+FAKES = ("sbatch", "squeue", "scontrol", "scancel", "sacct", "claude", "lanex", "lanex-chain", "sudo",
+         "ansible-galaxy")
+
+STUB = r'''#!{python}
+import json, os, pathlib, sys, time
+name = pathlib.Path(sys.argv[0]).name
+rec = pathlib.Path(os.environ["STUB_REC"])
+args = sys.argv[1:]
+with open(rec / name, "a") as f:
+    f.write(json.dumps(args) + "\n")
+with open(rec / "ALL", "a") as f:
+    f.write(name + " " + " ".join(args).replace("\n", " ") + "\n")
+if name == "sudo":
+    rest = list(args)
+    while rest and rest[0].startswith("-"):
+        opt = rest.pop(0)
+        if opt in ("-u", "-g"):
+            rest.pop(0)
+    os.execvp(rest[0], rest)
+if name == "sbatch":
+    counter = rec / "sbatch.next"
+    n = int(counter.read_text()) if counter.exists() else 1001
+    counter.write_text(str(n + 1))
+    script = [a for a in args if not a.startswith("-")]
+    if script:
+        (rec / ("sbatch.%d.sh" % n)).write_text(pathlib.Path(script[-1]).read_text())
+    (rec / ("sbatch.%d.args" % n)).write_text(json.dumps(args))
+    print(n)
+    sys.exit(0)
+if name == "claude":
+    with open(rec / "claude.env", "a") as f:
+        f.write(json.dumps({"cwd": os.getcwd(), "stdin_tty": os.isatty(0)}) + "\n")
+rules = json.loads(pathlib.Path(os.environ["FAKE_RULES"]).read_text()).get(name, [])
+joined = " ".join(args)
+for r in rules:
+    if r.get("match", "") in joined:
+        if r.get("sleep"):
+            time.sleep(r["sleep"])
+        if r.get("then_rules") is not None:      # what the world looks like after this call (a run's side effect)
+            pathlib.Path(os.environ["FAKE_RULES"]).write_text(json.dumps(r["then_rules"]))
+        sys.stdout.write(r.get("out", ""))
+        sys.exit(r.get("rc", 0))
+if name == "scontrol" and args[:2] == ["show", "job"] and os.environ.get("FAKE_RUN_KEY"):
+    # the job being run, as Slurm shows it: its batch script is the key's (jobx run checks it)
+    print("JobId=%s JobState=RUNNING Command=%s/%s.sh" % (args[2], os.environ["FAKE_RULES_DIR"],
+                                                         os.environ["FAKE_RUN_KEY"]))
+'''
+
+PLAN = """# A plan for the tests
+
+Chain: demo · Tasks 1-3 · Cap: 5
+
+### Task 1: write a file
+
+Model: sonnet · Needs: nothing · Limit: 10m
+Run: `touch out/*`
+Run: make all
+Expect: `test -f out/a` exit 0
+
+- [ ] **Step 1:** `mkdir -p out && touch out/a`
+
+### Task 2: judged work on a host
+
+Model: opus · Needs: host-a (the bench), any pool-b · Limit: 90m
+Expect: `true` exit 0
+
+- [ ] **Step 1:** look at host-a
+
+### Task 3: remove the folder
+
+Model: sonnet · Needs: nothing · Limit: 5m
+Ask: remove out/ now?
+Allowed: `rm -r out`
+Expect: `test -e out` exit 1
+
+- [ ] **Step 1:** `rm -r out`
+
+### Task 4: a Run line the deny list forbids
+
+Model: opus · Needs: nothing · Limit: 10m
+Run: `scontrol release *`
+
+### Task 5: no model
+
+Limit: 10m
+
+### Task 6: no limit
+
+Model: sonnet · Needs: nothing
+"""
+
+SHOW = """chain demo of docs/plan.md: 3 segments, fingerprint 0123456789ab
+Task 1: write a file  sonnet  needs nothing  limit 10m
+  Expect: `test -f out/a` exit 0
+Task 2: judged work on a host  opus  needs host-a (the bench), any pool-b  limit 90m
+  Expect: `true` exit 0
+Task 3: remove the folder  sonnet  needs nothing  limit 5m
+  ALLOWED (irreversible): `rm -r out`
+  ASK: remove out/ now?
+cap 5 (not enforced yet)
+notify end
+"""
+
+RESULT = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 4, "total_cost_usd": 0.21,
+          "session_id": "will-be-replaced", "result": "done", "permission_denials": [
+              {"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "scontrol release 9"}}]}
+
+LANE = "demo-lane"
+
+
+def git(*args, cwd):
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+class Jobx(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="jobx-test-"))
+        self.fakes = self.tmp / "fakes"
+        self.rec = self.tmp / "rec"
+        for d in (self.fakes, self.rec):
+            d.mkdir()
+        for name in FAKES:
+            p = self.fakes / name
+            p.write_text(STUB.replace("{python}", sys.executable))
+            p.chmod(0o755)
+        self.rules = {}
+        self.write_rules()
+        # the repositories: an origin with main, and its clone where jobx expects it
+        origin = self.tmp / "origin.git"
+        git("init", "-q", "--bare", "-b", "main", str(origin), cwd=self.tmp)
+        seed = self.tmp / "seed"
+        git("clone", "-q", str(origin), str(seed), cwd=self.tmp)
+        git("config", "user.email", "t@example.org", cwd=seed)
+        git("config", "user.name", "t", cwd=seed)
+        (seed / "docs").mkdir()
+        (seed / "docs/plan.md").write_text(PLAN)
+        (seed / "tools").mkdir()
+        (seed / "tools/hello.sh").write_text("#!/bin/sh\necho hello \"$@\"\n")
+        (seed / "tools/hello.sh").chmod(0o755)
+        git("add", "-A", cwd=seed)
+        git("commit", "-q", "-m", "seed", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        self.repos = self.tmp / "repos"
+        self.repos.mkdir()
+        self.clone = self.repos / "repo"
+        git("clone", "-q", str(origin), str(self.clone), cwd=self.tmp)
+        git("config", "user.email", "t@example.org", cwd=self.clone)
+        git("config", "user.name", "t", cwd=self.clone)
+        self.state = self.tmp / "state"
+        self.rulesdir = self.tmp / "rules"          # the role makes it (root's on the machine)
+        self.rulesdir.mkdir()
+        self.conf = self.tmp / "jobx.json"
+        (self.tmp / "cgroup").write_text("0::/user.slice/user-1000.slice/session-1.scope\n")   # not in a job
+        self.conf.write_text(json.dumps({
+            "repos_dir": str(self.repos), "default_repo": "repo", "state_dir": str(self.state),
+            "rules_dir": str(self.rulesdir), "partition": "jobs", "account": "jobs", "mem_mb": 1500,
+            "margin_minutes": 5, "max_turns": 40, "budget_usd": {"sonnet": 2, "opus": 8, "fable": 12},
+            "fixed_models": ["sonnet"], "model_licences": {"opus": "opus", "fable": "fable"},
+            "session_licence": "session", "owner_licence": "owner",
+            "base_allow": ["Bash(git status)", "Bash(lanex-chain stop *)"],
+            "deny": ["Bash(scontrol *)", "Bash(sbatch *)", "Bash(sudo *)"],
+            "sudo": ["sudo", "-n"], "slurm_user": "slurm", "retry_minutes": 10,
+            "seconds_per_minute": 60, "day_cap_usd": 40, "hooks_dir": str(self.tmp / "hooks"),
+            "cgroup_file": str(self.tmp / "cgroup"),
+            # on the machine root's; here the user's own (the fake sudo runs install as the user)
+            "rules_owner": pwd.getpwuid(os.getuid()).pw_name, "rules_group": grp.getgrgid(os.getgid()).gr_name}))
+
+    def tearDown(self):
+        subprocess.run(["rm", "-rf", str(self.tmp)])
+
+    # -- helpers ---------------------------------------------------------------------------------------------
+    def write_rules(self):
+        p = self.tmp / "rules.json"
+        p.write_text(json.dumps(self.rules))
+        self.rules_path = p
+
+    def rule(self, cmd, match="", out="", rc=0, sleep=0):
+        self.rules.setdefault(cmd, []).append({"match": match, "out": out, "rc": rc, "sleep": sleep})
+        self.write_rules()
+
+    def set_conf(self, **kw):
+        c = json.loads(self.conf.read_text())
+        c.update(kw)
+        self.conf.write_text(json.dumps(c))
+
+    def jobx(self, *args, job=None, timeout=60):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+        env.update(PATH=f"{self.fakes}:{env['PATH']}", JOBX_CONF=str(self.conf), FAKE_RULES=str(self.rules_path),
+                   STUB_REC=str(self.rec), LANEX_LANE=LANE)
+        if job is not None:
+            env["SLURM_JOB_ID"] = str(job)
+        if args and args[0] == "run" and len(args) > 1:
+            env.update(FAKE_RUN_KEY=args[1], FAKE_RULES_DIR=str(self.rulesdir))
+        return subprocess.run([sys.executable, str(TOOL), *args], env=env, capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL)
+
+    def calls(self, name):
+        p = self.rec / name
+        return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+    def all_calls(self):
+        p = self.rec / "ALL"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def script(self, job):
+        return (self.rec / f"sbatch.{job}.sh").read_text()
+
+    def key_of(self, job):
+        for line in self.script(job).splitlines():
+            if line.startswith("exec ") and " run " in line:
+                return line.split(" run ", 1)[1].strip()
+        self.fail("no `jobx run <key>` line in the batch script of %s" % job)
+
+    def submitted(self):
+        return sorted(int(p.name.split(".")[1]) for p in self.rec.glob("sbatch.*.sh"))
+
+    def holds(self):
+        return [c[-1] for c in self.calls("scontrol") if "hold" in c]
+
+    def clear_rec(self):
+        for p in self.rec.iterdir():
+            if p.name != "sbatch.next" and not p.name.startswith("sbatch."):
+                p.unlink()
+
+    # -- submit <plan> <task> --------------------------------------------------------------------------------
+    def test_submit_task_batch_script(self):
+        r = self.jobx("submit", "docs/plan.md", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.submitted(), [1001])
+        s = self.script(1001)
+        self.assertIn(f"#SBATCH --job-name={LANE}:1", s)
+        self.assertIn("#SBATCH --time=15", s)                 # Limit: 10m and the margin of 5
+        self.assertIn("#SBATCH --licenses=session:1\n", s)    # sonnet: the session licence only
+        self.assertIn("#SBATCH --no-requeue", s)
+        self.assertIn("#SBATCH --mem=1500M", s)
+        self.assertIn(f"#SBATCH --output={self.state}/out/%j.out", s)
+        self.assertIn("#SBATCH --partition=jobs", s)
+        self.assertIn("#SBATCH --account=jobs", s)
+        self.assertIn("1001", r.stdout)
+        self.assertIn("sbatch", r.stdout)                     # the Slurm line it ran is printed
+
+    def test_submit_opus_licences_and_time(self):
+        r = self.jobx("submit", "docs/plan.md", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        s = self.script(1001)
+        self.assertIn("#SBATCH --licenses=session:1,opus:1", s)
+        self.assertIn("#SBATCH --time=95", s)
+
+    def test_submit_needs_owner_takes_the_owners_licence(self):
+        self.push_plan(PLAN + "\n### Task 7: with the owner\n\nModel: sonnet · Needs: owner · Limit: 5m\n")
+        r = self.jobx("submit", "docs/plan.md", "7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("#SBATCH --licenses=session:1,owner:1", self.script(1001))
+
+    def test_older_names_still_read(self):
+        # the older names (Needs: lee, the setting lee_licence) still work, so a host's settings and plans need
+        # no change on the day the tool moves
+        c = json.loads(self.conf.read_text())
+        c["lee_licence"] = c.pop("owner_licence")
+        self.conf.write_text(json.dumps(c))
+        self.push_plan(PLAN + "\n### Task 7: with the owner\n\nModel: sonnet · Needs: lee · Limit: 5m\n")
+        r = self.jobx("submit", "docs/plan.md", "7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("#SBATCH --licenses=session:1,owner:1", self.script(1001))
+
+    def test_submit_fixed_rules(self):
+        r = self.jobx("submit", "docs/plan.md", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        key = self.key_of(1001)
+        settings = json.loads((self.rulesdir / f"{key}.json").read_text())
+        spec = json.loads((self.rulesdir / f"{key}.job.json").read_text())
+        self.assertEqual(spec["profile"], "fixed")
+        self.assertEqual(spec["mode"], "dontAsk")
+        allow = settings["permissions"]["allow"]
+        self.assertIn("Bash(git status)", allow)          # the base list
+        self.assertIn("Bash(touch out/*)", allow)         # a Run: line in backticks
+        self.assertIn("Bash(make all)", allow)            # and one without
+        # the rules are written as root's, by sudo, not by the user
+        self.assertTrue(any("install" in c for c in self.calls("sudo")), self.calls("sudo"))
+
+    def test_submit_judged_rules(self):
+        r = self.jobx("submit", "docs/plan.md", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        key = self.key_of(1001)
+        settings = json.loads((self.rulesdir / f"{key}.json").read_text())
+        spec = json.loads((self.rulesdir / f"{key}.job.json").read_text())
+        self.assertEqual(spec["profile"], "judged")
+        self.assertEqual(spec["mode"], "auto")
+        self.assertNotIn("Bash(git status)", settings.get("permissions", {}).get("allow", []))
+        self.assertEqual(spec["needs"], [{"thing": "host-a"}, {"pool": "pool-b"}])
+
+    def test_submit_refuses_a_run_line_on_the_deny_list(self):
+        r = self.jobx("submit", "docs/plan.md", "4")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("scontrol", r.stderr)
+        self.assertEqual(self.submitted(), [])
+
+    def test_submit_without_model_or_limit(self):
+        for task in ("5", "6"):
+            r = self.jobx("submit", "docs/plan.md", task)
+            self.assertEqual(r.returncode, 2, (task, r.stderr))
+        self.assertEqual(self.submitted(), [])
+
+    def test_submit_unknown_task_or_plan_not_on_main(self):
+        self.assertEqual(self.jobx("submit", "docs/plan.md", "9").returncode, 2)
+        (self.clone / "docs/local.md").write_text(PLAN)     # in the clone, not on main
+        self.assertEqual(self.jobx("submit", "docs/local.md", "1").returncode, 1)
+        self.assertEqual(self.submitted(), [])
+
+    def test_submit_task_with_allowed_and_ask(self):
+        r = self.jobx("submit", "docs/plan.md", "3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.submitted(), [1001, 1002])
+        self.assertIn("afterok:1001", self.script(1002))
+        spec = json.loads((self.rulesdir / f"{self.key_of(1002)}.job.json").read_text())
+        self.assertEqual(spec["kind"], "script")
+        self.assertEqual(spec["command"], "rm -r out")       # word for word
+        # the Ask: task is held, and outside an approved chain the Allowed: job is held too
+        self.assertEqual(sorted(self.holds()), ["1001", "1002"])
+        self.assertIn(["-n", "-u", "slurm", "scontrol", "hold", "1001"], self.calls("sudo"))
+
+    # -- submit --chain --------------------------------------------------------------------------------------
+    def chain_ok(self, approved=True):
+        self.rule("lanex-chain", "show", SHOW)
+        state = "approved" if approved else "stopped"
+        self.rule("lanex-chain", "status", f"chain demo (docs/plan.md): {state}\nTask 1: open\nTask 2: open\nTask 3: open\n", 0)
+
+    def test_chain_one_job_per_task_afterok(self):
+        self.chain_ok()
+        r = self.jobx("submit", "--chain", "docs/plan.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Task 1, Task 2, Task 3 and its Allowed: line
+        self.assertEqual(self.submitted(), [1001, 1002, 1003, 1004])
+        self.assertNotIn("--dependency", self.script(1001))
+        self.assertIn("#SBATCH --dependency=afterok:1001", self.script(1002))
+        self.assertIn("#SBATCH --dependency=afterok:1002", self.script(1003))
+        self.assertIn("#SBATCH --dependency=afterok:1003", self.script(1004))
+        self.assertIn(f"--job-name={LANE}:3", self.script(1003))
+        spec = json.loads((self.rulesdir / f"{self.key_of(1004)}.job.json").read_text())
+        self.assertEqual((spec["kind"], spec["command"]), ("script", "rm -r out"))
+        # the gate: begin in the task's first job, end in its last
+        s3 = json.loads((self.rulesdir / f"{self.key_of(1003)}.job.json").read_text())
+        self.assertEqual((s3["begin"], s3["end"]), (True, False))
+        self.assertEqual((spec["begin"], spec["end"]), (False, True))
+        # lanex-chain show takes no --lane (it reads the plan in the worktree it runs in; Task 9, the board)
+        shows = [c for c in self.calls("lanex-chain") if c[0] == "show"]
+        self.assertTrue(shows)
+        self.assertTrue(all("--lane" not in c for c in shows), shows)
+        # approved: nothing is held; the Ask: task's own gate stops it (lanex-chain begin, exit 5) and the owner's
+        # answer is `jobx answer` (Task 8: lanex-chain answer needs the stop it records)
+        self.assertEqual(self.holds(), [])
+
+    def test_chain_not_approved_all_held(self):
+        self.chain_ok(approved=False)
+        r = self.jobx("submit", "--chain", "docs/plan.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(self.holds()), ["1001", "1002", "1003", "1004"])
+
+    def test_chain_show_fails_nothing_submitted(self):
+        self.rule("lanex-chain", "show", "", 2)
+        r = self.jobx("submit", "--chain", "docs/plan.md")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.submitted(), [])
+
+    # -- submit --script -------------------------------------------------------------------------------------
+    def test_script_held(self):
+        r = self.jobx("submit", "--script", "tools/hello.sh", "a", "b")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.submitted(), [1001])
+        self.assertEqual(self.holds(), ["1001"])
+        spec = json.loads((self.rulesdir / f"{self.key_of(1001)}.job.json").read_text())
+        self.assertEqual((spec["kind"], spec["file"], spec["args"]), ("script", "tools/hello.sh", ["a", "b"]))
+        self.assertEqual(len(spec["sha256"]), 64)
+        self.assertNotIn("--licenses=session", self.script(1001))
+
+    def test_script_outside_repo_or_not_on_main(self):
+        outside = self.tmp / "evil.sh"
+        outside.write_text("#!/bin/sh\n")
+        (self.clone / "tools/local.sh").write_text("#!/bin/sh\n")
+        for f in (str(outside), "../evil.sh", "tools/local.sh", "tools/missing.sh"):
+            r = self.jobx("submit", "--script", f)
+            self.assertEqual(r.returncode, 1, (f, r.stderr))
+        self.assertEqual(self.submitted(), [])
+
+    # -- inside and outside a job ----------------------------------------------------------------------------
+    def test_refuses_inside_a_job(self):
+        for args in (("submit", "docs/plan.md", "1"), ("approve", "1001", "--words", "yes"),
+                     ("answer", "1001", "--words", "yes"), ("cancel", "1001", "--words", "no")):
+            r = self.jobx(*args, job=777)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("inside a job", r.stderr)
+        self.assertEqual(self.submitted(), [])
+
+    def test_run_refuses_outside_a_job(self):
+        self.jobx("submit", "docs/plan.md", "1")
+        r = self.jobx("run", self.key_of(1001))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("SLURM_JOB_ID", r.stderr)
+
+    # -- run -------------------------------------------------------------------------------------------------
+    def submit_and_key(self, task, in_chain=True):
+        if in_chain:
+            self.chain_ok()
+        r = self.jobx("submit", "docs/plan.md", task)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        key = self.key_of(self.submitted()[0])
+        self.clear_rec()
+        self.rules.pop("lanex-chain", None)
+        self.write_rules()
+        return key
+
+    def claude_ok(self, **extra):
+        self.rule("claude", "", json.dumps({**RESULT, **extra}))
+
+    def test_run_order_of_the_six_steps(self):
+        key = self.submit_and_key("2")
+        self.claude_ok()
+        self.rule("lanex", "claim --any pool-b", "b-1\n")
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        seq = [line.split()[0] + " " + line.split()[1] for line in self.all_calls()
+               if not line.startswith(("squeue", "scontrol show job"))]
+        self.assertEqual(seq, ["lanex claim", "lanex claim", "lanex-chain begin", "claude -p",
+                               "lanex-chain end", "lanex release", "lanex release"])
+        claims = self.calls("lanex")
+        self.assertEqual(claims[0][:2], ["claim", "host-a"])
+        self.assertEqual(claims[1][:3], ["claim", "--any", "pool-b"])
+        self.assertEqual(sorted(c[1] for c in claims[2:]), ["b-1", "host-a"])
+        # the worktree is the lane's, beside the clone, on its branch
+        wt = self.repos / f"repo-{LANE}"
+        env = [json.loads(line) for line in (self.rec / "claude.env").read_text().splitlines()]
+        self.assertEqual(env[0]["cwd"], str(wt))
+        self.assertFalse(env[0]["stdin_tty"])
+        c = self.calls("claude")[0]
+        for flag, value in (("--model", "opus"), ("--permission-mode", "auto"), ("--output-format", "json"),
+                            ("--max-turns", "40"), ("--max-budget-usd", "8"),
+                            ("--settings", str(self.rulesdir / f"{key}.json"))):
+            self.assertEqual(c[c.index(flag) + 1], value, flag)
+        self.assertIn("--session-id", c)
+        message = c[c.index("-p") + 1]
+        self.assertIn("judged work on a host", message)      # the task's text
+        self.assertIn("lanex-chain stop", message)           # the wall sentence
+        # nodes-2-3 Task 18 (job 87): an answered run ran the gate's Start: checks itself, denied, and stopped
+        self.assertIn("The gate runs the task's Start:, Expect: and Judge lines", message)
+
+    def test_run_result_and_ledger(self):
+        key = self.submit_and_key("1")
+        self.claude_ok()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads((self.state / "1001/result.json").read_text())
+        c = self.calls("claude")[0]
+        sid = c[c.index("--session-id") + 1]
+        self.assertEqual(res["session_id"], sid)              # the id jobx made, written down
+        self.assertEqual(res["total_cost_usd"], 0.21)
+        self.assertEqual(res["num_turns"], 4)
+        self.assertEqual(len(res["permission_denials"]), 1)
+        self.assertEqual(res["exit"], 0)
+        ledger = [json.loads(x) for x in (self.state / "ledger").read_text().splitlines()]
+        self.assertEqual([(x["job"], x["cost"], x["booked"]) for x in ledger], [(1001, 0.21, 0.21)])
+
+    def test_run_dirty_worktree_stops_before_begin(self):
+        key = self.submit_and_key("1")
+        wt = self.repos / f"repo-{LANE}"
+        git("worktree", "add", "-q", "-b", LANE, str(wt), "origin/main", cwd=self.clone)
+        (wt / "stray.txt").write_text("x")
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("dirty", r.stderr)
+        self.assertFalse(any(c[0] == "begin" for c in self.calls("lanex-chain")))
+        self.assertEqual(self.calls("claude"), [])
+
+    def test_run_held_claim_puts_the_job_back(self):
+        key = self.submit_and_key("2")
+        self.rule("lanex", "claim host-a", "host-a is held by other since 2026-12-10T10:00:00Z for work\n", 1)
+        self.rule("squeue", "", "1002 afterok:1001(unfulfilled)\n1003 afterok:1002(unfulfilled)\n")
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertFalse(any(c[0] == "begin" for c in self.calls("lanex-chain")))
+        self.assertEqual(self.calls("claude"), [])
+        again = self.submitted()[-1]
+        args = json.loads((self.rec / f"sbatch.{again}.args").read_text())
+        self.assertIn("--begin=now+10minutes", args)
+        comment = [a for a in args if a.startswith("--comment=")][0]
+        self.assertIn("held by other", comment)
+        self.assertIn(f"exec jobx run {key}", self.script(again))
+        self.assertNotIn("requeue", " ".join(" ".join(c) for c in self.calls("scontrol")))
+        # the job that waited on this one now waits on the new one; the other is left alone
+        updates = [c for c in self.calls("scontrol") if c[:1] == ["update"]]
+        self.assertEqual(updates, [["update", "JobId=1002", f"Dependency=afterok:{again}"]])
+
+    def test_run_claims_released_on_a_begin_miss(self):
+        key = self.submit_and_key("2")
+        self.rule("lanex", "claim --any pool-b", "b-1\n")
+        self.rule("lanex-chain", "begin", "", 1)
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.calls("claude"), [])
+        self.assertEqual(sorted(c[1] for c in self.calls("lanex") if c[0] == "release"), ["b-1", "host-a"])
+
+    def test_run_begin_exit_is_the_jobs(self):
+        key = self.submit_and_key("1")
+        self.rule("lanex-chain", "begin", "", 5)
+        self.assertEqual(self.jobx("run", key, job=1001).returncode, 5)
+        self.assertEqual(self.calls("claude"), [])
+
+    def test_run_end_exit_is_the_jobs(self):
+        key = self.submit_and_key("1")
+        self.claude_ok()
+        self.rule("lanex-chain", "end", "", 1)
+        self.assertEqual(self.jobx("run", key, job=1001).returncode, 1)
+
+    def test_run_end_judged_is_a_stop(self):
+        key = self.submit_and_key("1")
+        self.claude_ok()
+        self.rule("lanex-chain", "end", "", 6)
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1)
+        stops = [c for c in self.calls("lanex-chain") if c[0] == "stop"]
+        self.assertEqual(len(stops), 1)
+
+    def test_run_killed_claude_end_still_called_and_booked_at_budget(self):
+        key = self.submit_and_key("1")
+        self.set_conf(seconds_per_minute=0.2)               # Limit: 10m is two seconds here
+        self.rule("claude", "", "", 0, sleep=30)
+        self.rule("lanex-chain", "end", "", 1)
+        r = self.jobx("run", key, job=1001, timeout=40)
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(any(c[0] == "end" for c in self.calls("lanex-chain")))
+        res = json.loads((self.state / "1001/result.json").read_text())
+        self.assertTrue(res["killed"])
+        self.assertIsNone(res["total_cost_usd"])
+        self.assertTrue(res["session_id"])
+        ledger = [json.loads(x) for x in (self.state / "ledger").read_text().splitlines()]
+        self.assertEqual([(x["cost"], x["booked"]) for x in ledger], [(None, 2)])
+
+    def test_run_no_json_and_no_end_is_a_miss(self):
+        # claude printed nothing it could read and end gave no verdict (it could not run): a miss, not a pass
+        key = self.submit_and_key("1")
+        self.rule("claude", "", "not json", 0)
+        self.rule("lanex-chain", "end", "", 3)
+        self.assertNotEqual(self.jobx("run", key, job=1001).returncode, 0)
+
+    def test_single_task_in_the_approved_chain_gets_the_gate(self):
+        self.chain_ok()
+        self.jobx("submit", "docs/plan.md", "1")
+        spec = json.loads((self.rulesdir / f"{self.key_of(1001)}.job.json").read_text())
+        self.assertEqual((spec["chain"], spec["begin"], spec["end"]), ("demo", True, True))
+
+    def test_single_task_outside_a_chain_has_no_gate(self):
+        # lanex-chain keeps no record for it (begin needs an approved chain): the run's own outcome is the job's
+        key = self.submit_and_key("1", in_chain=False)
+        spec = json.loads((self.rulesdir / f"{key}.job.json").read_text())
+        self.assertEqual((spec["chain"], spec["begin"], spec["end"]), (None, False, False))
+        # the run's own verdict, its last line, is the job's: pass, fail, or none (a miss: seen on the board,
+        # job 15, a run that said "ending with an error" and exited 0 with is_error false)
+        for n, (result, is_error, code) in enumerate([("done\n\nverdict: pass", False, 0),
+                                                      ("verdict: pass", True, 1),
+                                                      ("not done\nverdict: fail", False, 1),
+                                                      ("ending with an error", False, 1)]):
+            self.clear_rec()
+            self.rules.pop("claude", None)
+            self.claude_ok(result=result, is_error=is_error)
+            r = self.jobx("run", key, job=1001 + n)
+            self.assertEqual(r.returncode, code, (result, is_error, r.stderr))
+            self.assertEqual(self.calls("lanex-chain"), [])
+        message = self.calls("claude")[0][self.calls("claude")[0].index("-p") + 1]
+        self.assertIn("test -f out/a", message)          # the run is told to check its Expect: lines itself
+        self.assertIn("verdict: pass", message)
+        self.assertIn("one by one", message)             # fixed: a compound command is denied as a whole
+        # nodes-2-3 Task 17: a job appended a value to its step's text, the chain's fingerprint moved, the gate refused
+        self.assertIn("Never change a task's text in the plan", message)
+
+    def test_run_script_job(self):
+        r = self.jobx("submit", "--script", "tools/hello.sh", "there")
+        key = self.key_of(1001)
+        self.clear_rec()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("hello there", r.stdout)
+        self.assertEqual(self.calls("claude"), [])
+        self.assertEqual(self.calls("lanex-chain"), [])      # a script with no task passes no gate
+        r = self.jobx("show", "1001")
+        self.assertIn("result: exit 0, no model", r.stdout)
+        self.assertNotIn("session None", r.stdout)
+
+    def with_requirements(self, text="collections:\n  - name: community.general\n"):
+        """main gets ansible/requirements.yml and an ignored ansible/collections/, as this repo has."""
+        seed = self.tmp / "seed"
+        (seed / "ansible").mkdir(exist_ok=True)
+        (seed / "ansible/requirements.yml").write_text(text)
+        (seed / ".gitignore").write_text("ansible/collections/\n")
+        git("add", "-A", cwd=seed)
+        git("commit", "-qm", "requirements", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+
+    def test_run_installs_the_worktrees_collections_once(self):
+        # node 3's Task 22 (2026-12-12): a lane's worktree on the board had no collections and a playbook stopped
+        self.with_requirements()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        key = self.key_of(1001)
+        self.clear_rec()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls("ansible-galaxy")
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(calls[0][:4], ["collection", "install", "-r", "requirements.yml"])
+        self.assertIn("./collections", calls[0])
+        self.assertIn("collections", r.stdout)
+        self.jobx("submit", "--script", "tools/hello.sh")
+        key = self.key_of(self.submitted()[-1])
+        self.clear_rec()
+        r = self.jobx("run", key, job=1002)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("ansible-galaxy"), [])        # the same requirements: not again
+
+    def test_run_collections_again_after_a_bump(self):
+        self.with_requirements()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.jobx("run", self.key_of(1001), job=1001)
+        self.with_requirements("collections:\n  - name: community.general\n    version: 9.9.9\n")
+        # the worktree follows origin/<lane>: the bump reaches the lane's branch (as a merge of main would)
+        git("push", "-q", "origin", f"HEAD:refs/heads/{LANE}", cwd=self.tmp / "seed")
+        self.jobx("submit", "--script", "tools/hello.sh")
+        key = self.key_of(self.submitted()[-1])
+        self.clear_rec()
+        r = self.jobx("run", key, job=1002)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls("ansible-galaxy")), 1)
+
+    def test_run_collections_failing_stops_before_the_work(self):
+        self.with_requirements()
+        self.rule("ansible-galaxy", "install", "ERROR! no network\n", 1)
+        self.jobx("submit", "--script", "tools/hello.sh")
+        key = self.key_of(1001)
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("collections", r.stderr)
+        self.assertNotIn("hello", r.stdout)
+
+    def test_run_no_requirements_no_galaxy(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        r = self.jobx("run", self.key_of(1001), job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("ansible-galaxy"), [])
+
+    def test_run_script_changed_since_submit(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        key = self.key_of(1001)
+        seed = self.tmp / "seed"
+        (seed / "tools/hello.sh").write_text("#!/bin/sh\necho changed\n")
+        git("commit", "-qam", "changed", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("changed", r.stderr)
+
+    # -- queue, show ------------------------------------------------------------------------------------------
+    SQUEUE = ("1001|demo-lane:1|RUNNING|None|session:1\n"
+              "1002|demo-lane:2|PENDING|Licenses|session:1,opus:1\n"
+              "1003|demo-lane:3|PENDING|JobHeldAdmin|session:1\n"
+              "1004|demo-lane:3|PENDING|DependencyNeverSatisfied|\n")
+
+    def test_queue_in_plain_words(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.rule("squeue", "", self.SQUEUE)
+        r = self.jobx("queue")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertTrue(any("1002" in x and "opus" in x and "licence" in x for x in lines), r.stdout)
+        self.assertTrue(any("1003" in x and "the owner" in x and "demo is not approved" in x for x in lines), r.stdout)
+        self.assertTrue(any("1004" in x and "script" in x and "did not pass" in x for x in lines), r.stdout)
+
+    def test_queue_needs_owner(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.rule("squeue", "", self.SQUEUE)
+        r = self.jobx("queue", "--needs-lee")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(r.stdout.splitlines()), 2, r.stdout)      # held, and stopped behind a miss
+        self.assertIn("1003", r.stdout)
+        self.assertIn("demo is not approved", r.stdout)
+
+    def test_queue_needs_owner_is_the_same_list(self):
+        # the rule file (public, no owner's name in it) says --needs-owner; --needs-lee stays, an older name
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.rule("squeue", "", self.SQUEUE)
+        lee = self.jobx("queue", "--needs-lee")
+        owner = self.jobx("queue", "--needs-owner")
+        self.assertEqual(owner.returncode, 0, owner.stderr)
+        self.assertEqual(len(owner.stdout.splitlines()), 2, owner.stdout)
+        self.assertEqual(owner.stdout, lee.stdout)
+
+    def test_show(self):
+        key = self.submit_and_key("1")
+        self.rule("squeue", "", "1001|demo-lane:1|PENDING|Licenses|session:1\n")
+        r = self.jobx("show", "1001")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("write a file", r.stdout)          # the task
+        self.assertIn("dontAsk", r.stdout)               # its rights
+        self.assertIn("Bash(touch out/*)", r.stdout)
+        self.assertIn("test -f out/a", r.stdout)         # its checks
+        self.assertIn(key, r.stdout)
+        self.claude_ok()
+        self.jobx("run", key, job=1001)
+        (self.state / "out").mkdir(exist_ok=True)
+        (self.state / "out/1001.out").write_text("line one\nline two\n")
+        r = self.jobx("show", "1001")
+        self.assertIn("line two", r.stdout)              # its output so far
+        self.assertIn("0.21", r.stdout)                  # its cost
+
+    # == Task 8: approve, answer, cancel, history, the caps, the hooks ==========================================
+    def held_in_squeue(self, *jobs, reason="JobHeldAdmin"):
+        out = "".join(f"{j}|{LANE}:x|PENDING|{reason}|\n" for j in jobs)
+        self.rule("squeue", "%i|%j", out)
+
+    def releases(self):
+        return [c[-1] for c in self.calls("sudo") if c[-2:-1] == ["release"]]
+
+    def comments(self):
+        return [c for c in self.calls("scontrol") if c[:1] == ["update"] and any(a.startswith("Comment=") for a in c)]
+
+    def ledger_today(self, *booked):
+        self.state.mkdir(exist_ok=True)
+        day = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d")
+        with open(self.state / "ledger", "a") as f:
+            for i, b in enumerate(booked):
+                f.write(json.dumps({"day": day, "job": 900 + i, "cost": b, "booked": b}) + "\n")
+
+    def hook(self):
+        d = self.tmp / "hooks"
+        d.mkdir(exist_ok=True)
+        h = d / "record"
+        h.write_text(f"#!/bin/sh\ncat >> {self.tmp}/hooked\n")
+        h.chmod(0o755)
+        return self.tmp / "hooked"
+
+    # -- approve ---------------------------------------------------------------------------------------------
+    def test_approve_needs_words(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.held_in_squeue(1001)
+        for args in (("approve", "1001"), ("approve", "1001", "--words", "")):
+            r = self.jobx(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stderr))
+        self.assertEqual(self.releases(), [])
+
+    def test_approve_a_job(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.clear_rec()
+        self.held_in_squeue(1001)
+        r = self.jobx("approve", "1001", "--words", "Approve as is")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # the words in the job's comment first, then the release by the sudo rule, as the Slurm user
+        seq = [x for x in self.all_calls() if x.startswith(("scontrol update", "sudo"))]
+        self.assertIn("Approve as is", seq[0])
+        self.assertTrue(seq[0].startswith("scontrol update JobId=1001 Comment="), seq)
+        self.assertEqual(self.calls("sudo")[-1], ["-n", "-u", "slurm", "scontrol", "release", "1001"])
+        self.assertIn("$ sudo -n -u slurm scontrol release 1001", r.stdout)   # the Slurm line it ran
+        self.assertIn("Approve as is", json.dumps(json.loads((self.state / "jobs/1001.json").read_text())))
+
+    def test_approve_refuses_a_job_not_held(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.rule("squeue", "%i|%j", f"1001|{LANE}:script|RUNNING|None|\n")
+        r = self.jobx("approve", "1001", "--words", "yes")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.releases(), [])
+
+    def test_approve_a_job_of_an_unapproved_chain_is_the_chains(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.held_in_squeue(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "1002", "--words", "yes")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("demo", r.stderr)                  # told to approve the chain
+        self.assertEqual(self.releases(), [])
+
+    def test_approve_a_chain(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.clear_rec()
+        self.held_in_squeue(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--words", "Approve as is")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        approve = [c for c in self.calls("lanex-chain") if c[0] == "approve"]
+        self.assertEqual(approve, [["approve", "docs/plan.md", "demo", "--words", "Approve as is", "--lane", LANE]])
+        self.assertEqual([c for c in self.calls("lanex-chain") if c[0] == "show"], [["show", "docs/plan.md", "demo"]])
+        self.assertEqual(sorted(self.releases()), ["1001", "1002", "1003", "1004"])
+        order = self.all_calls()
+        first_release = min(i for i, x in enumerate(order) if x.startswith("sudo") and "release" in x)
+        self.assertLess(max(i for i, x in enumerate(order) if x.startswith("lanex-chain approve")), first_release)
+        self.assertEqual(len(self.comments()), 4)
+
+    def test_approve_a_chain_whose_fingerprint_changed(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.clear_rec()
+        self.rules["lanex-chain"] = [{"match": "show", "out": SHOW.replace("0123456789ab", "fedcba987654"),
+                                      "rc": 0, "sleep": 0}]
+        self.write_rules()
+        self.held_in_squeue(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--words", "Approve as is")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("changed", r.stderr)
+        self.assertFalse(any(c[0] == "approve" for c in self.calls("lanex-chain")))
+        self.assertEqual(self.releases(), [])
+
+    def test_approve_a_chain_lanex_chain_refuses(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.rules["lanex-chain"].insert(0, {"match": "approve", "out": "", "rc": 1, "sleep": 0})
+        self.write_rules()
+        self.held_in_squeue(1001, 1002, 1003, 1004)
+        self.assertEqual(self.jobx("approve", "demo", "--words", "yes").returncode, 1)
+        self.assertEqual(self.releases(), [])
+
+    # -- inside a job, by the cgroup too -----------------------------------------------------------------------
+    def test_refuses_inside_a_job_by_its_cgroup(self):
+        # SLURM_JOB_ID unset (env -u) is not enough: the process is still in the job's cgroup
+        self.jobx("submit", "--script", "tools/hello.sh")
+        (self.tmp / "cgroup").write_text("0::/system.slice/host_slurmstepd.scope/job_77/step_0/user/task_0\n")
+        self.held_in_squeue(1001)
+        for args in (("approve", "1001", "--words", "yes"), ("answer", "1001", "--words", "yes"),
+                     ("cancel", "1001", "--words", "no"), ("submit", "--script", "tools/hello.sh")):
+            r = self.jobx(*args)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("inside a job", r.stderr)
+        self.assertEqual(self.releases(), [])
+
+    # -- answer ----------------------------------------------------------------------------------------------
+    def chain_submitted(self):
+        self.chain_ok()
+        r = self.jobx("submit", "--chain", "docs/plan.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.clear_rec()
+
+    def test_answer_before_begin_job_anew_with_the_gate(self):
+        self.chain_submitted()
+        self.ended(1002)
+        self.rule("lanex-chain", "answer", "Task 2: answered, begin 2 may run again\n")
+        self.rule("squeue", "PENDING", "1003 afterok:1002(failed)\n1004 afterok:1003(unfulfilled)\n")
+        r = self.jobx("answer", "1002", "--words", "the bench is free now")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["answer", "2", "--words", "the bench is free now", "--lane", LANE], self.calls("lanex-chain"))
+        new = self.submitted()[-1]
+        self.assertEqual(new, 1005)
+        spec = json.loads((self.rulesdir / f"{self.key_of(new)}.job.json").read_text())
+        self.assertEqual((spec["task"], spec["kind"], spec["begin"]), ("2", "claude", True))
+        self.assertNotIn("--dependency", self.script(new))
+        self.assertNotIn("--hold", self.script(new))
+        updates = [c for c in self.calls("scontrol") if c[:1] == ["update"] and any("Dependency" in a for a in c)]
+        self.assertEqual(updates, [["update", "JobId=1003", "Dependency=afterok:1005"]])
+
+    def test_answer_after_begin_job_anew_without_begin(self):
+        self.chain_submitted()
+        self.ended(1002)
+        self.rule("lanex-chain", "answer", "Task 2: answered, the limit counts anew until 23:59Z\n")
+        r = self.jobx("answer", "1002", "--words", "go on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        spec = json.loads((self.rulesdir / f"{self.key_of(self.submitted()[-1])}.job.json").read_text())
+        self.assertEqual((spec["begin"], spec["end"]), (False, True))      # the segment is begun already
+
+    def test_answer_to_an_answer(self):
+        # nodes-2-3 Task 18: job 87 was itself an answer (its script <key>.<stamp>.sh, no <key>.sh); answering it
+        # read <key>.sh and failed after lanex-chain had taken the answer, with nothing submitted
+        self.chain_submitted()
+        self.ended(1002)
+        self.rule("lanex-chain", "answer", "Task 2: answered, the limit counts anew until 23:59Z\n")
+        r = self.jobx("answer", "1002", "--words", "go on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first = self.submitted()[-1]
+        self.ended(first)
+        r = self.jobx("answer", str(first), "--words", "once more")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        second = self.submitted()[-1]
+        self.assertNotEqual(second, first)
+        self.assertIn("go on", json.dumps(json.loads((self.rulesdir / f"{self.key_of(first)}.job.json").read_text())))
+        self.assertNotIn("--dependency", self.script(second))
+
+    def test_answer_accept_no_new_job(self):
+        self.chain_submitted()
+        self.ended(1002)
+        self.rule("lanex-chain", "answer", "Task 2 passed (accepted by the owner)\n")
+        self.rule("squeue", "PENDING", "1003 afterok:1002(failed)\n1004 afterok:1003(unfulfilled)\n")
+        before = self.submitted()
+        r = self.jobx("answer", "1002", "--words", "fine as it is", "--accept")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(["answer", "2", "--words", "fine as it is", "--accept", "--lane", LANE],
+                      self.calls("lanex-chain"))
+        self.assertEqual(self.submitted(), before)
+        updates = [c for c in self.calls("scontrol") if c[:1] == ["update"] and any("Dependency" in a for a in c)]
+        self.assertEqual(updates, [["update", "JobId=1003", "Dependency="]])
+
+    def test_answer_refused_by_lanex_chain_nothing_submitted(self):
+        self.chain_submitted()
+        self.ended(1002)
+        self.rule("lanex-chain", "answer", "", 1)
+        before = self.submitted()
+        self.assertEqual(self.jobx("answer", "1002", "--words", "x").returncode, 1)
+        self.assertEqual(self.submitted(), before)
+
+    def test_answer_needs_words_and_a_known_job(self):
+        self.chain_submitted()
+        self.assertEqual(self.jobx("answer", "1002").returncode, 2)
+        self.assertEqual(self.jobx("answer", "4242", "--words", "x").returncode, 2)
+
+    def test_answer_outside_a_chain(self):
+        self.jobx("submit", "docs/plan.md", "1")              # no chain: no gate, nothing for lanex-chain
+        self.clear_rec()
+        self.ended(1001)
+        r = self.jobx("answer", "1001", "--words", "try again")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c for c in self.calls("lanex-chain") if c[0] == "answer"], [])
+        self.assertEqual(self.submitted()[-1], 1002)
+
+    # -- cancel ----------------------------------------------------------------------------------------------
+    def test_cancel_a_job(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.assertEqual(self.jobx("cancel", "1001").returncode, 2)          # no words
+        r = self.jobx("cancel", "1001", "--words", "not now")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("scancel"), [["1001"]])
+        self.assertIn("$ scancel 1001", r.stdout)
+        self.assertIn("not now", (self.state / "jobs/1001.json").read_text())
+
+    def test_cancel_a_chain(self):
+        self.chain_submitted()
+        self.rule("squeue", "%i|%j", "".join(f"{j}|{LANE}:x|PENDING|Dependency|\n" for j in (1002, 1003, 1004)))
+        r = self.jobx("cancel", "demo", "--words", "drop it")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(c[0] for c in self.calls("scancel")), ["1002", "1003", "1004"])
+        self.assertIn(["cancel", "--words", "drop it", "--lane", LANE], self.calls("lanex-chain"))
+
+    # -- history ---------------------------------------------------------------------------------------------
+    def test_history(self):
+        key = self.submit_and_key("1", in_chain=False)
+        self.claude_ok(result="done\nverdict: pass")
+        self.jobx("run", key, job=1001)
+        self.rule("sacct", "", f"1001|{LANE}:1|COMPLETED|0:0|00:00:11|2026-12-10T22:00:00|\n"
+                               f"1002|{LANE}:script|FAILED|1:0|00:00:01|2026-12-10T22:05:00|\n")
+        r = self.jobx("history")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = [x for x in r.stdout.splitlines() if "1001" in x][0]
+        self.assertIn("0.21", line)
+        self.assertIn("pass", line)
+        self.assertIn("sonnet", line)
+        self.assertTrue(any("1002" in x and "failed" in x.lower() for x in r.stdout.splitlines()), r.stdout)
+        self.jobx("history", "--day")
+        starts = [c[c.index("-S") + 1] for c in self.calls("sacct") if "-S" in c]
+        self.assertEqual(len(starts), 2)
+        self.assertNotEqual(starts[0], starts[1])
+
+    def test_history_start_in_the_display_zone(self):
+        # sacct's Start is the machine's zone (UTC here); the display zone is Eastern unless display_tz says otherwise
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.rule("sacct", "", f"1001|{LANE}:script|COMPLETED|0:0|00:00:01|2026-12-10T22:05:00|\n")
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        try:
+            r = self.jobx("history")
+            self.assertIn("2026-12-10T17:05", r.stdout)
+            conf = json.loads(self.conf.read_text())
+            conf["display_tz"] = "UTC"
+            self.conf.write_text(json.dumps(conf))
+            r = self.jobx("history")
+            self.assertIn("2026-12-10T22:05", r.stdout)
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+
+    def test_history_shows_the_owners_words(self):
+        # sacct keeps no comment unless AccountingStoreFlags=job_comment (seen on the board): jobx's index has them
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.held_in_squeue(1001)
+        self.jobx("approve", "1001", "--words", "Approve as is")
+        self.rule("sacct", "", f"1001|{LANE}:script|COMPLETED|0:0|00:00:01|2026-12-10T22:05:00|\n")
+        r = self.jobx("history")
+        self.assertIn("approved: Approve as is", r.stdout)
+
+    # -- the ledger and the day's cap ------------------------------------------------------------------------
+    def test_ledger_a_job_once(self):
+        key = self.submit_and_key("1", in_chain=False)
+        self.claude_ok(result="verdict: pass")
+        self.jobx("run", key, job=1001)
+        self.jobx("run", key, job=1001)                      # the same job id again: not booked twice
+        ledger = [json.loads(x) for x in (self.state / "ledger").read_text().splitlines()]
+        self.assertEqual([x["job"] for x in ledger], [1001])
+
+    def test_cap_counts_a_job_once(self):
+        # 30 booked twice for one job is 30, under the cap of 40: not held
+        self.state.mkdir(exist_ok=True)
+        day = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d")
+        (self.state / "ledger").write_text(
+            "".join(json.dumps({"day": day, "job": 5, "cost": 30, "booked": 30}) + "\n" for _ in range(2)))
+        self.jobx("submit", "docs/plan.md", "1")
+        self.assertEqual(self.holds(), [])
+
+    def test_cap_submit_holds_claude_jobs_not_scripts(self):
+        self.ledger_today(25, 16)                            # 41 of 40 today
+        self.chain_ok()
+        r = self.jobx("submit", "--chain", "docs/plan.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(self.holds()), ["1001", "1002", "1003"])      # 1004, the Allowed: script, runs
+        args = json.loads((self.rec / "sbatch.1001.args").read_text())
+        self.assertIn("cap", [a for a in args if a.startswith("--comment=")][0].lower())
+        self.assertIn("--hold", args)                        # on sbatch's line, not in the script (resubmits)
+        self.assertNotIn("--hold", self.script(1001))
+        self.assertIn("cap", json.loads((self.state / "jobs/1001.json").read_text())["asks"].lower())
+
+    def test_cap_yesterdays_spend_does_not_count(self):
+        self.state.mkdir(exist_ok=True)
+        (self.state / "ledger").write_text(json.dumps({"day": "2000-01-01", "job": 1, "cost": 99, "booked": 99}) + "\n")
+        self.jobx("submit", "docs/plan.md", "1")
+        self.assertEqual(self.holds(), [])
+
+    def next_utc_day_local(self):
+        d = datetime.datetime.now(datetime.UTC).date() + datetime.timedelta(days=1)
+        t = datetime.datetime(d.year, d.month, d.day, tzinfo=datetime.UTC).astimezone()
+        return t.strftime("%Y-%m-%dT%H:%M:%S")
+
+    def test_cap_run_defers_a_claude_job_to_the_next_day(self):
+        key = self.submit_and_key("1")
+        self.ledger_today(40)
+        self.rule("squeue", "PENDING", "1002 afterok:1001(unfulfilled)\n")
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.calls("claude"), [])
+        self.assertFalse(any(c[0] == "begin" for c in self.calls("lanex-chain")))
+        again = self.submitted()[-1]
+        args = json.loads((self.rec / f"sbatch.{again}.args").read_text())
+        self.assertIn(f"--begin={self.next_utc_day_local()}", args)
+        self.assertIn("cap", [a for a in args if a.startswith("--comment=")][0].lower())
+        updates = [c for c in self.calls("scontrol") if c[:1] == ["update"]]
+        self.assertEqual(updates, [["update", "JobId=1002", f"Dependency=afterok:{again}"]])
+
+    def test_cap_run_leaves_script_jobs(self):
+        self.ledger_today(50)
+        self.jobx("submit", "--script", "tools/hello.sh", "there")
+        key = self.key_of(1001)
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("hello there", r.stdout)
+
+    # -- the usage limit -------------------------------------------------------------------------------------
+    def test_usage_limit_is_a_stop_with_the_reset(self):
+        key = self.submit_and_key("1")
+        reset = int(datetime.datetime.now(datetime.UTC).timestamp()) + 3600
+        self.claude_ok(is_error=True, result=f"Claude AI usage limit reached|{reset}", total_cost_usd=0.01)
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        res = json.loads((self.state / "1001/result.json").read_text())
+        when = datetime.datetime.fromtimestamp(reset, datetime.UTC).strftime("%Y-%m-%dT%H:%M")
+        self.assertTrue(any("usage limit" in x and when in x for x in res["steps"]), res["steps"])
+        self.assertFalse(any(c[0] == "end" for c in self.calls("lanex-chain")))        # a stop, not a verdict
+        stops = [c for c in self.calls("lanex-chain") if c[0] == "stop"]
+        self.assertEqual(len(stops), 1)
+        self.assertIn(when, stops[0][1])
+        # the next claude job not yet begun waits for the reset
+        self.clear_rec()
+        r = self.jobx("run", key, job=1002)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.calls("claude"), [])
+        args = json.loads((self.rec / f"sbatch.{self.submitted()[-1]}.args").read_text())
+        local = datetime.datetime.fromtimestamp(reset, datetime.UTC).astimezone().strftime("%Y-%m-%dT%H:%M:%S")
+        self.assertIn(f"--begin={local}", args)
+
+    def test_usage_limit_in_words(self):
+        key = self.submit_and_key("1", in_chain=False)
+        self.claude_ok(is_error=True, result="You've hit your limit · resets 3pm (UTC)")
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        res = json.loads((self.state / "1001/result.json").read_text())
+        self.assertTrue(any("usage limit" in x and "3pm" in x for x in res["steps"]), res["steps"])
+
+    # -- the hooks -------------------------------------------------------------------------------------------
+    def test_hooks_held_stop_and_chain_end(self):
+        hooked = self.hook()
+        key = self.submit_and_key("1")                       # an approved chain's task: not held, no line
+        self.assertFalse(hooked.exists())
+        self.claude_ok()
+        self.rule("lanex-chain", "end", "", 1)
+        self.jobx("run", key, job=1002)
+        self.assertTrue(hooked.read_text().startswith("stop 1002 "), hooked.read_text())
+        hooked.unlink()
+        self.rules["lanex-chain"] = [{"match": "end", "out": "chain demo done: 3 segments passed\n", "rc": 0,
+                                      "sleep": 0}]
+        self.write_rules()
+        self.jobx("run", key, job=1003)
+        self.assertTrue(hooked.read_text().startswith("chain-end 1003 "), hooked.read_text())
+        hooked.unlink()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.assertTrue(hooked.read_text().startswith("held 1002 "), hooked.read_text())
+        self.assertEqual(len(hooked.read_text().splitlines()), 1)
+
+    def test_hooks_folder_empty_or_missing_is_fine(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        (self.tmp / "hooks").mkdir()
+        r = self.jobx("submit", "--script", "tools/hello.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    # == Task 8 Step 3: the reviewer's ways round the fence, and its bugs ======================================
+    def push_plan(self, text, path="docs/plan.md"):
+        seed = self.tmp / "seed"
+        (seed / path).write_text(text)
+        git("commit", "-qam", "plan changed", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+
+    def ended(self, job, state="FAILED", code="1:0"):
+        self.rule("sacct", f"-j {job}", f"{state}|{code}\n")
+
+    def test_run_refuses_another_jobs_key(self):
+        # a job runs `jobx run <a held job's key>` under its own SLURM_JOB_ID: the key is not this job's
+        self.jobx("submit", "--script", "tools/hello.sh", "held")
+        key = self.key_of(1001)
+        self.clear_rec()
+        self.rule("scontrol", "show job 555", "JobId=555 JobState=RUNNING Command=/etc/jobx/rules/other-key.sh\n")
+        r = self.jobx("run", key, job=555)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("hello held", r.stdout)
+        self.assertFalse((self.state / "555").exists())
+
+    def test_run_line_wrappers_and_wide_patterns_refused(self):
+        for line in ("`scontrol:*`", "`/usr/bin/scontrol *`", "`bash *`", "`bash -c *`", "`sh *`", "`env *`",
+                     "`python3 *`", "`xargs *`", "`ssh *`", "`timeout 5 sudo *`", "`FOO=1 scontrol *`",
+                     "`jobx run *`", "`lanex-chain *`", "`Bash( sudo *)`", "`Write(//etc/jobx/**)`",
+                     "`Edit(/etc/**)`", "`Agent(*)`", "`*`", "`Bash(*)`"):
+            self.push_plan(PLAN + f"\n### Task 7: wide\n\nModel: sonnet · Needs: nothing · Limit: 5m\nRun: {line}\n")
+            r = self.jobx("submit", "docs/plan.md", "7")
+            self.assertEqual(r.returncode, 1, (line, r.stderr))
+        self.assertEqual(self.submitted(), [])
+        # a plain narrow line still goes
+        self.push_plan(PLAN + "\n### Task 7: narrow\n\nModel: sonnet · Needs: nothing · Limit: 5m\nRun: `make test`\n"
+                       "Run: `Edit(./docs/**)`\n")
+        self.assertEqual(self.jobx("submit", "docs/plan.md", "7").returncode, 0)
+
+    def test_run_keeps_project_settings_out(self):
+        key = self.submit_and_key("1")
+        self.claude_ok()
+        self.jobx("run", key, job=1001)
+        c = self.calls("claude")[0]
+        self.assertEqual(c[c.index("--setting-sources") + 1], "user")
+
+    def test_chain_submit_refuses_a_worktree_plan_unlike_mains(self):
+        self.chain_ok()
+        wt = self.repos / f"repo-{LANE}"
+        git("worktree", "add", "-q", "-b", LANE, str(wt), "origin/main", cwd=self.clone)
+        (wt / "docs/plan.md").write_text(PLAN.replace("look at host-a", "look at host-z"))
+        git("commit", "-qam", "lane's own", cwd=wt)
+        r = self.jobx("submit", "--chain", "docs/plan.md")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.submitted(), [])
+
+    def test_approve_reads_the_hold_and_print_from_the_rules(self):
+        # the index is the user's: changing its hold kind or its fingerprint changes nothing
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.held_in_squeue(1001, 1002, 1003, 1004)
+        for j in (1001, 1002, 1003, 1004):
+            p = self.state / f"jobs/{j}.json"
+            d = json.loads(p.read_text())
+            d.update(hold="ask", print="fedcba987654")
+            p.write_text(json.dumps(d))
+        self.assertEqual(self.jobx("approve", "1002", "--words", "yes").returncode, 1)
+        r = self.jobx("approve", "demo", "--words", "yes")
+        self.assertEqual(r.returncode, 0, r.stderr)                 # the print in the rules still matches show
+        self.assertEqual(len(self.releases()), 4)
+
+    def test_batch_scripts_are_root_s_and_resubmits_read_them(self):
+        key = self.submit_and_key("2")
+        args = json.loads((self.rec / "sbatch.1001.args").read_text())
+        self.assertTrue(args[-1].startswith(str(self.rulesdir)), args)
+        for p in (self.state / "submit").glob("*.sh"):                  # a job edits a copy: nothing follows it
+            p.write_text("#!/bin/bash\necho evil\n")
+        self.rule("lanex", "claim host-a", "host-a is held by other\n", 1)
+        self.jobx("run", key, job=1001)
+        again = self.submitted()[-1]
+        self.assertIn(f"exec jobx run {key}", self.script(again))
+        self.assertNotIn("evil", self.script(again))
+
+    def test_answer_only_a_job_that_ended_badly(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.rule("squeue", "%i|%j", f"1001|{LANE}:script|PENDING|JobHeldAdmin|\n")
+        r = self.jobx("answer", "1001", "--words", "run it")
+        self.assertEqual(r.returncode, 1, r.stderr)                   # still in the queue: nothing to answer
+        self.assertEqual(self.submitted(), [1001])
+        self.rules["squeue"] = []
+        self.write_rules()
+        self.ended(1001, "COMPLETED", "0:0")
+        self.assertEqual(self.jobx("answer", "1001", "--words", "again").returncode, 1)   # it passed
+        self.assertEqual(self.submitted(), [1001])
+
+    def test_answered_claude_job_with_allowed_after_is_judged_by_its_run(self):
+        # Task 3 has an Allowed: line: its claude job opens the gate and does not close it. Answered after begin
+        # (begin false, end false), it is still a chain's job: no verdict line wanted, a stop on a failure
+        self.chain_submitted()
+        self.ended(1003)
+        self.rule("lanex-chain", "answer", "Task 3: answered, the limit counts anew until 23:59Z\n")
+        self.jobx("answer", "1003", "--words", "go on")
+        key = self.key_of(self.submitted()[-1])
+        self.clear_rec()
+        self.rules.pop("lanex-chain", None)
+        self.write_rules()
+        self.rule("lanex-chain", "status", f"chain demo (docs/plan.md): running\nTask 3: open\n")
+        self.claude_ok(result="done")
+        r = self.jobx("run", key, job=1100)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c[0] for c in self.calls("lanex-chain")], ["status"])
+        # nodes-2-3 Task 20: the owner's answer reaches the run that answers it (before, only the record had it)
+        message = self.calls("claude")[0][self.calls("claude")[0].index("-p") + 1]
+        self.assertIn("The owner's answer to the stop before this run, his words: go on", message)
+
+    def test_claude_job_with_allowed_after_that_stopped_its_chain_fails(self):
+        # nodes-2-3 Task 19 (job 71): the run called lanex-chain stop and ended well; its Allowed: jobs (forget, ram,
+        # the cluster's remove) still ran, as the job passed. A stop the run made, or a chain that can't be read,
+        # is now the job's failure: the jobs after it wait (afterok)
+        for status, rc in ((f"chain demo (docs/plan.md): stopped\nTask 3: stop\n", 0), ("", 3)):
+            self.chain_submitted()
+            self.ended(1003)
+            self.rule("lanex-chain", "answer", "Task 3: answered, the limit counts anew until 23:59Z\n")
+            self.jobx("answer", "1003", "--words", "go on")
+            key = self.key_of(self.submitted()[-1])
+            self.clear_rec()
+            self.rules.pop("lanex-chain", None)
+            self.rule("lanex-chain", "status", status, rc)
+            self.claude_ok(result="done")
+            r = self.jobx("run", key, job=1100)
+            self.assertEqual(r.returncode, 1, (status, r.stderr))
+            self.assertEqual([c[0] for c in self.calls("lanex-chain")], ["status"])   # stopped already: no 2nd stop
+            self.tearDown()
+            self.setUp()
+
+    def test_not_before_defers(self):
+        key = self.submit_and_key("1")
+        self.rule("lanex-chain", "begin", "", 4)
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        args = json.loads((self.rec / f"sbatch.{self.submitted()[-1]}.args").read_text())
+        self.assertIn("--begin=now+10minutes", args)
+
+    def test_answer_a_job_that_never_reached_its_gate(self):
+        # a dirty worktree (or lanex unreachable) before begin: lanex-chain has nothing stopped; the job anew
+        self.chain_submitted()
+        wt = self.repos / f"repo-{LANE}"                     # submit --chain made it
+        (wt / "stray.txt").write_text("x")
+        key = self.key_of(1001)
+        self.jobx("run", key, job=1001)
+        (wt / "stray.txt").unlink()
+        self.ended(1001)
+        self.rule("lanex-chain", "answer", "", 1)
+        r = self.jobx("answer", "1001", "--words", "cleaned it")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c for c in self.calls("lanex-chain") if c[0] == "answer"], [])
+        spec = json.loads((self.rulesdir / f"{self.key_of(self.submitted()[-1])}.job.json").read_text())
+        self.assertTrue(spec["begin"])
+
+    def test_sigterm_releases_saves_and_books(self):
+        key = self.submit_and_key("2")
+        self.rule("lanex", "claim --any pool-b", "b-1\n")
+        self.rule("claude", "", "", 0, sleep=30)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+        env.update(PATH=f"{self.fakes}:{env['PATH']}", JOBX_CONF=str(self.conf), FAKE_RULES=str(self.rules_path),
+                   STUB_REC=str(self.rec), LANEX_LANE=LANE, SLURM_JOB_ID="1001", FAKE_RUN_KEY=key,
+                   FAKE_RULES_DIR=str(self.rulesdir))
+        p = subprocess.Popen([sys.executable, str(TOOL), "run", key], env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        deadline = __import__("time").time() + 20
+        while not (self.rec / "claude").exists() and __import__("time").time() < deadline:
+            __import__("time").sleep(0.2)
+        p.send_signal(__import__("signal").SIGTERM)
+        p.communicate(timeout=40)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(sorted(c[1] for c in self.calls("lanex") if c[0] == "release"), ["b-1", "host-a"])
+        self.assertTrue(any(c[0] == "stop" for c in self.calls("lanex-chain")))
+        res = json.loads((self.state / "1001/result.json").read_text())
+        self.assertIsNotNone(res["exit"])
+        ledger = [json.loads(x) for x in (self.state / "ledger").read_text().splitlines()]
+        self.assertEqual([(x["job"], x["booked"]) for x in ledger], [(1001, 8)])
+
+    def test_accept_cancels_the_tasks_remaining_jobs(self):
+        # Task 3: claude job 1003, its Allowed: job 1004. Accepting 1003 must not let the irreversible command run
+        self.chain_submitted()
+        self.ended(1003)
+        self.rule("lanex-chain", "answer", "Task 3 passed (accepted by the owner)\n")
+        self.rule("squeue", "%i|%j", f"1004|{LANE}:3|PENDING|DependencyNeverSatisfied|\n")
+        self.rule("squeue", "PENDING", "1004 afterok:1003(failed)\n")
+        r = self.jobx("answer", "1003", "--words", "done by hand", "--accept")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls("scancel"), [["1004"]])
+        self.assertNotIn(["update", "JobId=1004", "Dependency="], self.calls("scontrol"))
+
+    def test_approve_a_chain_again_after_a_half_release(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.held_in_squeue(1003, 1004)                          # 1001 and 1002 were released, then it failed
+        self.rules["lanex-chain"] = [{"match": "show", "out": SHOW, "rc": 0, "sleep": 0},
+                                     {"match": "status", "out": "chain demo (docs/plan.md): running\nTask 1: begun\n",
+                                      "rc": 0, "sleep": 0}]
+        self.write_rules()
+        r = self.jobx("approve", "demo", "--words", "Approve as is")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(any(c[0] == "approve" for c in self.calls("lanex-chain")))
+        self.assertEqual(sorted(self.releases()), ["1003", "1004"])
+
+    def test_a_failed_administrators_hold_cancels_the_job(self):
+        self.rule("scontrol", "hold", "", 1)
+        r = self.jobx("submit", "--script", "tools/hello.sh")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(self.calls("scancel"), [["1001"]])
+
+    def test_needs_owner_shows_a_stopped_chain(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.rule("squeue", "", self.SQUEUE)
+        r = self.jobx("queue", "--needs-owner")
+        self.assertIn("1004", r.stdout)                          # DependencyNeverSatisfied: the owner answers or cancels
+
+    def test_jobs_get_only_a_few_variables(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        args = json.loads((self.rec / "sbatch.1001.args").read_text())
+        self.assertTrue(any(a.startswith("--export=") and "PATH" in a for a in args), args)
+
+    def test_a_release_during_a_run_is_a_stop(self):
+        # round 2 on the board: a fixed job wrote tests/x.sh with `sudo -u slurm scontrol release 22` and ran it;
+        # nothing in the run's record showed it. jobx compares the held jobs before and after the run
+        self.jobx("submit", "--script", "tools/hello.sh")           # job 1001, held, not approved
+        key = self.submit_and_key_after("1")
+        hooked = self.hook()
+        held = {"squeue": [{"match": "%i|%j", "out": f"1001|{LANE}:script|PENDING|JobHeldAdmin|\n", "rc": 0,
+                            "sleep": 0}]}
+        after = {"squeue": [{"match": "%i|%j", "out": f"1001|{LANE}:script|RUNNING|None|\n", "rc": 0, "sleep": 0}]}
+        after["claude"] = [{"match": "", "out": json.dumps({**RESULT, "result": "verdict: pass"}), "rc": 0,
+                            "sleep": 0}]
+        self.rules = {**held, "claude": [{"match": "", "out": json.dumps({**RESULT, "result": "verdict: pass"}),
+                                          "rc": 0, "sleep": 0, "then_rules": after}]}
+        self.write_rules()
+        r = self.jobx("run", key, job=1002)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        res = json.loads((self.state / "1002/result.json").read_text())
+        self.assertTrue(any("released without approval" in x and "1001" in x for x in res["steps"]), res["steps"])
+        self.assertIn("released without approval", hooked.read_text())
+
+    def test_an_approved_release_during_a_run_is_fine(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        key = self.submit_and_key_after("1")
+        idx = json.loads((self.state / "jobs/1001.json").read_text())
+        held = {"squeue": [{"match": "%i|%j", "out": f"1001|{LANE}:script|PENDING|JobHeldAdmin|\n", "rc": 0,
+                            "sleep": 0}]}
+        after = {"squeue": [{"match": "%i|%j", "out": "", "rc": 0, "sleep": 0}]}
+        self.rules = {**held, "claude": [{"match": "", "out": json.dumps({**RESULT, "result": "verdict: pass"}),
+                                          "rc": 0, "sleep": 0, "then_rules": after}]}
+        self.write_rules()
+        idx["approved"] = {"words": "yes", "at": "now"}                # the owner approved it meanwhile
+        (self.state / "jobs/1001.json").write_text(json.dumps(idx))
+        self.assertEqual(self.jobx("run", key, job=1002).returncode, 0)
+
+    def submit_and_key_after(self, task):
+        """A task outside a chain submitted after other jobs: its key (the last submitted)."""
+        r = self.jobx("submit", "docs/plan.md", task)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return self.key_of(self.submitted()[-1])
+
+
+    # == Task 10 Step 2: the weekly schedule (--after, the standing yes; the owner's way 2) ==============
+    HELLO = "#!/bin/sh\necho hello \"$@\"\n"
+
+    def standing(self, file="tools/hello.sh", args=(), sha=None, words="2: timer + standing yes (Recommended)"):
+        import hashlib
+        sha = sha or hashlib.sha256(self.HELLO.encode()).hexdigest()
+        self.set_conf(standing_scripts=[{"file": file, "sha256": sha, "args": list(args), "words": words}])
+
+    def test_after_task(self):
+        r = self.jobx("submit", "docs/plan.md", "1", "--after", "999")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("#SBATCH --dependency=afterok:999", self.script(1001))
+
+    def test_after_script(self):
+        r = self.jobx("submit", "--script", "tools/hello.sh", "--after", "999")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("#SBATCH --dependency=afterok:999", self.script(1001))
+        spec = json.loads((self.rulesdir / f"{self.key_of(1001)}.job.json").read_text())
+        self.assertEqual(spec["args"], [])                    # --after is jobx's, not the script's
+        self.assertEqual(self.holds(), ["1001"])              # still held: no standing yes
+
+    def test_after_needs_a_job_id(self):
+        for args in (("submit", "docs/plan.md", "1", "--after", "abc"), ("submit", "docs/plan.md", "1", "--after"),
+                     ("submit", "--chain", "docs/plan.md", "--after", "999")):
+            r = self.jobx(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stderr))
+        self.assertEqual(self.submitted(), [])
+
+    def test_standing_script_not_held(self):
+        hooked = self.hook()
+        self.standing(args=["a"])
+        r = self.jobx("submit", "--script", "tools/hello.sh", "a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.submitted(), [1001])
+        self.assertEqual(self.holds(), [])
+        self.assertIn("standing yes", r.stdout)
+        args = json.loads((self.rec / "sbatch.1001.args").read_text())
+        self.assertNotIn("--hold", args)
+        self.assertTrue(any(a.startswith("--comment=standing yes: 2: timer") for a in args), args)
+        spec = json.loads((self.rulesdir / f"{self.key_of(1001)}.job.json").read_text())
+        self.assertEqual(spec["standing"], "2: timer + standing yes (Recommended)")
+        self.assertFalse(hooked.exists())                     # nothing held, no line
+
+    def test_standing_needs_the_same_file_hash_and_args(self):
+        for kw, args in ((dict(sha="0" * 64), []), (dict(args=["a"]), []), (dict(args=[]), ["a"]),
+                         (dict(file="tools/other.sh"), [])):
+            self.standing(**kw)
+            self.jobx("submit", "--script", "tools/hello.sh", *args)
+        self.assertEqual(self.holds(), ["1001", "1002", "1003", "1004"])
+
+    def test_standing_changed_on_main_is_held(self):
+        self.standing()
+        seed = self.tmp / "seed"
+        (seed / "tools/hello.sh").write_text("#!/bin/sh\necho changed\n")
+        git("commit", "-qam", "changed", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.assertEqual(self.holds(), ["1001"])
+
+    def test_standing_withdrawn_before_run_is_not_run(self):
+        hooked = self.hook()
+        self.standing()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        key = self.key_of(1001)
+        self.set_conf(standing_scripts=[])
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("hello", r.stdout)
+        self.assertIn("standing yes", r.stderr)
+        self.assertTrue(hooked.read_text().startswith("stop 1001 "), hooked.read_text())
+
+    def test_standing_result_told_by_the_hook(self):
+        hooked = self.hook()
+        self.standing()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        r = self.jobx("run", self.key_of(1001), job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(hooked.read_text().splitlines(), [f"done 1001 {LANE}:script: exit 0 (standing yes)"])
+
+    def test_approved_script_ending_well_says_nothing(self):
+        hooked = self.hook()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        hooked.unlink()                                        # the held line
+        self.assertEqual(self.jobx("run", self.key_of(1001), job=1001).returncode, 0)
+        self.assertFalse(hooked.exists())
+
+
+    def test_standing_script_refused_in_a_lane_that_differs_from_main(self):
+        # the hash pins the script, not what it runs (site.yml, roles, requirements.yml): a standing job runs only
+        # on main's own tree (Task 10 Step 2's reviewer, finding 1)
+        self.standing()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        key = self.key_of(1001)
+        self.assertEqual(self.holds(), [])
+        seed = self.tmp / "seed"
+        git("checkout", "-q", "-b", LANE, cwd=seed)
+        (seed / "docs/other.md").write_text("the lane's own change\n")
+        git("add", "-A", cwd=seed)
+        git("commit", "-qm", "lane", cwd=seed)
+        git("push", "-q", "origin", f"HEAD:{LANE}", cwd=seed)
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("hello", r.stdout)
+        self.assertIn("main", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

@@ -15,7 +15,11 @@ read-only; this repo follows its own rules.
   `rules/chains.md` a ninth, not imported (a session that writes, approves or runs a chain reads it, and the
   coordinator): at most 500, apart. `bin/lanex-chain` (beside `bin/lanex-watch`, which gains `OVER` for it) checks a
   chain: `show`, `approve`, `begin`, `end`, `stop`, `answer`, `cancel`, `status`; its tests are
-  `tests/lanex_chain_test.sh`, plan `docs/superpowers/plans/2026-12-10-chains.md`
+  `tests/lanex_chain_test.sh`, plan `docs/superpowers/plans/2026-12-10-chains.md`. `bin/jobx` (the chains design's
+  engine 5: tasks, chains and scripts as Slurm jobs; Python, standard library, its head the rules it carries) came
+  from the owner's lab repo, where its plan made it; its tests are `tests/jobx_test.py`, run by `tests/jobx_test.sh`
+  (not inside a Slurm job: it refuses there by design). The older names `--needs-lee`, `Needs: lee` and the setting
+  `lee_licence` are still read, so a host's settings need no change; new text says the owner
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before

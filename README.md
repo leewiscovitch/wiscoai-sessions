@@ -15,6 +15,7 @@ any one lab in it.
 | `rules/chains.md` | tasks the owner approved once to run in a row, each checked by `bin/lanex-chain` (`show`, `approve`, `begin`, `end`, `stop`, `answer`, `cancel`, `status`); **not imported**: read by a session that writes, approves or runs a chain, and by the coordinator |
 | `bin/lanex` | lanes, claims, the board, merge and close (one file; usage in its head) |
 | `bin/lanex-chain` | the chain checker (usage and record in its head); `bin/lanex-watch` waits for a lane that needs the coordinator, `OVER` for a chain's task past its limit |
+| `bin/jobx` | a plan's task, a chain or a script run as Slurm jobs, the owner's yes a held job released (Python, standard library; every rule it carries in its head); `rules/chains.md` "With a job runner". On a job runner a project installs it root's (a job must not change the tool that runs it) with its settings in `/etc/jobx/jobx.json`. Tests: `tests/jobx_test.py`, by `tests/jobx_test.sh` |
 | `hooks/memory-sync` | keeps the notes' folder in step between machines (`SessionStart`, `SessionEnd`) |
 | `template/` | a new project's start: `AGENTS.md`, `docs/log/.gitkeep`, `.lanex/check` |
 | `test`, `tests/*_test.sh` | the runner and one file per part |

@@ -372,7 +372,8 @@ the contract (`docs/lanex/`) now; the plan adds a status note to the lanex plan 
 > plan on `main` (a `Run:` line per command a fixed job may run; an `Allowed:` line is a script job of its own,
 > never run by a model); the owner's side (`approve`, `answer`, `cancel`, each with his words) refuses inside a
 > job. What a chain written for jobs must mind is that lab's "Writing a chain for jobs". The coordinator's part
-> is in `rules/chains.md`. `jobx` and its tests move into this repo next (`bin/jobx`, beside `bin/lanex-chain`)
+> is in `rules/chains.md`. `jobx` and its tests moved into this repo on 2026-12-12 (`bin/jobx`, beside `bin/lanex-chain`;
+> `tests/jobx_test.py`); the lab keeps its role and installs it from its clone of this repo
 
 The owner: "once I have a slurm cluster setup, you could setup jobs/tasks as slurm jobs? and then you're just
 feeding/reading from it?" Yes, and the format is kept so that a chain moves with no rewrite. Each segment is a
