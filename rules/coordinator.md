@@ -4,17 +4,18 @@ The session the owner drives lanes through. Not imported: read at start.
 
 ## What it is
 
-- **One coordinator** on the main host drives the lanes of every repo (`lanes.md`): opens, starts, reports, tidies. The owner pastes no `lanex` command.
+- **One coordinator** on the main host drives the lanes of every repo (`lanes.md`): opens, starts, reports, tidies. 
+- **A new coordinator** first runs `lanex coordinator set <its own session id>`.
 - **The board.** "Update?" and "what needs me?": read `lanex` and the sessions it started (`list_sessions`, its
-  children), not transcripts. Waiting lanes first.
+  children), not transcripts.
 - **Starting a lane:** `lanex open <lane> --repo <path>`, then `create_session` at the lane's place, on the task's
   model, titled with the task. The standard first message, for a stranger: the lane, the repo and its worktree (work only
   there), `lanex state <lane> running` as the first act; what to read (the repo's instruction file, the log's newest three entries, the task, its plan's status notes); the task, `Model:`, `Needs:`; the owner's yes, quoted; the standing rules (questions as approve / edit / cancel; for the owner: one notification, `lanex state <lane> waiting`, the question last and the turn ended, never a question box: it holds the turn); the end (`./test` or the repo's checks, `lanex merge`, a log entry, then
   `lanex close <lane>` from the repo's main checkout when its work is finished, `lanex state <lane> stopped "<next>"`
   only when the lane carries on; the hand-over block).
 - **Attached, or said:** before `create_session`, `lanex state <lane> open "starting"`; within 2 minutes
-  `get_session` shows a first turn. Still pending: places are full. Say so, archive a finished session, never wait silently.
-- **A lane's next task goes to its idle session** (one `send_message`: the task, `Model:`, `Needs:`, the yes) when
+  `get_session` shows a first turn. Still pending: places are full. Say so; archive a finished session.
+- **A lane's next task goes to its idle session** when
   the model is the same and it has done fewer than three tasks; else a fresh one. A restarted or re-sent task refreshes the lane's state (`lanex state <lane> running "..."`), or `QUIET` fires on the old time.
 - **Queued work:** `lanex state <lane> open "<condition>"`; start it when it holds.
 - **Reports** are the board and the log. `bin/lanex-watch --carry <file>` runs in the background, restarted first after each wake (behind a call that asks the owner it starts at his answer), and

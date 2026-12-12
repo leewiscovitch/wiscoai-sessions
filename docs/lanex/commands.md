@@ -312,6 +312,20 @@ free: host-e, camera     reserved: host-d for console from 18:00
   stored), `[]`, `false` or `0`. `reason` is the reason's text for a queued lane, else `""`. `alive` is `yes`,
   `lost`, `silent` or `""` (no session). The lanes are in the board's order, the things in the order of `things`.
 
+### `lanex coordinator set <session-id> [--note "<text>"]`, `lanex coordinator [--history|--line]`
+
+- `set` writes the current coordinator (`session`, `since` now, `host`, `note`) and keeps the one before it as
+  history (`format.md`, `coordinator`). A bad id, no id, a second word, `--note` with no text: exit 2. Journal:
+  `coordinator - <session>`
+- Bare: the current one, four lines `session=<id>`, `since=<time>`, `host=<host>`, `note=<text>` (no `note=` line
+  when empty), exit 0; none set: `lanex: no coordinator set`, exit 1. With the primary out of reach, the local copy,
+  its first line saying so
+- `--history`: one line per coordinator, newest first, the current one first: `<since> <session> <host> <note>`;
+  none set: exit 1
+- `--line`: the one line `coordinator: <session> (since <time>)`, nothing when none is set, exit 0 and no stale
+  line: for the `SessionStart` hook (`hooks.md`). A job runner or another host reads the main host's board the way
+  every read does. The bash `lanex` keeps the two files in its own state folder: this host only
+
 ## Setting up
 
 ### `lanex setup --remote <name> <URL> [--primary]`

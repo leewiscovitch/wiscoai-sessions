@@ -20,24 +20,25 @@ import (
 var version = "0.1.0-dev"
 
 var commands = map[string]func(args []string, stdout io.Writer) error{
-	"claim":   lanes.ClaimCmd,
-	"release": lanes.ReleaseCmd,
-	"list":    lanes.ListCmd,
-	"thing":   lanes.ThingCmd,
-	"open":    lanes.OpenCmd,
-	"state":   lanes.StateCmd,
-	"show":    lanes.ShowCmd,
-	"merge":   lanes.MergeCmd,
-	"push":    lanes.PushCmd,
-	"close":   lanes.CloseCmd,
-	"log":     lanes.LogCmd,
-	"ask":     lanes.AskCmd,
-	"hook":    hook.Cmd,
-	"beat":    beat.Cmd,
-	"setup":   setupCmd,
-	"migrate": lanes.MigrateCmd,
-	"primary": primaryCmd,
-	"doctor":  doctorCmd,
+	"claim":       lanes.ClaimCmd,
+	"release":     lanes.ReleaseCmd,
+	"list":        lanes.ListCmd,
+	"thing":       lanes.ThingCmd,
+	"open":        lanes.OpenCmd,
+	"state":       lanes.StateCmd,
+	"show":        lanes.ShowCmd,
+	"merge":       lanes.MergeCmd,
+	"push":        lanes.PushCmd,
+	"close":       lanes.CloseCmd,
+	"log":         lanes.LogCmd,
+	"coordinator": lanes.CoordinatorCmd,
+	"ask":         lanes.AskCmd,
+	"hook":        hook.Cmd,
+	"beat":        beat.Cmd,
+	"setup":       setupCmd,
+	"migrate":     lanes.MigrateCmd,
+	"primary":     primaryCmd,
+	"doctor":      doctorCmd,
 }
 
 const help = `lanex [--wide|--json]
@@ -56,6 +57,7 @@ lanex merge [<lane>] [--no-wait]
 lanex push [main|HEAD] [--no-wait]
 lanex close [<lane>] [--gone]
 lanex log <slug> [--lane <lane>]
+lanex coordinator set <session-id> [--note "<text>"] | lanex coordinator [--history|--line]
 lanex ask "<question>" [--lane <lane>]
 lanex hook start|ask|prompt|turn-end|end
 lanex beat

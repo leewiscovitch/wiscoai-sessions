@@ -1,7 +1,8 @@
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [ { "type": "command", "command": "lanex hook start", "timeout": 5 } ] }
+      { "hooks": [ { "type": "command", "command": "lanex hook start", "timeout": 5 } ] },
+      { "hooks": [ { "type": "command", "command": "lanex coordinator --line", "timeout": 5 } ] }
     ],
     "CwdChanged": [
       { "hooks": [ { "type": "command", "command": "lanex hook start", "timeout": 5 } ] }

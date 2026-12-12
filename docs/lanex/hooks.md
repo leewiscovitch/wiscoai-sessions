@@ -39,6 +39,7 @@ A command the session program runs at an event. The event's data arrives as one 
 | The spec's row | Event (matcher) | Calls | Fields used |
 |---|---|---|---|
 | a session starts | `SessionStart` (any `source`: `startup`, `resume`, `clear`, `compact`, `fork`) | `lanex hook start` | `session_id`, `cwd` |
+| a session starts: whom to report to | `SessionStart` | `lanex coordinator --line`, or `hooks/coordinator-line` (the same, quiet and under a timeout when `lanex` is missing or slow) | none; prints `coordinator: <id> (since <time>)` into the session, nothing when none is set |
 | a session enters a lane's folder later | `CwdChanged` | `lanex hook start` | `session_id`, `cwd` (also `old_cwd`, `new_cwd`) |
 | the question dialog is about to open | `PreToolUse` (`AskUserQuestion`) | `lanex hook ask` | `tool_input.questions[].question` |
 | the owner answers the dialog | `PostToolUse` (`AskUserQuestion`), `PostToolUseFailure` (`AskUserQuestion`) | `lanex hook prompt` | none |
@@ -145,7 +146,8 @@ For the user's or the managed settings file of every host that runs sessions (Ta
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [ { "type": "command", "command": "lanex hook start", "timeout": 5 } ] }
+      { "hooks": [ { "type": "command", "command": "lanex hook start", "timeout": 5 } ] },
+      { "hooks": [ { "type": "command", "command": "lanex coordinator --line", "timeout": 5 } ] }
     ],
     "CwdChanged": [
       { "hooks": [ { "type": "command", "command": "lanex hook start", "timeout": 5 } ] }

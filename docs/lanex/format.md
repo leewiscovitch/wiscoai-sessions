@@ -30,6 +30,8 @@ claims/<thing>          who holds a thing
 lanes/<lane>            a lane
 reservations/<id>       a thing kept for a lane or the owner for a window
 closed/<date>-<lane>    a closed lane's last record
+coordinator             the session lanes and jobs report to
+coordinators/<since>-<n> the earlier coordinators
 ```
 
 An empty folder does not exist in git; a missing folder reads as empty.
@@ -141,6 +143,19 @@ by any writing `lanex` once `until=` is past.
 | `until` | when it ends (missing: until `unreserve`) |
 | `why` | a text |
 
+### `coordinator`, `coordinators/<since>-<n>`
+
+A record, and the folder of its earlier versions. Written by `coordinator set`, which first moves the file
+`coordinator` to `coordinators/<its since without colons>-<n>` (`n` from 1: the next free, for two sets in one
+second), then writes the new one. A missing file reads as "none set".
+
+| Key | Value |
+|---|---|
+| `session` | the session's id (`^[A-Za-z0-9][A-Za-z0-9_.:-]*$`) |
+| `since` | when it was set |
+| `host` | the host that set it |
+| `note` | free text, left out when empty |
+
 ### `closed/<date>-<lane>`
 
 The lane's record as it was when it was closed (`<date>` the UTC day, `2026-12-07`; a second lane of that name on
@@ -211,6 +226,7 @@ separated by one space; `<lane>` is `-` when the command is about no lane. Nothi
 | `doctor -` | `doctor`, when it merged |
 | `thing-add - <thing>` | `thing add` |
 | `thing-rm - <thing>` | `thing rm` |
+| `coordinator - <session>` | `coordinator set` |
 | `limit - <key>` | `limit` |
 | `claim <lane> <thing>` | `claim` |
 | `release <lane> <thing>` | `release` of a claim that was not lent (`<lane>`: who held it) |

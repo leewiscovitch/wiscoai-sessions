@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Prints one line, "coordinator: <id> (since <time>)", when the board names a coordinator; nothing otherwise.
+# Run as a SessionStart hook (its stdout goes into the session). Usage: coordinator-line [<lanex command>]
+# (default: lanex). Exit codes: 0 always. Promises: quiet when none is set, when lanex is missing or fails; never
+# slow (the whole call under COORDINATOR_LINE_TIMEOUT seconds, default 4: the board read may fetch).
+# Rule it carries: a session started or reloaded on its own learns whom to report to, from the board, not from chat.
+set -u
+cmd=${1:-lanex}
+command -v "$cmd" > /dev/null 2>&1 || exit 0
+timeout -k 1 "${COORDINATOR_LINE_TIMEOUT:-4}" "$cmd" coordinator --line 2> /dev/null | head -n 1
+exit 0
