@@ -137,6 +137,13 @@ new_plan; mod 's/^(Limit: 10m)$/\1   /'
 [ "$(print_of)" = "$a" ] || miss "trailing spaces changed the fingerprint"
 new_plan; mod 's/^Model: sonnet · Needs: nothing$/Model: opus · Needs: nothing/'
 [ "$(print_of)" = "$a" ] || miss "a change to Task 1 changed the fingerprint"
+new_plan; mod 's/^Model: sonnet · Needs: nothing · Limit: 5m$/&\nCredit: yes/'
+show_chain
+[ "$rc" = 0 ] || miss "a Credit: line: exit $rc ($err)"
+[ "$(print_of)" != "$a" ] || miss "a Credit: line kept the fingerprint"
+yes_print=$(print_of)
+new_plan; mod 's/^Model: sonnet · Needs: nothing · Limit: 5m$/&\nCredit: no/'
+[ "$(print_of)" != "$yes_print" ] || miss "a changed Credit: word kept the fingerprint"
 new_plan; mod 's/^Some text before the chain\./Other text./'
 [ "$(print_of)" = "$a" ] || miss "text before Chain: changed the fingerprint"
 new_plan; mod 's/^Expect: `test -e "\$CHAIN_T\/old"` exit 1/Expect: `test -e "$CHAIN_T\/older"` exit 1/'

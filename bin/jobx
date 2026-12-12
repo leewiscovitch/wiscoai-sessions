@@ -3,9 +3,11 @@
 released. It only starts things and carries exit codes: `lanex-chain` stays the gate (its checks, fingerprints and
 verdicts), `lanex` stays the truth for claims.
 
-  jobx submit <plan> <task> [--lane <lane>] [--repo <repo>] [--after <job>]   one task: a claude job (and a
-                                 script job per Allowed:); --after: it starts once <job> passed (afterok)
-  jobx submit --chain <plan> [<chain>] [--lane ..] [--repo ..]  every task of the lane's chain, joined by afterok
+  jobx submit <plan> <task> [--lane <lane>] [--repo <repo>] [--after <job>] [--credit|--plan]   one task: a
+                                 claude job (and a script job per Allowed:); --after: it starts once <job> passed
+                                 (afterok); --credit / --plan: what the job wants of the API credit (see below)
+  jobx submit --chain <plan> [<chain>] [--lane ..] [--repo ..] [--credit|--plan]  every task of the lane's chain,
+                                 joined by afterok
   jobx submit --script <file> [args ...] [--lane ..] [--repo ..] [--after <job>]  a script of the repo, as it is
                                  on main; held, unless the owner's standing yes names it (file, sha256, args)
   jobx queue [--needs-owner]     the queue in plain words; --needs-owner (or --needs-lee): the held jobs only,
@@ -26,6 +28,14 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   job is: kind, lane, task, model, mode, needs, command, why it is held, the chain's fingerprint) and <key>.sh (the
   batch script; a resubmit is built from it). The run reads them and cannot change them; `approve` and `answer`
   read the hold and the fingerprint from them, never from the index (the user's).
+- The credit (the submit's side only; the run's side is a later task): a task's head line `Credit: yes` or
+  `Credit: no` (beside `Model:`, or joined by ` · `; another word is refused at submit, exit 2) and the flags
+  `--credit` / `--plan` (both together: exit 2) say what a claude job wants; `Credit: no` and `--plan` win over
+  everything, then `Credit: yes` or `--credit`, else `default` (the model decides, at the run). The word is kept in
+  <key>.job.json as `credit` and shown by `show`. With a `credit` block in the settings a claude job gets a second
+  rules file, <key>.credit.json: the first plus `apiKeyHelper` = the block's `key_helper`, root's like the first,
+  so the run chooses between two files it cannot change. With no block: one file, as before, and nothing else
+  changes. Why: the key reaches a run only through a file the run cannot change.
 - `run` runs only its own job's key (Slurm's `Command=` for SLURM_JOB_ID names the key's script), passes
   `--setting-sources user` (a worktree's .claude/settings*.json never widens a job), and on Slurm's SIGTERM releases
   its claims, stops a begun segment and books a killed run at its budget. A `Not before:` (begin's 4) defers it.
@@ -76,7 +86,8 @@ partition, account, mem_mb, margin_minutes (Slurm's --time is the task's Limit: 
 too), base_allow, deny, sudo (the prefix, a
 list), rules_owner and rules_group (root), slurm_user, retry_minutes, seconds_per_minute (60; the tests' seam for a
 limit's length), day_cap_usd (none: no cap), hooks_dir, cgroup_file (/proc/self/cgroup; the tests' seam), limit_retry_minutes,
-standing_scripts (the owner's standing yes: a list of {file, sha256, args, words}; none: every script is held).
+standing_scripts (the owner's standing yes: a list of {file, sha256, args, words}; none: every script is held),
+credit (a block; `submit` reads its key_helper, the helper that prints the key; none: no job is on the credit).
 
 Exit codes: 0 done; 1 refused (inside or outside a job, a plan not on main, a dirty worktree, a script changed, a
 deny-list Run: line, a miss); 2 usage, an unknown task, a task without Model: or Limit:; 3 its own state failed;
@@ -273,7 +284,7 @@ def tasks_of(text):
                 key, value = key.strip(), value.strip()
                 if not sep:
                     continue
-                if key in ("Model", "Limit", "Needs"):
+                if key in ("Model", "Limit", "Needs", "Credit"):
                     fields[key] = value
                 elif key in ("Run", "Allowed", "Ask"):
                     fields[key].append(value)
@@ -284,6 +295,11 @@ def tasks_of(text):
         t.update(fields)
         del t["lines"]
     return out
+
+
+def credit_word_ok(n, t):
+    if t.get("Credit") not in (None, "yes", "no"):
+        raise Refused(2, f"Task {n}: Credit: takes yes or no, not '{t['Credit']}'")
 
 
 def unquote(value):
@@ -452,6 +468,35 @@ def put_root(c, name, data):
         raise Refused(3, f"cannot write {dest}: {r.stderr.strip()}")
 
 
+def credit_block(c):
+    """The settings' `credit` block (a dict), or None: with none, no job is on the credit and nothing is written."""
+    block = c.get("credit")
+    return block if isinstance(block, dict) else None
+
+
+def put_credit_rules(c, key, spec, settings):
+    """With a `credit` block in the settings, a claude job's second rules file <key>.credit.json: the first plus
+    `apiKeyHelper`, root's like the first, so the run chooses between two files it cannot change. None for a
+    script job or without the block."""
+    block = credit_block(c)
+    if block is None or spec.get("kind") != "claude":
+        return
+    helper = block.get("key_helper")
+    if not isinstance(helper, str) or not helper:
+        raise Refused(3, "the settings' credit block has no key_helper: nothing submitted")
+    put_root(c, f"{key}.credit.json", {**settings, "apiKeyHelper": helper})
+
+
+def credit_wish(word, flag):
+    """What a job wants of the credit, fixed at submit: `no` (Credit: no, or --plan: always wins), `yes` (Credit:
+    yes or --credit) or `default` (the model decides, at the run)."""
+    if word == "no" or flag == "plan":
+        return "no"
+    if word == "yes" or flag == "credit":
+        return "yes"
+    return "default"
+
+
 def new_key(lane):
     return f"{lane}-{utcnow():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
 
@@ -488,8 +533,9 @@ def oneline(text):
 
 
 class Submitter:
-    def __init__(self, c, lane, repo, clone, plan=None, fingerprint=None):
+    def __init__(self, c, lane, repo, clone, plan=None, fingerprint=None, credit_flag=None):
         self.c, self.lane, self.repo, self.clone, self.plan = c, lane, repo, clone, plan
+        self.credit_flag = credit_flag                # "credit", "plan" or None: submit's --credit / --plan
         self.fingerprint = fingerprint
         self.state = pathlib.Path(c["state_dir"])
         self.rules = pathlib.Path(c["rules_dir"])
@@ -500,6 +546,7 @@ class Submitter:
         spec = {**spec, "key": key, "lane": self.lane, "repo": self.repo, "hold": hold if held else "",
                 "print": self.fingerprint}
         put_root(self.c, f"{key}.json", settings)
+        put_credit_rules(self.c, key, spec, settings)
         put_root(self.c, f"{key}.job.json", spec)
         lines = ["#!/bin/bash",
                  f"#SBATCH --job-name={name}",
@@ -538,6 +585,7 @@ class Submitter:
         if not mins:
             raise Refused(2, f"Task {n} has no Limit: line (a number and s, m or h)")
         model = t["Model"].split()[0]
+        credit_word_ok(n, t)
         fixed = model in self.c["fixed_models"]
         runs = [bash_rule(unquote(x)) for x in t["Run"]]
         for r in runs:
@@ -570,6 +618,7 @@ class Submitter:
             hold, why = "", ""
         jid = self.job({**base, "kind": "claude", "model": model, "profile": "fixed" if fixed else "judged",
                         "mode": "dontAsk" if fixed else "auto", "allow": allow, "begin": chain is not None,
+                        "credit": credit_wish(t.get("Credit"), self.credit_flag),
                         "end": chain is not None and not allowed, "after_me": allowed},
                        {"permissions": {"allow": allow}}, f"{self.lane}:{n}", licences, total, after, bool(hold),
                        why, hold)
@@ -589,7 +638,7 @@ class Submitter:
 
 def cmd_submit(c, args):
     refuse_inside(c, "submit")
-    opts, pos, mode = {}, [], "task"
+    opts, pos, mode, flags = {}, [], "task", []
     rest = list(args)
     while rest:
         a = rest.pop(0)
@@ -601,8 +650,13 @@ def cmd_submit(c, args):
             mode = "chain"
         elif a == "--script" and not pos:
             mode = "script"
+        elif a in ("--credit", "--plan") and mode != "script":        # a script's own arguments pass through
+            flags.append(a[2:])
         else:
             pos.append(a)
+    if len(set(flags)) > 1:
+        raise Refused(2, "--credit and --plan together: a job wants one or the other")
+    flag = flags[0] if flags else None
     after = opts.get("after")
     if after is not None:
         if not re.match(r"^[0-9]+$", after):
@@ -652,7 +706,7 @@ def cmd_submit(c, args):
             raise Refused(2, f"Task {', '.join(missing)} not in {plan} on main")
         for n in order:                       # every task checked before any job is submitted
             Submitter(c, lane, repo, clone, plan).check(n, tasks[n])
-        s = Submitter(c, lane, repo, clone, plan, fp.group(1) if fp else None)
+        s = Submitter(c, lane, repo, clone, plan, fp.group(1) if fp else None, flag)
         last = None
         for n in order:
             last = s.task_jobs(n, tasks[n], last, chain=name, approved=approved)
@@ -669,10 +723,10 @@ def cmd_submit(c, args):
     # for any other, and its begin refuses one
     cur = chain_state(lane, clone)
     if cur and cur["approved"] and cur["plan"] == plan and pos[1] in cur["tasks"]:
-        Submitter(c, lane, repo, clone, plan).task_jobs(pos[1], tasks[pos[1]], after, chain=cur["name"],
-                                                         approved=True)
+        Submitter(c, lane, repo, clone, plan, credit_flag=flag).task_jobs(pos[1], tasks[pos[1]], after,
+                                                                          chain=cur["name"], approved=True)
     else:
-        Submitter(c, lane, repo, clone, plan).task_jobs(pos[1], tasks[pos[1]], after)
+        Submitter(c, lane, repo, clone, plan, credit_flag=flag).task_jobs(pos[1], tasks[pos[1]], after)
     return 0
 
 
@@ -748,6 +802,7 @@ def _check(self, n, t):
         raise Refused(2, f"Task {n} has no Model: line")
     if not minutes(t.get("Limit")):
         raise Refused(2, f"Task {n} has no Limit: line (a number and s, m or h)")
+    credit_word_ok(n, t)
     for r in [bash_rule(unquote(x)) for x in t["Run"]]:
         why = run_line_refused(r, self.c["deny"])
         if why:
@@ -1272,6 +1327,7 @@ def cmd_show(c, args):
         print(f"Task {spec['task']} of {spec.get('plan')}: {spec.get('title')}"
               f"{', chain ' + spec['chain'] if spec.get('chain') else ''}")
     if spec.get("kind") == "claude":
+        print(f"credit: {spec.get('credit', 'default')}")
         print(f"rights: {spec.get('profile')} ({spec.get('mode')}); allowed: "
               f"{', '.join(settings.get('permissions', {}).get('allow', [])) or 'nothing beyond the mode'}")
     elif spec.get("command"):
@@ -1480,6 +1536,7 @@ def cmd_answer(c, args):
                          "to accept: cancel the job instead")
     key2 = new_key(spec["lane"])
     put_root(c, f"{key2}.json", settings)
+    put_credit_rules(c, key2, spec, settings)
     put_root(c, f"{key2}.job.json", {**spec, "key": key2, "begin": begin, "answered": words})
     new = resubmit(c, key, target, [], f"answer to {target}: {words}", key2)
     note_index(c, target, "answered", {"words": words, "new": int(new)})

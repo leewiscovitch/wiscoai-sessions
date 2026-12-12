@@ -311,6 +311,110 @@ class Jobx(unittest.TestCase):
         self.assertNotIn("Bash(git status)", settings.get("permissions", {}).get("allow", []))
         self.assertEqual(spec["needs"], [{"thing": "host-a"}, {"pool": "pool-b"}])
 
+    # -- Credit: (jobs on the API credit, the submit's side) ------------------------------------------------------
+    CREDIT = {"key_helper": "/opt/x/key-helper", "reserve": ["reserve"], "settle": ["settle"],
+              "exhausted": ["exhausted"], "models": ["sonnet"]}
+
+    def credit_of(self, job):
+        key = self.key_of(job)
+        return json.loads((self.rulesdir / f"{key}.job.json").read_text()).get("credit")
+
+    def credit_plan(self, *tasks):
+        self.push_plan(PLAN + "".join(tasks))
+
+    def test_credit_head_line_words(self):
+        self.credit_plan(
+            "\n### Task 7: asks\n\nModel: sonnet · Needs: nothing · Limit: 5m\nCredit: yes\n",
+            "\n### Task 8: refuses\n\nModel: opus · Credit: no · Needs: nothing · Limit: 5m\n")
+        for task, want in (("7", "yes"), ("8", "no"), ("1", "default")):
+            self.clear_rec()
+            r = self.jobx("submit", "docs/plan.md", task)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.credit_of(self.submitted()[-1]), want, task)
+
+    def test_credit_other_word_refused_at_submit(self):
+        self.credit_plan("\n### Task 7: odd\n\nModel: sonnet · Needs: nothing · Limit: 5m\nCredit: maybe\n")
+        r = self.jobx("submit", "docs/plan.md", "7")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("Credit", r.stderr)
+        self.assertEqual(self.submitted(), [])
+
+    def test_credit_other_word_refuses_a_whole_chain(self):
+        self.credit_plan("\n### Task 7: odd\n\nModel: sonnet · Needs: nothing · Limit: 5m\nCredit: maybe\n")
+        self.rule("lanex-chain", "show", SHOW.replace("Task 3:", "Task 7:"))
+        r = self.jobx("submit", "--chain", "docs/plan.md")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.submitted(), [])
+
+    def test_credit_flags(self):
+        self.credit_plan(
+            "\n### Task 7: asks\n\nModel: sonnet · Needs: nothing · Limit: 5m\nCredit: yes\n",
+            "\n### Task 8: refuses\n\nModel: sonnet · Needs: nothing · Limit: 5m\nCredit: no\n")
+        for args, want in ((("1", "--credit"), "yes"), (("1", "--plan"), "no"), (("7", "--plan"), "no"),
+                           (("8", "--credit"), "no")):
+            self.clear_rec()
+            r = self.jobx("submit", "docs/plan.md", *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.credit_of(self.submitted()[-1]), want, args)
+
+    def test_credit_and_plan_flags_together_refused(self):
+        r = self.jobx("submit", "docs/plan.md", "1", "--credit", "--plan")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("together", r.stderr)
+        self.assertEqual(self.submitted(), [])
+
+    def test_credit_block_writes_two_rules_files(self):
+        self.set_conf(credit=self.CREDIT)
+        r = self.jobx("submit", "docs/plan.md", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        key = self.key_of(1001)
+        plain = json.loads((self.rulesdir / f"{key}.json").read_text())
+        both = json.loads((self.rulesdir / f"{key}.credit.json").read_text())
+        self.assertNotIn("apiKeyHelper", plain)
+        self.assertEqual(both, {**plain, "apiKeyHelper": "/opt/x/key-helper"})
+        for name in (f"{key}.json", f"{key}.credit.json"):     # both root's, as the one is today
+            self.assertEqual((self.rulesdir / name).stat().st_mode & 0o777, 0o644)
+        installs = [c for c in self.calls("sudo") if "install" in c]
+        self.assertTrue(any(c[-1].endswith(f"{key}.credit.json") for c in installs), installs)
+
+    def test_no_credit_block_one_file_as_today(self):
+        r = self.jobx("submit", "docs/plan.md", "1", "--credit")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        key = self.key_of(1001)
+        self.assertEqual(sorted(p.name for p in self.rulesdir.iterdir()),
+                         sorted([f"{key}.json", f"{key}.job.json", f"{key}.sh"]))
+
+    def test_credit_block_script_job_has_no_second_file(self):
+        self.set_conf(credit=self.CREDIT)
+        self.jobx("submit", "--script", "tools/hello.sh")
+        key = self.key_of(1001)
+        self.assertFalse((self.rulesdir / f"{key}.credit.json").exists())
+
+    def test_credit_block_without_a_key_helper_refused(self):
+        self.set_conf(credit={"reserve": ["reserve"]})
+        r = self.jobx("submit", "docs/plan.md", "1")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("key_helper", r.stderr)
+        self.assertEqual(self.submitted(), [])
+
+    def test_credit_block_answer_keeps_both_files(self):
+        self.set_conf(credit=self.CREDIT)
+        self.jobx("submit", "docs/plan.md", "1")
+        self.ended(1001)
+        r = self.jobx("answer", "1001", "--words", "try again")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        key2 = self.key_of(self.submitted()[-1])
+        both = json.loads((self.rulesdir / f"{key2}.credit.json").read_text())
+        self.assertEqual(both["apiKeyHelper"], "/opt/x/key-helper")
+        self.assertEqual(self.credit_of(self.submitted()[-1]), "default")
+
+    def test_credit_show_says_what_the_job_wants(self):
+        self.jobx("submit", "docs/plan.md", "1", "--credit")
+        self.rule("squeue", "", "1001|demo-lane:1|PENDING|Licenses|session:1\n")
+        r = self.jobx("show", "1001")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("credit: yes", r.stdout)
+
     def test_submit_refuses_a_run_line_on_the_deny_list(self):
         r = self.jobx("submit", "docs/plan.md", "4")
         self.assertEqual(r.returncode, 1)

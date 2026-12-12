@@ -19,7 +19,10 @@ read-only; this repo follows its own rules.
   engine 5: tasks, chains and scripts as Slurm jobs; Python, standard library, its head the rules it carries) came
   from the owner's lab repo, where its plan made it; its tests are `tests/jobx_test.py`, run by `tests/jobx_test.sh`
   (not inside a Slurm job: it refuses there by design). The older names `--needs-lee`, `Needs: lee` and the setting
-  `lee_licence` are still read, so a host's settings need no change; new text says the owner
+  `lee_licence` are still read, so a host's settings need no change; new text says the owner. A task's head line
+  `Credit: yes|no` and `jobx submit --credit|--plan` say whether a job wants the API credit; the settings' `credit`
+  block (its `key_helper`) makes `submit` write a second rules file, `<key>.credit.json`; with no block nothing
+  changes (the run's side is the next task)
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before
