@@ -361,6 +361,19 @@ the contract (`docs/lanex/`) now; the plan adds a status note to the lanex plan 
 
 ### Engine 5: a batch scheduler (the next phase)
 
+> **Built, 2026-12-10 to 12, in the adopting lab's own repo** (its job runner's design and plan, its
+> `docs/jobs.md`): the engine is `jobx`, on a one-machine Slurm cluster that is a second main host off the
+> lab's cluster. Three real chains have run on it. The table below held as written, but for three rows: inside
+> an approved chain an `Ask:` task is not a held job, its gate (`lanex-chain begin`, exit 5) stops it, and the
+> owner's yes is `jobx answer`; `Needs:` stays `lanex`'s claims, made by the job (licences only for slots and
+> models); the board stays the truth for lanes, the queue for jobs. The open points, as decided there: the job
+> runner has its own login and its own clones, a lane's worktree beside them; a job reaches hosts with that
+> machine's own keys (a second main host, as the notes below guessed); a job's rights are fixed at submit from the
+> plan on `main` (a `Run:` line per command a fixed job may run; an `Allowed:` line is a script job of its own,
+> never run by a model); the owner's side (`approve`, `answer`, `cancel`, each with his words) refuses inside a
+> job. What a chain written for jobs must mind is that lab's "Writing a chain for jobs". The coordinator's part
+> is in `rules/chains.md`. `jobx` and its tests move into this repo next (`bin/jobx`, beside `bin/lanex-chain`)
+
 The owner: "once I have a slurm cluster setup, you could setup jobs/tasks as slurm jobs? and then you're just
 feeding/reading from it?" Yes, and the format is kept so that a chain moves with no rewrite. Each segment is a
 job that runs the session program headless and ends with `end`'s exit code:
@@ -446,7 +459,14 @@ watch's `OVER`. From Task 14 on, `end` compares the chain's cost so far with the
   the coordinator's file gets no new words
 - `template/` holds no plan example, so it gains nothing; `docs/lanex/` nothing yet
 
-## Words (open)
+## Words (settled 2026-12-10)
+
+> **The owner's yes, 2026-12-10** (in the job runner's design): a *task* is what a plan lists; a *job* is one run
+> of something on the queue; a *step* is a checkbox line of a task; a *chain* is tasks approved to run in a row
+> (on the queue: jobs joined by a dependency); a *hold* is a job waiting for the owner; *lane* is unchanged.
+> **"Segment" is dropped:** a chain's task is a task. `rules/chains.md` says so since 2026-12-12;
+> `bin/lanex-chain`'s messages and this design's older text still say "segment" (the same thing). The table
+> below is the working list as it stood.
 
 The owner: "we should also establish keywords...task, job, step, etc. but that can be later after we have it
 fleshed out more". Working words here, to be settled with him once the shape has been used:

@@ -14,7 +14,7 @@ any one lab in it.
 | `rules/coordinator.md` | the one session the owner drives lanes through: the board, starting lanes, reports, tidying, its own hand-over, and the owner's two commands ("let's talk about", "let's work on ... on ..."); **not imported**: read by the coordinator |
 | `rules/chains.md` | tasks the owner approved once to run in a row, each checked by `bin/lanex-chain` (`show`, `approve`, `begin`, `end`, `stop`, `answer`, `cancel`, `status`); **not imported**: read by a session that writes, approves or runs a chain, and by the coordinator |
 | `bin/lanex` | lanes, claims, the board, merge and close (one file; usage in its head) |
-| `bin/lanex-chain` | the chain checker (usage and record in its head); `bin/lanex-watch` waits for a lane that needs the coordinator, `OVER` for a segment past its limit |
+| `bin/lanex-chain` | the chain checker (usage and record in its head); `bin/lanex-watch` waits for a lane that needs the coordinator, `OVER` for a chain's task past its limit |
 | `hooks/memory-sync` | keeps the notes' folder in step between machines (`SessionStart`, `SessionEnd`) |
 | `template/` | a new project's start: `AGENTS.md`, `docs/log/.gitkeep`, `.lanex/check` |
 | `test`, `tests/*_test.sh` | the runner and one file per part |
