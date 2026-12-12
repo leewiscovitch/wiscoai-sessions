@@ -1,0 +1,2 @@
+# ignored paths `lanex close` may delete with a worktree without asking (globs; read from the main checkout)
+build/

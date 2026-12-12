@@ -83,6 +83,9 @@ check rules/lanes.md 'A lane is a stream of work' 'One writer per worktree' 'Cla
 check template/AGENTS.md 'This repo has lanes' 'docs/log/' 'Needs:' '.lanex/check'
 check rules/memory.md 'how the owner works' 'never a secret' 'promoted' 'deleted'
 
+# this repo'"'"'s own .lanex/disposable names build/ (./test builds the Go lanex there; close must not refuse for it)
+grep -qx 'build/' .lanex/disposable 2>/dev/null || { echo "FAIL: .lanex/disposable lacks build/"; fail=1; }
+
 if [ "$fail" -eq 0 ]; then
   echo "OK: the rule files hold (${n:-0} words)"
 fi
