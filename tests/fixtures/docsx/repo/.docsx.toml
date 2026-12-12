@@ -1,0 +1,5 @@
+# A small repo for tests/docsx_test.py: six docs, one of each kind docsx meets
+needs = 1
+docs = ["*.md", "docs/**/*.md"]
+records = ["docs/log/"]
+no_header = ["AGENTS.md"]

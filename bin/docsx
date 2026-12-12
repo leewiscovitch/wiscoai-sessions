@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+"""docsx: a repo's docs read by their parts: a doc's headings with their line ranges, one section, the headers as
+a table. Later versions add the checks (headers, links, section references), the generated "Where things are"
+block, and more; this one reads.
+
+  docsx map <doc>                       one line per heading, indented by level: `<from>-<to>  <text>`
+  docsx section <doc> "<Heading>"       that section's lines (its heading to the line before the next heading of
+                                        the same or a higher level); `'"Parent" > "Heading"'` where the name is
+                                        not unique
+  docsx head [<doc>...]                 the headers as a table: path | status | checked | summary; no argument:
+                                        every doc of the repo that has a header
+  docsx --version                       a whole number (a repo's `needs` is compared with it)
+
+A <doc> is a path from the current folder; the repo's root is the nearest folder up with `.docsx.toml` or `.git`,
+and paths are printed from there.
+
+Exit codes: 0 done; 1 a file that cannot be read as a doc, or a malformed header (`head`); 2 usage, or a
+`.docsx.toml` that cannot be read or asks for a newer docsx; 3 a file or a section that is not there (an ambiguous
+heading too: each is listed with its lines and its parent).
+
+What it carries and why:
+- The header is YAML frontmatter, but read by a parser of its own for the subset the header uses (plain and
+  quoted scalars, `[a, b]`, a block list of scalars, `# comments`): standard library only, so it runs wherever
+  Python 3.11 does. The fields are `summary`, `status`, `checked`, `covers`, `hosts`, `since`, `why`; anything else
+  (another field, a tab, a nested map, a missing closing `---`, a bad date) is a malformed header: `header` is
+  None and `header_error` says why. A first line `---` followed by prose is a horizontal rule, not a header.
+- Line numbers are the file's own (from 1, the header's lines counted), so `sed -n '<from>,<to>p'` gives the same.
+  A section ends on the line before the next heading of the same or a higher level, or on the file's last line.
+- A `#` line, a link or a quoted name inside a code fence (three or more backticks or tildes, closed by the same
+  character at least as many times; an unclosed fence runs to the end) is no heading: shell comments are not
+  headings.
+- Anchors follow GitHub's rule (lower case, punctuation dropped, spaces to `-`, `-1`, `-2` for repeats), so a
+  link to `page.md#anchor` can be checked against what GitHub shows.
+- A file that is not clean text (CRLF line ends, a BOM, bytes that are not UTF-8, an empty file, a symlink) is one
+  line naming it and what is wrong, never a traceback; the other files go on.
+- `.docsx.toml` (the repo's facts for docsx): `needs` (the least docsx version), `docs` (globs that are docs,
+  default every `*.md`), `records` (folders or globs whose files are records: no header), `skip` (never read),
+  `no_header` (docs checked without one), `big`, `summary_max`, and the tables `gen`, `names`, `facts`,
+  `commands`, `site` that later versions read. An unknown key is refused (a typo would otherwise do nothing).
+  Without the file: the defaults. A repo that needs a newer docsx is refused rather than half-checked.
+- The files of a git repo are git's (tracked and untracked, not ignored), so a build folder or a venv is never
+  read; elsewhere the folder is walked. Docs are sorted by the bytes of their path (no locale).
+"""
+import argparse
+import dataclasses
+import datetime
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tomllib
+
+VERSION = 1
+
+FIELDS = ("summary", "status", "checked", "covers", "hosts", "since", "why")
+LIST_FIELDS = ("covers", "hosts")
+DATE_FIELDS = ("checked", "since")
+
+CONFIG_KEYS = ("needs", "docs", "records", "skip", "no_header", "big", "summary_max",
+               "gen", "names", "facts", "commands", "site")
+
+
+class DocError(Exception):
+    """A file that cannot be read as a doc: str() is the one line to print."""
+
+
+class MissingError(Exception):
+    """A file or a section that is not there (exit 3)."""
+
+
+class ConfigError(Exception):
+    """A `.docsx.toml` that cannot be read, or that needs a newer docsx (exit 2)."""
+
+
+@dataclasses.dataclass(eq=False)
+class Heading:
+    level: int
+    text: str
+    line_from: int
+    line_to: int
+    anchor: str
+    parent: "Heading | None"
+
+
+@dataclasses.dataclass
+class Fence:
+    info: str
+    line_from: int
+    line_to: int
+    attrs: dict
+
+
+@dataclasses.dataclass(eq=False)
+class Doc:
+    path: str
+    header: dict | None
+    header_error: str | None
+    headings: list
+    lines: list
+    fences: list
+    config: "Config | None" = None
+
+    def in_fence(self, line):
+        """True when the line (from 1) is inside a code fence, its fence lines included."""
+        return any(f.line_from <= line <= f.line_to for f in self.fences)
+
+
+@dataclasses.dataclass
+class Config:
+    root: pathlib.Path
+    needs: int = 0
+    docs: list = dataclasses.field(default_factory=lambda: ["**/*.md"])
+    records: list = dataclasses.field(default_factory=list)
+    skip: list = dataclasses.field(default_factory=list)
+    no_header: list = dataclasses.field(default_factory=list)
+    big: list = dataclasses.field(default_factory=list)
+    summary_max: int = 200
+    gen: dict = dataclasses.field(default_factory=dict)
+    names: dict = dataclasses.field(default_factory=dict)
+    facts: list = dataclasses.field(default_factory=list)
+    commands: dict = dataclasses.field(default_factory=dict)
+    site: dict = dataclasses.field(default_factory=dict)
+
+
+# ---- the header ----------------------------------------------------------------------------------------------
+
+KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*:")
+FIELD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?:[ ](.*))?")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+class _Bad(Exception):
+    pass
+
+
+def _quoted(s, n):
+    """A quoted scalar at the start of s: (value, the rest after it)."""
+    q = s[0]
+    out = []
+    i = 1
+    while i < len(s):
+        c = s[i]
+        if q == "'" and c == "'":
+            if s[i + 1:i + 2] == "'":
+                out.append("'")
+                i += 2
+                continue
+            return "".join(out), s[i + 1:]
+        if q == '"' and c == "\\" and i + 1 < len(s):
+            out.append(s[i + 1])
+            i += 2
+            continue
+        if q == '"' and c == '"':
+            return "".join(out), s[i + 1:]
+        out.append(c)
+        i += 1
+    raise _Bad(f"line {n}: a quote not closed")
+
+
+def _rest_ok(rest, n):
+    rest = rest.strip()
+    if rest and not rest.startswith("#"):
+        raise _Bad(f"line {n}: text after a quoted value: {rest}")
+
+
+def _plain(s):
+    """A plain scalar: a ` #` starts a comment."""
+    m = re.search(r"(^|\s)#", s)
+    if m:
+        s = s[:m.start()]
+    return s.strip()
+
+
+def _scalar(s, n):
+    s = s.strip()
+    if s[:1] in ("'", '"'):
+        v, rest = _quoted(s, n)
+        _rest_ok(rest, n)
+        return v
+    return _plain(s)
+
+
+def _flow_list(s, n):
+    """`[a, b]` (items plain or quoted); `[]` is an empty list."""
+    items = []
+    i = 1
+    while True:
+        while i < len(s) and s[i] in " ,":
+            i += 1
+        if i >= len(s):
+            raise _Bad(f"line {n}: a list not closed with ]")
+        if s[i] == "]":
+            _rest_ok(s[i + 1:], n)
+            return items
+        if s[i] in ("'", '"'):
+            v, rest = _quoted(s[i:], n)
+            items.append(v)
+            i = len(s) - len(rest)
+            continue
+        j = i
+        while j < len(s) and s[j] not in ",]":
+            j += 1
+        item = s[i:j].strip()
+        if "[" in item or "{" in item:
+            raise _Bad(f"line {n}: a nested list or map in a list")
+        items.append(item)
+        i = j
+
+
+def _typed(key, value, n):
+    if key in LIST_FIELDS:
+        if not isinstance(value, list):
+            raise _Bad(f"{key}: a list ([a, b], or one `- x` a line), not one value")
+        return value
+    if isinstance(value, list):
+        raise _Bad(f"{key}: one value, not a list")
+    if value == "":
+        raise _Bad(f"{key}: no value")
+    if key in DATE_FIELDS:
+        if not DATE_RE.fullmatch(value):
+            raise _Bad(f"{key}: not a date (YYYY-MM-DD): {value}")
+        try:
+            return datetime.date.fromisoformat(value)
+        except ValueError:
+            raise _Bad(f"{key}: not a date: {value}") from None
+    return value
+
+
+def parse_header(lines):
+    """(header, header_error, body_start): the header's dict or None, why it is malformed or None, and the index
+    of the first line after it (0 when there is no header)."""
+    if not lines or lines[0].rstrip() != "---":
+        return None, None, 0
+    first = next((ln for ln in lines[1:] if ln.strip()), None)
+    if first is None or not KEY_RE.match(first):
+        return None, None, 0  # a horizontal rule, then prose
+    close = next((i for i in range(1, len(lines)) if lines[i].rstrip() == "---"), None)
+    if close is None:
+        return None, "no closing --- after the header's fields", 0
+    header = {}
+    pending = None  # a key whose value is a block list, below it
+    try:
+        for i in range(1, close):
+            ln = lines[i]
+            n = i + 1
+            if "\t" in ln:
+                raise _Bad(f"line {n}: a tab (spaces only)")
+            if not ln.strip() or ln.lstrip().startswith("#"):
+                continue
+            if ln[0] == " ":
+                m = re.fullmatch(r" +- (.*)", ln) or re.fullmatch(r" +-()", ln)
+                if pending is None or m is None:
+                    what = pending or "the header"
+                    raise _Bad(f"{what}: a nested map or an indented line (line {n}): only scalars and lists")
+                item = m.group(1).strip()
+                if item[:1] in ("[", "{"):
+                    raise _Bad(f"{pending}: a nested list or map (line {n})")
+                header[pending].append(_scalar(item, n))
+                continue
+            if pending is not None and not header[pending]:
+                raise _Bad(f"{pending}: no value")
+            pending = None
+            m = FIELD_RE.fullmatch(ln.rstrip())
+            if not m:
+                raise _Bad(f"line {n}: not `field: value`: {ln.strip()}")
+            key, raw = m.group(1), (m.group(2) or "").strip()
+            if key not in FIELDS:
+                raise _Bad(f"unknown field `{key}` (the fields: {', '.join(FIELDS)})")
+            if key in header:
+                raise _Bad(f"`{key}` twice")
+            if raw.startswith("["):
+                header[key] = _flow_list(raw, n)
+            elif raw.startswith("{"):
+                raise _Bad(f"{key}: a map (only scalars and lists)")
+            else:
+                v = _scalar(raw, n) if raw else ""
+                if v == "" and not raw[:1] in ("'", '"'):
+                    pending = key
+                    header[key] = []
+                else:
+                    header[key] = v
+        if pending is not None and not header[pending]:
+            raise _Bad(f"{pending}: no value")
+        if not header:
+            raise _Bad("an empty header")
+        for key in list(header):
+            header[key] = _typed(key, header[key], 0)
+    except _Bad as e:
+        return None, str(e), close + 1
+    return header, None, close + 1
+
+
+# ---- headings and fences -------------------------------------------------------------------------------------
+
+FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+HEADING_RE = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*")
+
+
+def _fences(lines, start):
+    fences = []
+    i = start
+    while i < len(lines):
+        m = FENCE_OPEN.fullmatch(lines[i])
+        if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            mark = m.group(1)
+            info = m.group(2).strip()
+            close = re.compile(r" {0,3}" + re.escape(mark[0]) + "{" + str(len(mark)) + r",}[ \t]*")
+            j = i + 1
+            while j < len(lines) and not close.fullmatch(lines[j]):
+                j += 1
+            end = min(j, len(lines) - 1)
+            attrs = dict(t.split("=", 1) for t in info.split()[1:] if "=" in t) if info else {}
+            fences.append(Fence(info=info, line_from=i + 1, line_to=end + 1, attrs=attrs))
+            i = end + 1
+            continue
+        i += 1
+    return fences
+
+
+def anchor_base(text):
+    """GitHub's anchor of a heading's text, before the `-1`, `-2` of repeats."""
+    s = text.strip().lower()
+    s = re.sub(r"[^\w\- ]", "", s)
+    return s.replace(" ", "-")
+
+
+def _headings(lines, start, fences):
+    inside = set()
+    for f in fences:
+        inside.update(range(f.line_from, f.line_to + 1))
+    found = []
+    for i in range(start, len(lines)):
+        if i + 1 in inside:
+            continue
+        m = HEADING_RE.fullmatch(lines[i])
+        if not m:
+            continue
+        text = re.sub(r"(^|[ \t]+)#+$", "", m.group(2) or "").strip()
+        if not text:
+            continue
+        found.append((len(m.group(1)), text, i + 1))
+    seen = {}
+    out = []
+    stack = []
+    for k, (level, text, line) in enumerate(found):
+        end = len(lines)
+        for level2, _, line2 in found[k + 1:]:
+            if level2 <= level:
+                end = line2 - 1
+                break
+        base = anchor_base(text)
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        anchor = base if count == 0 else f"{base}-{count}"
+        while stack and stack[-1].level >= level:
+            stack.pop()
+        h = Heading(level=level, text=text, line_from=line, line_to=end, anchor=anchor,
+                    parent=stack[-1] if stack else None)
+        stack.append(h)
+        out.append(h)
+    return out
+
+
+def parse_doc(path, text):
+    """A Doc from a file's text (clean text: LF line ends, no BOM)."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    header, error, start = parse_header(lines)
+    fences = _fences(lines, start)
+    return Doc(path=path, header=header, header_error=error, headings=_headings(lines, start, fences),
+               lines=lines, fences=fences)
+
+
+def load_doc(root, rel):
+    """The Doc of `rel` (a path from the repo's root). DocError: a file that is not clean text; MissingError: no
+    such file."""
+    p = pathlib.Path(root) / rel
+    if p.is_symlink():
+        raise DocError(f"{rel}: a symlink (docsx reads no symlink; link to the file itself)")
+    if not p.is_file():
+        raise MissingError(f"{rel}: no such file")
+    data = p.read_bytes()
+    if not data:
+        raise DocError(f"{rel}: an empty file")
+    if data.startswith(b"\xef\xbb\xbf"):
+        raise DocError(f"{rel}: a BOM at the start (save it as UTF-8 without one)")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise DocError(f"{rel}: bytes that are not UTF-8 (at byte {e.start})") from None
+    if "\r" in text:
+        raise DocError(f"{rel}: CRLF line ends (LF only)")
+    return parse_doc(str(rel), text)
+
+
+# ---- the repo ------------------------------------------------------------------------------------------------
+
+def find_root(start):
+    """The nearest folder up from `start` with `.docsx.toml` or `.git` (`start` itself when none)."""
+    start = pathlib.Path(start).resolve()
+    for d in (start, *start.parents):
+        if (d / ".docsx.toml").is_file() or (d / ".git").exists():
+            return d
+    return start
+
+
+def load_config(root):
+    """The repo's Config from `.docsx.toml`; without the file, the defaults (every `*.md` a doc, no records)."""
+    root = pathlib.Path(root)
+    cfg = Config(root=root)
+    f = root / ".docsx.toml"
+    if not f.is_file():
+        return cfg
+    try:
+        data = tomllib.loads(f.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise ConfigError(f".docsx.toml: cannot be read: {e}") from None
+    unknown = sorted(set(data) - set(CONFIG_KEYS))
+    if unknown:
+        raise ConfigError(f".docsx.toml: unknown key {', '.join(unknown)} (known: {', '.join(CONFIG_KEYS)})")
+    needs = data.get("needs", 0)
+    if not isinstance(needs, int) or isinstance(needs, bool):
+        raise ConfigError(".docsx.toml: needs: a whole number")
+    if needs > VERSION:
+        raise ConfigError(f".docsx.toml: this repo needs docsx {needs} (this is docsx {VERSION})")
+    for key in ("docs", "records", "skip", "no_header", "big", "facts"):
+        if key in data and not (isinstance(data[key], list) and
+                                (key == "facts" or all(isinstance(x, str) for x in data[key]))):
+            raise ConfigError(f".docsx.toml: {key}: a list of strings")
+    for key in ("gen", "names", "commands", "site"):
+        if key in data and not isinstance(data[key], dict):
+            raise ConfigError(f".docsx.toml: {key}: a table")
+    if "summary_max" in data and not isinstance(data["summary_max"], int):
+        raise ConfigError(".docsx.toml: summary_max: a whole number")
+    for key, value in data.items():
+        setattr(cfg, key, value)
+    return cfg
+
+
+_GLOBS = {}
+
+
+def _glob_re(pat):
+    """A glob as a regex over a path from the root: `*` and `?` within a folder, `**` across folders, a pattern
+    ending in `/` everything under that folder."""
+    if pat in _GLOBS:
+        return _GLOBS[pat]
+    p = pat + "**" if pat.endswith("/") else pat
+    out = []
+    i = 0
+    while i < len(p):
+        if p.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif p.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif p[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif p[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(p[i]))
+            i += 1
+    _GLOBS[pat] = re.compile("".join(out))
+    return _GLOBS[pat]
+
+
+def matches(path, patterns):
+    return any(_glob_re(p).fullmatch(path) for p in patterns)
+
+
+def _files(root):
+    """Every file of the repo, as paths from the root: git's (tracked and untracked, not ignored) or the walk."""
+    if (root / ".git").exists():
+        try:
+            p = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                               cwd=root, capture_output=True)
+            if p.returncode == 0:
+                return [f for f in p.stdout.decode("utf-8", "surrogateescape").split("\0")
+                        if f and os.path.lexists(root / f)]
+        except OSError:
+            pass
+    out = []
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if x != ".git"]
+        rel = pathlib.Path(d).relative_to(root)
+        out.extend(str(rel / f) if str(rel) != "." else f for f in files)
+    return out
+
+
+def doc_paths(config):
+    """The paths of the repo's docs, sorted by their bytes."""
+    found = [f for f in _files(config.root) if matches(f, config.docs) and not matches(f, config.skip)]
+    return sorted(set(found), key=lambda s: s.encode("utf-8", "surrogateescape"))
+
+
+def docs(config, errors=None):
+    """Every doc of the repo, sorted by path. A file that cannot be read: its line is added to `errors` (a list),
+    or raised as DocError when `errors` is None."""
+    out = []
+    for path in doc_paths(config):
+        try:
+            d = load_doc(config.root, path)
+        except DocError as e:
+            if errors is None:
+                raise
+            errors.append(str(e))
+            continue
+        d.config = config
+        out.append(d)
+    return out
+
+
+def kind(doc, config=None):
+    """`record` (in a record folder: no header), `no_header` (a doc checked without one) or `doc`."""
+    config = config or doc.config
+    if config is not None and matches(doc.path, config.records):
+        return "record"
+    if config is not None and matches(doc.path, config.no_header):
+        return "no_header"
+    return "doc"
+
+
+# ---- the commands --------------------------------------------------------------------------------------------
+
+def _rel(root, arg):
+    p = pathlib.Path(os.path.abspath(arg))
+    try:
+        rel = p.relative_to(root)
+    except ValueError:
+        raise MissingError(f"{arg}: outside the repo ({root})") from None
+    return rel.as_posix()
+
+
+def _say(line):
+    print(f"docsx: {line}", file=sys.stderr)
+
+
+def cmd_map(root, args):
+    d = load_doc(root, _rel(root, args.doc))
+    for h in d.headings:
+        print(f"{'  ' * (h.level - 1)}{h.line_from}-{h.line_to}  {h.text}")
+    return 0
+
+
+def _name(h):
+    return f'"{h.parent.text}" > "{h.text}"' if h.parent else f'"{h.text}"'
+
+
+def cmd_section(root, args):
+    d = load_doc(root, _rel(root, args.doc))
+    want = args.heading.strip()
+    m = re.fullmatch(r'"(.*)"\s*>\s*"(.*)"', want)
+    if m:
+        parent, name = m.group(1), m.group(2)
+    else:
+        parent, name = None, (want[1:-1] if len(want) > 1 and want[0] == want[-1] == '"' else want)
+    found = [h for h in d.headings
+             if h.text == name and (parent is None or (h.parent is not None and h.parent.text == parent))]
+    if not found:
+        raise MissingError(f"{d.path}: no heading {want}")
+    if len(found) > 1:
+        _say(f"{d.path}: {len(found)} headings {want}; name one as '\"Parent\" > \"Heading\"':")
+        for h in found:
+            print(f"  {h.line_from}-{h.line_to}  {_name(h)}", file=sys.stderr)
+        return 3
+    h = found[0]
+    for ln in d.lines[h.line_from - 1:h.line_to]:
+        print(ln)
+    return 0
+
+
+def _cell(v):
+    return "" if v is None else str(v).replace("|", "\\|")
+
+
+def cmd_head(root, args):
+    rc = 0
+    rows = []
+    if args.docs:
+        loaded = []
+        for a in args.docs:
+            try:
+                loaded.append(load_doc(root, _rel(root, a)))
+            except MissingError:
+                raise
+            except DocError as e:
+                _say(str(e))
+                rc = 1
+    else:
+        errors = []
+        loaded = docs(load_config(root), errors=errors)
+        for e in errors:
+            _say(e)
+            rc = 1
+    for d in loaded:
+        if d.header_error:
+            _say(f"{d.path}: a malformed header: {d.header_error}")
+            rc = 1
+            continue
+        if d.header is None and not args.docs:
+            continue
+        h = d.header or {}
+        rows.append(f"| {_cell(d.path)} | {_cell(h.get('status'))} | {_cell(h.get('checked'))} | "
+                    f"{_cell(h.get('summary'))} |")
+    print("| path | status | checked | summary |")
+    print("|---|---|---|---|")
+    for r in rows:
+        print(r)
+    return rc
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["--version"]:
+        print(VERSION)
+        return 0
+    ap = argparse.ArgumentParser(prog="docsx", description="A repo's docs read by their parts.")
+    ap.add_argument("--version", action="store_true", help="print the version (a whole number)")
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("map", help="a doc's headings with their line ranges")
+    p.add_argument("doc")
+    p = sub.add_parser("section", help="one section of a doc")
+    p.add_argument("doc")
+    p.add_argument("heading")
+    p = sub.add_parser("head", help="the headers as a table")
+    p.add_argument("docs", nargs="*")
+    args = ap.parse_args(argv)
+    if args.cmd is None:
+        ap.print_usage(sys.stderr)
+        return 2
+    try:
+        root = find_root(pathlib.Path.cwd())
+        load_config(root)  # a repo that needs a newer docsx is refused by every command
+        return {"map": cmd_map, "section": cmd_section, "head": cmd_head}[args.cmd](root, args)
+    except ConfigError as e:
+        _say(str(e))
+        return 2
+    except MissingError as e:
+        _say(str(e))
+        return 3
+    except DocError as e:
+        _say(str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

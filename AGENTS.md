@@ -23,6 +23,11 @@ read-only; this repo follows its own rules.
   `Credit: yes|no` and `jobx submit --credit|--plan` say whether a job wants the API credit; the settings' `credit`
   block (its `key_helper`) makes `submit` write a second rules file, `<key>.credit.json`; with no block nothing
   changes (the run's side is the next task)
+- **`bin/docsx`** reads a repo's docs by their parts (`map`, `section`, `head`; a header of five fields in YAML
+  frontmatter, read by a parser of its own; a repo's facts in `.docsx.toml`): one Python file, standard library,
+  Python 3.11 or newer, its head the rules it carries, no value of any lab. Its tests are `tests/docsx_test.py`
+  (fixture `tests/fixtures/docsx/repo/`), run by `tests/docsx_test.sh`. Its plan is in the owner's lab repo
+  (Part 1 of the docs plan); later tasks add `check`, `gen`, `propose`
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before
