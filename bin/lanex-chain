@@ -495,6 +495,8 @@ JUDGED_NAMES=()
 declare -A JUDGED
 
 # now: the clock, RFC 3339 UTC (`$LANEX_NOW` when set)
+# show_clock <iso UTC>: HH:MM in the display zone (LANEX_DISPLAY_TZ, America/New_York), for a person; stored times stay UTC
+show_clock() { TZ="${LANEX_DISPLAY_TZ:-America/New_York}" date -d "$1" +%H:%M 2> /dev/null || echo "${1:11:5}Z"; }
 now() { if [ -n "${LANEX_NOW:-}" ]; then echo "$LANEX_NOW"; else date -u +%Y-%m-%dT%H:%M:%SZ; fi; }
 
 # epoch <time>: seconds since 1970; dies 3 when the time is no time
@@ -908,7 +910,7 @@ cmd_begin() {
   hist "$n" begin "" "" "until $UNTIL_T"
   k=${#CH_TASKS[@]}
   lane_state running "chain ${REC[chain]} $((idx + 1))/$k: Task $n, until ${UNTIL_T:11:5}Z" || die 3 "cannot set lane $LANE running (the begin is recorded)"
-  echo "Task $n begun, until ${UNTIL_T:11:5}Z"
+  echo "Task $n begun, until $(show_clock "$UNTIL_T")"
 }
 
 # done_line: after the last pass: the closing line, the record and history moved
@@ -1059,7 +1061,7 @@ cmd_answer() {
     rec_save
     lane_state running "chain ${REC[chain]} $((idx + 1))/${#CH_TASKS[@]}: Task $n, until ${UNTIL_T:11:5}Z" \
       || die 3 "cannot set lane $LANE running (the answer is recorded)"
-    echo "Task $n: answered, the limit counts anew until ${UNTIL_T:11:5}Z"
+    echo "Task $n: answered, the limit counts anew until $(show_clock "$UNTIL_T")"
   else
     [ "$OPT_ACCEPT" = 1 ] && REC[skipstart.$n]=1
     rec_save

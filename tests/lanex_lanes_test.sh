@@ -76,6 +76,12 @@ is 2 bash -c "cd '$repo' && '$lanex' state waiting x"
 "$lanex" | grep -Eq '^free: tool-x$' || miss "board: free line wrong"
 (cd "$wt" && "$lanex" state running) || miss "state from the folder failed"
 "$lanex" | grep -Eq '^pxe .* running ' || miss "state_from_folder: not running"
+# display_tz: SINCE is shown in LANEX_DISPLAY_TZ (default America/New_York); the stored time stays UTC
+sf="$LANEX_HOME/lanes/pxe"
+sed -i 's/^since=.*/since=2026-12-12T04:08:00Z/' "$sf"
+"$lanex" | grep -Eq '^pxe .* 12-11 23:08 ' || miss "display_tz: default not Eastern: $("$lanex")"
+LANEX_DISPLAY_TZ=UTC "$lanex" | grep -Eq '^pxe .* 12-12 04:08 ' || miss "display_tz: UTC setting ignored"
+grep -q '^since=2026-12-12T04:08:00Z$' "$sf" || miss "display_tz: stored time changed"
 # state_open_queued: a lane queued ahead of time keeps state open with its condition in the note
 "$lanex" state pxe open "after lane x" || miss "state open failed"
 "$lanex" | grep -Eq '^pxe .* open .*after lane x' || miss "state_open_queued: not shown as open with its note"

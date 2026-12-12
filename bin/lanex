@@ -325,7 +325,7 @@ cmd_board() {
   local s
   for i in "${!lanes[@]}"; do
     s=""
-    [ -z "${sinces[$i]}" ] || s=$(date -d "${sinces[$i]}" +'%m-%d %H:%M' 2>/dev/null)
+    [ -z "${sinces[$i]}" ] || s=$(TZ="${LANEX_DISPLAY_TZ:-America/New_York}" date -d "${sinces[$i]}" +'%m-%d %H:%M' 2>/dev/null)
     printf '%-*s  %-*s  %-*s  %-*s  %-*s  %-11s  %s\n' "${w[0]}" "${lanes[$i]}" "${w[1]}" "${tasks[$i]}" \
       "${w[2]}" "${hosts[$i]}" "${w[3]}" "${models[$i]}" "${w[4]}" "${states[$i]}" "$s" "${notes[$i]}"
   done

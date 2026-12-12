@@ -5,6 +5,7 @@ package queue
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -96,12 +97,26 @@ func reservedFor(s *board.Snapshot, thing, lane string) (board.Reservation, bool
 	return board.Reservation{}, false
 }
 
-// Clock is a time as the reader's local HH:MM; "now" for none (at once).
+// DisplayZone is the zone times are shown in to a person: LANEX_DISPLAY_TZ, America/New_York when unset.
+// A name that cannot be loaded falls back to UTC. Stored times stay UTC; only what is printed uses this.
+func DisplayZone() *time.Location {
+	name := os.Getenv("LANEX_DISPLAY_TZ")
+	if name == "" {
+		name = "America/New_York"
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return time.UTC
+	}
+	return loc
+}
+
+// Clock is a time as HH:MM in the display zone; "now" for none (at once).
 func Clock(t time.Time) string {
 	if t.IsZero() {
 		return "now"
 	}
-	return t.Local().Format("15:04")
+	return t.In(DisplayZone()).Format("15:04")
 }
 
 // List splits a joined value, trimming each part; empty parts dropped.

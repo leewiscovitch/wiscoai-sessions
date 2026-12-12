@@ -256,6 +256,7 @@ c begin 2
 [ "$(rec segment)" = 2 ] && [ "$(rec state)" = running ] || miss "begin 2: segment/state"
 [ "$(rec clock.2)" = 2026-12-10T10:00:00Z ] && [ "$(rec until.2)" = 2026-12-10T10:45:00Z ] || miss "begin 2: clock/until"
 [ "$(calls)" = 'state|chains|running|chain archive 1/3: Task 2, until 10:45Z' ] || miss "begin 2: lane call '$(calls)'"
+[ "$rc" = 0 ] && has "$out" 'begun, until 05:45' || miss "begin 2: display in Eastern: '$out'"
 c begin 2
 [ "$rc" = 1 ] && has "$err" 'Task 2 is begun' || miss "begin twice: $rc '$err'"
 fresh

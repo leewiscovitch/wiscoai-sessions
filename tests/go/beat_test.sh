@@ -8,7 +8,7 @@
 # shellcheck source=tests/go/lib.sh
 . "$(dirname "$0")/lib.sh"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
-export LANEX_BOOT_ID=boot-1 LANEX_NOW=2026-12-08T15:00:00Z TZ=UTC
+export LANEX_BOOT_ID=boot-1 LANEX_NOW=2026-12-08T15:00:00Z TZ=UTC LANEX_DISPLAY_TZ=UTC
 new_board
 repo="$tmp/proj"
 git init -q -b main "$repo"

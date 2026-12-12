@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	_ "time/tzdata" // the display zone loads on a host with no zoneinfo
 
 	"github.com/leewiscovitch/wiscoai-sessions/internal/beat"
 	"github.com/leewiscovitch/wiscoai-sessions/internal/board"

@@ -6,7 +6,7 @@
 # The lanes are written as records (queue, hold and reserve come with later tasks); the clock is fixed.
 # shellcheck source=tests/go/lib.sh
 . "$(dirname "$0")/lib.sh"
-export LANEX_NOW=2026-12-08T15:00:00Z TZ=UTC
+export LANEX_NOW=2026-12-08T15:00:00Z TZ=UTC LANEX_DISPLAY_TZ=UTC
 new_board
 board_put things $'host-a pool1\nhost-b pool1\nhost-d\nhost-e pool1\ncamera'
 board_put lanes/pxe $'repo=proj\ntask=Task 4\nmodel=opus\nstate=running\nnote=Task 4: installs end to end\nsince=2026-12-08T13:00:00Z'

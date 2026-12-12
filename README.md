@@ -85,6 +85,13 @@ A new project starts from `template/`: copy its three files, fill in `AGENTS.md`
 
 Your project's file wins where the two differ.
 
+## Time display
+
+Everything stored, logged, committed or configured is UTC. Times printed for a person (the board's SINCE column,
+`silent since` and `reserved ... from` in the Go board, the clock in `lanex-chain begin` and `answer`) are shown in
+`LANEX_DISPLAY_TZ`, default `America/New_York` (EST/EDT). Set it to `UTC` (or any zone name) in the environment to
+change it; an unknown name falls back to UTC in the Go `lanex`.
+
 ## Updating
 
 Hosts follow `main`: `git -C wiscoai-sessions pull` (the hook does it at every session start). A running session
