@@ -22,7 +22,9 @@ read-only; this repo follows its own rules.
   `lee_licence` are still read, so a host's settings need no change; new text says the owner. A task's head line
   `Credit: yes|no` and `jobx submit --credit|--plan` say whether a job wants the API credit; the settings' `credit`
   block (its `key_helper`) makes `submit` write a second rules file, `<key>.credit.json`; with no block nothing
-  changes (the run's side is the next task)
+  changes. At `run` (the lab plan's Task 7) a job that wants it reserves through the block's `reserve`, `settle`
+  and `exhausted` commands (any failure: the plan, one line why), and goes on once on the plan when the API refuses
+  it; the day's cap counts the plan's lines only and warns, never holds (`jobx pause|resume --words`, the owner's)
 - **`bin/docsx`** reads a repo's docs by their parts (`map`, `section`, `head`; a header of five fields in YAML
   frontmatter, read by a parser of its own; a repo's facts in `.docsx.toml`): one Python file, standard library,
   Python 3.11 or newer, its head the rules it carries, no value of any lab. Its tests are `tests/docsx_test.py`

@@ -9,6 +9,7 @@ git is the real one, on repositories made in the temporary folder (an origin and
     python3 tests/jobx_test.py        (from the repo root; tests/jobx_test.sh runs it for ./test)"""
 import datetime
 import grp
+import shlex
 import json
 import os
 import pathlib
@@ -21,7 +22,7 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 TOOL = HERE.parent / "bin" / "jobx"
 FAKES = ("sbatch", "squeue", "scontrol", "scancel", "sacct", "claude", "lanex", "lanex-chain", "sudo",
-         "ansible-galaxy")
+         "ansible-galaxy", "credit-reserve", "credit-settle", "credit-exhausted", "ssh")
 
 STUB = r'''#!{python}
 import json, os, pathlib, sys, time
@@ -61,6 +62,7 @@ for r in rules:
         if r.get("then_rules") is not None:      # what the world looks like after this call (a run's side effect)
             pathlib.Path(os.environ["FAKE_RULES"]).write_text(json.dumps(r["then_rules"]))
         sys.stdout.write(r.get("out", ""))
+        sys.stderr.write(r.get("err", ""))
         sys.exit(r.get("rc", 0))
 if name == "scontrol" and args[:2] == ["show", "job"] and os.environ.get("FAKE_RUN_KEY"):
     # the job being run, as Slurm shows it: its batch script is the key's (jobx run checks it)
@@ -196,8 +198,8 @@ class Jobx(unittest.TestCase):
         p.write_text(json.dumps(self.rules))
         self.rules_path = p
 
-    def rule(self, cmd, match="", out="", rc=0, sleep=0):
-        self.rules.setdefault(cmd, []).append({"match": match, "out": out, "rc": rc, "sleep": sleep})
+    def rule(self, cmd, match="", out="", rc=0, sleep=0, err=""):
+        self.rules.setdefault(cmd, []).append({"match": match, "out": out, "rc": rc, "sleep": sleep, "err": err})
         self.write_rules()
 
     def set_conf(self, **kw):
@@ -205,14 +207,15 @@ class Jobx(unittest.TestCase):
         c.update(kw)
         self.conf.write_text(json.dumps(c))
 
-    def jobx(self, *args, job=None, timeout=60):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+    def jobx(self, *args, job=None, timeout=60, env_extra=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SLURM_", "ANTHROPIC_"))}
         env.update(PATH=f"{self.fakes}:{env['PATH']}", JOBX_CONF=str(self.conf), FAKE_RULES=str(self.rules_path),
                    STUB_REC=str(self.rec), LANEX_LANE=LANE)
         if job is not None:
             env["SLURM_JOB_ID"] = str(job)
         if args and args[0] == "run" and len(args) > 1:
             env.update(FAKE_RUN_KEY=args[1], FAKE_RULES_DIR=str(self.rulesdir))
+        env.update(env_extra or {})
         return subprocess.run([sys.executable, str(TOOL), *args], env=env, capture_output=True, text=True,
                               timeout=timeout, stdin=subprocess.DEVNULL)
 
@@ -1124,17 +1127,15 @@ class Jobx(unittest.TestCase):
         self.jobx("submit", "docs/plan.md", "1")
         self.assertEqual(self.holds(), [])
 
-    def test_cap_submit_holds_claude_jobs_not_scripts(self):
+    def test_cap_submit_holds_nothing(self):
+        # the owner's edit of question 5: the day's cap only warns; submit no longer holds for it
         self.ledger_today(25, 16)                            # 41 of 40 today
         self.chain_ok()
         r = self.jobx("submit", "--chain", "docs/plan.md")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sorted(self.holds()), ["1001", "1002", "1003"])      # 1004, the Allowed: script, runs
+        self.assertEqual(self.holds(), [])
         args = json.loads((self.rec / "sbatch.1001.args").read_text())
-        self.assertIn("cap", [a for a in args if a.startswith("--comment=")][0].lower())
-        self.assertIn("--hold", args)                        # on sbatch's line, not in the script (resubmits)
-        self.assertNotIn("--hold", self.script(1001))
-        self.assertIn("cap", json.loads((self.state / "jobs/1001.json").read_text())["asks"].lower())
+        self.assertFalse(any("cap" in a.lower() for a in args), args)
 
     def test_cap_yesterdays_spend_does_not_count(self):
         self.state.mkdir(exist_ok=True)
@@ -1147,20 +1148,39 @@ class Jobx(unittest.TestCase):
         t = datetime.datetime(d.year, d.month, d.day, tzinfo=datetime.UTC).astimezone()
         return t.strftime("%Y-%m-%dT%H:%M:%S")
 
-    def test_cap_run_defers_a_claude_job_to_the_next_day(self):
-        key = self.submit_and_key("1")
+    def test_cap_run_runs_the_job_and_warns_once_a_day(self):
+        hooked = self.hook()
+        key = self.submit_and_key("1", in_chain=False)
         self.ledger_today(40)
-        self.rule("squeue", "PENDING", "1002 afterok:1001(unfulfilled)\n")
+        self.claude_ok(result="verdict: pass")
         r = self.jobx("run", key, job=1001)
-        self.assertEqual(r.returncode, 75, r.stderr)
-        self.assertEqual(self.calls("claude"), [])
-        self.assertFalse(any(c[0] == "begin" for c in self.calls("lanex-chain")))
-        again = self.submitted()[-1]
-        args = json.loads((self.rec / f"sbatch.{again}.args").read_text())
-        self.assertIn(f"--begin={self.next_utc_day_local()}", args)
-        self.assertIn("cap", [a for a in args if a.startswith("--comment=")][0].lower())
-        updates = [c for c in self.calls("scontrol") if c[:1] == ["update"]]
-        self.assertEqual(updates, [["update", "JobId=1002", f"Dependency=afterok:{again}"]])
+        self.assertEqual(r.returncode, 0, r.stderr)           # nothing held, nothing put back
+        self.assertEqual(len(self.calls("claude")), 1)
+        day = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d")
+        self.assertEqual(hooked.read_text(), f"cap {day} $40.21 of $40\n")
+        asked = json.loads((self.state / "cap-asked").read_text())
+        self.assertEqual((asked["day"], asked["booked"], asked["cap"]), (day, 40.21, 40))
+        self.jobx("run", key, job=1002)                       # once that UTC day
+        self.assertEqual(len(hooked.read_text().splitlines()), 1)
+        self.rule("squeue", "", "")
+        for flag in ("--needs-owner", "--needs-lee"):
+            q = self.jobx("queue", flag)
+            self.assertIn("the plan paid $40.42 of jobs today (cap $40): pause the plan's jobs until tomorrow?",
+                          q.stdout)
+            self.assertIn('jobx pause --words', q.stdout)
+        self.assertNotIn("pause", self.jobx("queue").stdout)
+
+    def test_cap_sums_the_plans_lines_only(self):
+        hooked = self.hook()
+        key = self.submit_and_key("1", in_chain=False)
+        self.state.mkdir(exist_ok=True)
+        day = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d")
+        (self.state / "ledger").write_text(json.dumps({"day": day, "job": 5, "cost": 60, "booked": 60,
+                                                       "paid": "credit"}) + "\n")
+        self.claude_ok(result="verdict: pass")
+        self.assertEqual(self.jobx("run", key, job=1001).returncode, 0)
+        self.assertFalse(hooked.exists())
+        self.assertFalse((self.state / "cap-asked").exists())
 
     def test_cap_run_leaves_script_jobs(self):
         self.ledger_today(50)
@@ -1200,6 +1220,374 @@ class Jobx(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         res = json.loads((self.state / "1001/result.json").read_text())
         self.assertTrue(any("usage limit" in x and "3pm" in x for x in res["steps"]), res["steps"])
+
+    # == jobs on the API credit, the run's side (the lab's credit plan, Task 7) ===================================
+    CREDIT_RUN = {"key_helper": "/opt/x/key-helper", "reserve": ["credit-reserve", "--via", "admin"],
+                  "settle": ["credit-settle"], "exhausted": ["credit-exhausted"], "models": ["sonnet"],
+                  "timeout_seconds": 3, "refusal_words": ["credit balance is too low"]}
+
+    def credit_key(self, task="1", *flags, in_chain=True, **block):
+        self.set_conf(credit={**self.CREDIT_RUN, **block})
+        if in_chain:
+            self.chain_ok()
+        r = self.jobx("submit", "docs/plan.md", task, *flags)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        key = self.key_of(self.submitted()[-1])
+        self.clear_rec()
+        self.rules.pop("lanex-chain", None)
+        self.write_rules()
+        return key
+
+    def settings_of(self, call):
+        return call[call.index("--settings") + 1]
+
+    def seq(self):
+        return [line.split()[0] + (" " + line.split()[1] if line.split()[0].startswith("lanex") else "")
+                for line in self.all_calls() if not line.startswith(("squeue", "scontrol show job", "sudo"))]
+
+    def ledger(self):
+        return [json.loads(x) for x in (self.state / "ledger").read_text().splitlines()]
+
+    def test_credit_reserve_between_the_claims_and_the_gate(self):
+        key = self.credit_key("2", "--credit")
+        self.rule("lanex", "claim --any pool-b", "b-1\n")
+        self.rule("credit-reserve", "", "r-17\n")
+        self.claude_ok()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.seq(), ["lanex claim", "lanex claim", "credit-reserve", "lanex-chain begin", "claude",
+                                      "credit-settle", "lanex-chain end", "lanex release", "lanex release"])
+        self.assertEqual(self.calls("credit-reserve"),
+                         [["--via", "admin", "jobs", "8.00", "--what", f"{LANE}:2#1001", "--model", "opus",
+                           "--asked"]])
+        self.assertEqual(self.settings_of(self.calls("claude")[0]), str(self.rulesdir / f"{key}.credit.json"))
+        self.assertIn("paid by the credit (reservation r-17, $8.00 held)", r.stdout)
+        self.assertEqual(self.calls("credit-settle"),
+                         [["r-17", "0.2100", "--model", "opus", "--what", f"{LANE}:2#1001"]])
+        res = json.loads((self.state / "1001/result.json").read_text())
+        self.assertEqual(res["paid"], [{"paid": "credit", "cost": 0.21}])
+
+    def test_credit_who_is_tried(self):
+        self.push_plan(PLAN + "\n### Task 7: opus asks\n\nModel: opus · Needs: nothing · Limit: 5m\nCredit: yes\n")
+        cases = [((), "1", False, ["--model", "sonnet", "--default"]),     # sonnet in credit.models
+                 ((), "2", False, None),                                  # opus, default, try_all off
+                 (("--credit",), "2", False, ["--model", "opus", "--asked"]),
+                 ((), "7", False, ["--model", "opus", "--asked"]),         # Credit: yes
+                 (("--plan",), "1", False, None),
+                 ((), "2", True, ["--model", "opus", "--default"]),        # try_all: the ledger decides
+                 (("--plan",), "2", True, None)]
+        for flags, task, try_all, want in cases:
+            self.rules = {}
+            self.write_rules()
+            key = self.credit_key(task, *flags, in_chain=False, try_all=try_all)
+            self.rule("lanex", "claim --any pool-b", "b-1\n")
+            self.rule("credit-reserve", "", "r-1\n")
+            self.claude_ok()
+            self.jobx("run", key, job=1001)
+            got = self.calls("credit-reserve")
+            if want is None:
+                self.assertEqual(got, [], (flags, task, try_all))
+                self.assertTrue(self.settings_of(self.calls("claude")[0]).endswith(f"{key}.json"))
+            else:
+                self.assertEqual(got[0][-3:], want, (flags, task, try_all))
+
+    def test_credit_refused_reserve_runs_on_the_plan(self):
+        cases = [(dict(rc=6, err="labx-credit: the pot is spent ($1.20 left)\n"),
+                  "the credit can't pay (labx-credit: the pot is spent ($1.20 left)): on the plan"),
+                 (dict(rc=5, err="labx-credit: the key expired on 2026-12-27: labx-credit newkey\n"),
+                  "the key expired on 2026-12-27: on the plan"),
+                 (dict(rc=7, err="labx-credit: not on the credit by the rule\n"), None),
+                 (dict(rc=255, err="ssh: connect to host admin: No route to host\n"),
+                  "the credit's ledger can't be reached (exit 255: ssh: connect to host admin: No route to host): "
+                  "on the plan"),
+                 (dict(rc=0, out="", err=""), "the credit's ledger can't be reached (no reservation id): on the plan"),
+                 (dict(sleep=6, out="r-9\n"), "the credit's ledger can't be reached (timed out after 3 s): on the plan")]
+        for kw, line in cases:
+            self.rules = {}
+            self.write_rules()
+            key = self.credit_key("1", in_chain=False)
+            self.rule("credit-reserve", "", **kw)
+            self.claude_ok(result="verdict: pass")
+            r = self.jobx("run", key, job=1001)
+            self.assertEqual(r.returncode, 0, (kw, r.stderr))
+            self.assertTrue(self.settings_of(self.calls("claude")[0]).endswith(f"{key}.json"), kw)
+            self.assertEqual(self.calls("credit-settle"), [], kw)
+            if line:
+                self.assertIn(line, r.stdout, kw)
+            else:
+                self.assertNotIn("on the plan", r.stdout, kw)       # 7 says nothing
+            self.assertNotIn("paid by the credit", r.stdout)
+            res = json.loads((self.state / "1001/result.json").read_text())
+            self.assertEqual(res["paid"], [{"paid": "plan", "cost": 0.21}], kw)
+            (self.state / "ledger").unlink()
+
+    def test_credit_a_job_put_back_for_a_claim_reserved_nothing(self):
+        key = self.credit_key("2", "--credit")
+        self.rule("lanex", "claim host-a", "host-a is held by other\n", 1)
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.calls("credit-reserve"), [])
+
+    def test_credit_gate_refused_after_the_reserve_settles_it_at_nothing(self):
+        key = self.credit_key("1")
+        self.rule("credit-reserve", "", "r-3\n")
+        self.rule("lanex-chain", "begin", "", 5)
+        self.assertEqual(self.jobx("run", key, job=1001).returncode, 5)
+        self.assertEqual(self.calls("claude"), [])
+        self.assertEqual(self.calls("credit-settle"), [["r-3", "0.0000", "--model", "sonnet", "--what",
+                                                        f"{LANE}:1#1001"]])
+
+    def test_run_refuses_anthropic_variables(self):
+        key = self.credit_key("1")
+        r = self.jobx("run", key, job=1001, env_extra={"ANTHROPIC_BASE_URL": "http://x"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ANTHROPIC_", r.stderr)
+        self.assertNotIn("http://x", r.stderr)
+        self.assertEqual([c for c in self.all_calls() if not c.startswith("scontrol show job")], [])
+        self.set_conf(credit=None)                         # with no credit block too: a run is never given one
+        r = self.jobx("run", key, job=1001, env_extra={"ANTHROPIC_API_KEY": "sk-secret"})
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("sk-secret", r.stderr + r.stdout)
+        self.assertEqual(self.calls("claude"), [])
+
+    def test_credit_killed_run_settled_at_its_budget(self):
+        key = self.credit_key("1")
+        self.set_conf(seconds_per_minute=0.2)
+        self.rule("credit-reserve", "", "r-4\n")
+        self.rule("claude", "", "", 0, sleep=30)
+        self.rule("lanex-chain", "end", "", 1)
+        self.jobx("run", key, job=1001, timeout=40)
+        self.assertEqual(self.calls("credit-settle"), [["r-4", "2.0000", "--model", "sonnet", "--what",
+                                                        f"{LANE}:1#1001"]])
+        self.assertEqual([(x["paid"], x["booked"]) for x in self.ledger()], [("credit", 2)])
+
+    def test_credit_a_failed_settle_is_kept_and_settled_before_the_next_reserve(self):
+        key = self.credit_key("1", in_chain=False)
+        self.rule("credit-reserve", "", "r-5\n")
+        self.rule("credit-settle", "", "", 255, err="ssh: timeout\n")
+        self.claude_ok(result="verdict: pass")
+        self.assertEqual(self.jobx("run", key, job=1001).returncode, 0)
+        kept = [json.loads(x) for x in (self.state / "credit-unsettled").read_text().splitlines()]
+        self.assertEqual([(x["id"], x["usd"], x["model"]) for x in kept], [("r-5", "0.2100", "sonnet")])
+        self.rules["credit-settle"] = []
+        self.rules["credit-reserve"] = [{"match": "", "out": "r-6\n", "rc": 0}]
+        self.write_rules()
+        self.clear_rec()
+        self.assertEqual(self.jobx("run", key, job=1002).returncode, 0)
+        self.assertEqual(self.seq()[:3], ["credit-settle", "credit-reserve", "claude"])
+        self.assertEqual(self.calls("credit-settle")[0][:2], ["r-5", "0.2100"])
+        self.assertEqual((self.state / "credit-unsettled").read_text().strip(), "")
+        # an id the ledger has settled already (exit 2) is not kept for ever
+        (self.state / "credit-unsettled").write_text(json.dumps({"id": "r-1", "usd": "1.0000", "model": "sonnet",
+                                                                 "what": "x"}) + "\n")
+        self.rules["credit-settle"] = [{"match": "r-1", "err": "reservation r-1 is already settled\n", "rc": 2}]
+        self.write_rules()
+        self.jobx("run", key, job=1003)
+        self.assertEqual((self.state / "credit-unsettled").read_text().strip(), "")
+
+    REFUSED_MONEY = {"is_error": True, "subtype": "success", "num_turns": 2, "total_cost_usd": 0.05,
+                     "api_error_status": 400, "api_error_type": "invalid_request_error",
+                     "result": "Credit balance is too low to access the Anthropic API"}
+    REFUSED_KEY = {"is_error": True, "subtype": "success", "num_turns": 0, "total_cost_usd": 0,
+                   "api_error_status": 401, "api_error_type": "authentication_error",
+                   "result": "Invalid API key · Fix external API key"}
+
+    def refusal_then(self, first, second):
+        self.rule("claude", "credit.json", json.dumps({**RESULT, **first}))
+        self.rule("claude", "", json.dumps({**RESULT, **second}))
+
+    def test_credit_refused_for_money_goes_on_on_the_plan_by_resume(self):
+        key = self.credit_key("1", in_chain=False)
+        self.rule("credit-reserve", "", "r-7\n")
+        self.refusal_then(self.REFUSED_MONEY, {"total_cost_usd": 0.30, "result": "verdict: pass"})
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first, second = self.calls("claude")
+        sid = first[first.index("--session-id") + 1]
+        self.assertEqual(second[second.index("--resume") + 1], sid)
+        self.assertEqual(second[second.index("-p") + 1], "go on with the task")
+        self.assertTrue(self.settings_of(second).endswith(f"{key}.json"))
+        self.assertNotIn("--session-id", second)
+        self.assertEqual(self.calls("credit-settle")[0][:2], ["r-7", "0.0500"])
+        self.assertEqual(self.calls("credit-exhausted"), [["Credit balance is too low to access the Anthropic API"]])
+        self.assertEqual([(x["paid"], x["booked"]) for x in self.ledger()], [("credit", 0.05), ("plan", 0.25)])
+        res = json.loads((self.state / "1001/result.json").read_text())
+        self.assertEqual(res["paid"], [{"paid": "credit", "cost": 0.05}, {"paid": "plan", "cost": 0.25}])
+        self.assertEqual(res["total_cost_usd"], 0.30)
+        self.assertIn("refused", r.stdout)
+
+    def test_credit_refused_for_the_key_from_the_start_no_exhausted(self):
+        key = self.credit_key("1", in_chain=False)
+        self.rule("credit-reserve", "", "r-8\n")
+        self.refusal_then(self.REFUSED_KEY, {"total_cost_usd": 0.40, "result": "verdict: pass"})
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first, second = self.calls("claude")
+        self.assertNotIn("--resume", second)
+        self.assertIn("write a file", second[second.index("-p") + 1])            # the task's message again
+        self.assertNotEqual(second[second.index("--session-id") + 1], first[first.index("--session-id") + 1])
+        self.assertEqual(self.calls("credit-exhausted"), [])
+        self.assertEqual(self.calls("credit-settle")[0][:2], ["r-8", "0.0000"])
+        self.assertEqual([(x["paid"], x["booked"]) for x in self.ledger()], [("credit", 0), ("plan", 0.40)])
+        self.assertIn("key", r.stdout)
+
+    def test_credit_a_second_refusal_is_a_miss(self):
+        key = self.credit_key("1", in_chain=False)
+        self.rule("credit-reserve", "", "r-9\n")
+        self.refusal_then(self.REFUSED_MONEY, self.REFUSED_KEY)
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(len(self.calls("claude")), 2)
+
+    def limit_ahead(self, minutes=60):
+        self.state.mkdir(exist_ok=True)
+        until = datetime.datetime.now(datetime.UTC).replace(microsecond=0) + datetime.timedelta(minutes=minutes)
+        (self.state / "limit").write_text(json.dumps({"until": until.isoformat(), "reset": "x", "job": 1}))
+        return until
+
+    def test_credit_refused_while_the_plans_limit_stands_puts_the_job_back(self):
+        key = self.credit_key("1", in_chain=False)
+        until = self.limit_ahead()
+        self.rule("credit-reserve", "", "r-10\n")
+        self.refusal_then(self.REFUSED_KEY, {"result": "verdict: pass"})
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(len(self.calls("claude")), 1)
+        args = json.loads((self.rec / f"sbatch.{self.submitted()[-1]}.args").read_text())
+        self.assertIn(f"--begin={until.astimezone().strftime('%Y-%m-%dT%H:%M:%S')}", args)
+
+    def test_credit_job_does_not_wait_for_the_plans_limit(self):
+        key = self.credit_key("1", in_chain=False)
+        self.limit_ahead()
+        self.rule("credit-reserve", "", "r-11\n")
+        self.claude_ok(result="verdict: pass")
+        self.assertEqual(self.jobx("run", key, job=1001).returncode, 0)
+        self.assertEqual(len(self.calls("claude")), 1)
+        # an opus job that wanted the plan still waits
+        self.rules = {}
+        self.write_rules()
+        key = self.credit_key("2", in_chain=False)
+        self.limit_ahead()
+        r = self.jobx("run", key, job=1002)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.calls("credit-reserve"), [])
+        self.assertEqual(self.calls("claude"), [])
+
+    def test_credit_show_and_history_say_who_paid(self):
+        key = self.credit_key("1", in_chain=False)
+        self.rule("credit-reserve", "", "r-12\n")
+        self.claude_ok(result="verdict: pass", total_cost_usd=0.15)
+        self.jobx("run", key, job=1001)
+        self.jobx("submit", "--script", "tools/hello.sh")       # index the job as jobx's
+        (self.state / "jobs/1001.json").write_text(json.dumps({"job": 1001, "key": key, "kind": "claude",
+                                                                "model": "sonnet", "lane": LANE}))
+        self.rule("sacct", "-j 1001", "1001|demo-lane:1|COMPLETED|0:0|00:01:00||\n")
+        self.rule("sacct", "-S", "1001|demo-lane:1|COMPLETED|0:0|00:01:00|2026-12-12T10:00:00|\n")
+        self.assertIn("$0.15 credit", self.jobx("show", "1001").stdout)
+        self.assertIn("$0.15 credit", self.jobx("history").stdout)
+
+    def test_no_credit_block_runs_as_today(self):
+        key = self.submit_and_key("2")                         # no credit block in the settings
+        self.rule("lanex", "claim --any pool-b", "b-1\n")
+        self.claude_ok()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.seq(), ["lanex claim", "lanex claim", "lanex-chain begin", "claude",
+                                      "lanex-chain end", "lanex release", "lanex release"])
+        self.assertTrue(self.settings_of(self.calls("claude")[0]).endswith(f"{key}.json"))
+        self.assertNotIn("credit", r.stdout)
+        self.assertNotIn("on the plan", r.stdout)
+
+    # -- the reviewer's findings (Task 7 Step 3) ---------------------------------------------------------------
+    def test_credit_words_through_ssh_are_quoted(self):
+        # ssh joins its arguments and the far shell parses them again: jobx's own words go quoted
+        key = self.credit_key("1", in_chain=False, settle=["ssh", "admin", "labx-credit", "settle"],
+                              exhausted=["ssh", "admin", "labx-credit", "exhausted"])
+        self.rule("credit-reserve", "", "r-20\n")
+        line = "Credit balance is too low; $(touch /tmp/x) it's"
+        self.refusal_then({**self.REFUSED_MONEY, "result": line}, {"result": "verdict: pass"})
+        self.jobx("run", key, job=1001)
+        ssh = self.calls("ssh")
+        exhausted = [c for c in ssh if c[:3] == ["admin", "labx-credit", "exhausted"]]
+        self.assertEqual(exhausted, [["admin", "labx-credit", "exhausted", shlex.quote(line)]])
+        settle = [c for c in ssh if c[:3] == ["admin", "labx-credit", "settle"]][0]
+        self.assertEqual(settle[settle.index("--error") + 1], shlex.quote(line))
+
+    def test_credit_kept_settle_dropped_only_for_the_ledgers_words(self):
+        key = self.credit_key("1", in_chain=False)
+        self.state.mkdir(exist_ok=True)
+        good = {"id": "r-1", "usd": "1.0000", "model": "sonnet", "what": "x:1#5"}
+        bad = {"id": "r-2; rm -rf ~", "usd": "1", "model": "sonnet", "what": "x"}
+        (self.state / "credit-unsettled").write_text(json.dumps(good) + "\n" + json.dumps(bad) + "\n")
+        self.rule("credit-settle", "r-1", "", 2, err="usage: labx-credit settle <id> <usd>\n")
+        self.rule("credit-reserve", "", "r-21\n")
+        self.claude_ok(result="verdict: pass")
+        self.jobx("run", key, job=1001)
+        self.assertFalse(any("rm -rf" in " ".join(c) for c in self.calls("credit-settle")))
+        kept = [json.loads(x) for x in (self.state / "credit-unsettled").read_text().splitlines()]
+        self.assertEqual([x["id"] for x in kept], ["r-1"])
+
+    def test_credit_change_over_waits_for_the_owners_pause(self):
+        key = self.credit_key("1", in_chain=False)
+        self.jobx("pause", "--words", "pause", "--until", "2999-01-01T12:00Z")
+        self.clear_rec()
+        self.rule("credit-reserve", "", "r-22\n")
+        self.refusal_then(self.REFUSED_KEY, {"result": "verdict: pass"})
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(len(self.calls("claude")), 1)
+
+    def test_credit_run_with_a_limit_text_leaves_the_plans_jobs(self):
+        key = self.credit_key("1", in_chain=False)
+        self.rule("credit-reserve", "", "r-23\n")
+        self.claude_ok(is_error=True, result="API Error: rate limit reached")
+        self.jobx("run", key, job=1001)
+        self.assertFalse((self.state / "limit").exists())
+
+    # -- the pause (past the plan's day cap, the owner's choice) ---------------------------------------------
+    def test_pause_and_resume(self):
+        for args in (("pause",), ("pause", "--words", ""), ("resume",)):
+            self.assertEqual(self.jobx(*args).returncode, 2, args)
+        r = self.jobx("pause", "--words", "yes pause them")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads((self.state / "pause").read_text())
+        midnight = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        self.assertEqual(datetime.datetime.fromisoformat(d["until"]), midnight)
+        self.assertEqual(d["words"], "yes pause them")
+        self.assertTrue(any(x.get("pause") and x.get("words") == "yes pause them" for x in self.ledger()))
+        r = self.jobx("resume", "--words", "go on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.state / "pause").exists())
+        self.assertTrue(any(x.get("resume") and x.get("words") == "go on" for x in self.ledger()))
+        r = self.jobx("pause", "--words", "till noon", "--until", "2999-01-01T12:00Z")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads((self.state / "pause").read_text())["until"], "2999-01-01T12:00:00+00:00")
+        self.assertEqual(self.jobx("pause", "--words", "x", "--until", "2000-01-01T00:00Z").returncode, 2)
+
+    def test_pause_and_resume_refused_inside_a_job(self):
+        for args in (("pause", "--words", "x"), ("resume", "--words", "x")):
+            r = self.jobx(*args, job=5)
+            self.assertEqual(r.returncode, 1, args)
+        self.assertFalse((self.state / "pause").exists())
+
+    def test_paused_plan_job_put_back_credit_and_script_jobs_run(self):
+        self.jobx("pause", "--words", "pause", "--until", "2999-01-01T12:00Z")
+        key = self.credit_key("2", in_chain=False)               # opus on the plan
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 75, r.stderr)
+        self.assertEqual(self.calls("claude"), [])
+        args = json.loads((self.rec / f"sbatch.{self.submitted()[-1]}.args").read_text())
+        local = datetime.datetime(2999, 1, 1, 12, tzinfo=datetime.UTC).astimezone().strftime("%Y-%m-%dT%H:%M:%S")
+        self.assertIn(f"--begin={local}", args)
+        self.assertIn("pause", [a for a in args if a.startswith("--comment=")][0])
+        key = self.credit_key("1", in_chain=False)               # sonnet on the credit runs
+        self.rule("credit-reserve", "", "r-13\n")
+        self.claude_ok(result="verdict: pass")
+        self.assertEqual(self.jobx("run", key, job=1002).returncode, 0)
+        self.jobx("submit", "--script", "tools/hello.sh", "there")
+        r = self.jobx("run", self.key_of(self.submitted()[-1]), job=1003)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     # -- the hooks -------------------------------------------------------------------------------------------
     def test_hooks_held_stop_and_chain_end(self):

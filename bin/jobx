@@ -17,7 +17,9 @@ verdicts), `lanex` stays the truth for claims.
   jobx approve <job>|<chain> --words "<the owner's words>" [--lane ..]   the words in the comment, the hold lifted
   jobx answer <job> --words "<the owner's words>" [--accept]      after a stop: the task's job anew (or passed)
   jobx cancel <job>|<chain> --words "<the owner's words>" [--lane ..]    scancel (and lanex-chain cancel)
-  jobx history [--day]           what ran (sacct): as what, how long, its verdict, its cost; a week, or today
+  jobx history [--day]           what ran (sacct): as what, how long, its verdict, its cost and who paid
+  jobx pause --words "<the owner's words>" [--until <time>]   the plan's claude jobs wait (to the next UTC midnight)
+  jobx resume --words "<the owner's words>"                   the pause ended
 
 Every command that changes something prints the Slurm command it ran ("$ sbatch ..."), so the real one is learnt
 beside it.
@@ -28,7 +30,7 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   job is: kind, lane, task, model, mode, needs, command, why it is held, the chain's fingerprint) and <key>.sh (the
   batch script; a resubmit is built from it). The run reads them and cannot change them; `approve` and `answer`
   read the hold and the fingerprint from them, never from the index (the user's).
-- The credit (the submit's side only; the run's side is a later task): a task's head line `Credit: yes` or
+- The credit, the submit's side: a task's head line `Credit: yes` or
   `Credit: no` (beside `Model:`, or joined by ` · `; another word is refused at submit, exit 2) and the flags
   `--credit` / `--plan` (both together: exit 2) say what a claude job wants; `Credit: no` and `--plan` win over
   everything, then `Credit: yes` or `--credit`, else `default` (the model decides, at the run). The word is kept in
@@ -36,6 +38,18 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   rules file, <key>.credit.json: the first plus `apiKeyHelper` = the block's `key_helper`, root's like the first,
   so the run chooses between two files it cannot change. With no block: one file, as before, and nothing else
   changes. Why: the key reaches a run only through a file the run cannot change.
+- The credit, the run's side (the lab's credit plan, Task 7): a claude job tries the credit with a block, a wish
+  not `no`, a budget for its model and its second file, when it said yes, or `try_all`, or its model is in
+  `models`. Between the claims and the gate `reserve` gets `jobs <budget> --what <lane>:<task>#<job> --model <m>
+  --asked|--default`: an id (exit 0) runs it on <key>.credit.json; anything else (6, 5, 7, an error, no answer in
+  `timeout_seconds`) is the plan, one line why (7 none). Why: a job never waits for the credit and never fails for
+  it. After the run `settle <id> <usd>` (a killed run: its budget; a reservation not used: 0); a failed settle is
+  kept in `credit-unsettled` and settled before the next reserve. A run the API refuses (its error fields, then
+  `refusal_words` for money, `key_refusal_words` for the key) is settled, `exhausted` is called for money, and it
+  goes on once on the plan: `--resume` with turns, from the start without; while the owner's pause or the plan's
+  usage limit stands it is put back (nothing begun) or stopped. The ledger's lines say `paid` (credit or plan).
+  Words to an `ssh` command are quoted (the far shell parses them again). `run` refuses any ANTHROPIC_ variable:
+  one would outrank the rules file's helper. A job on the credit looks at neither the usage limit nor the pause.
 - `run` runs only its own job's key (Slurm's `Command=` for SLURM_JOB_ID names the key's script), passes
   `--setting-sources user` (a worktree's .claude/settings*.json never widens a job), and on Slurm's SIGTERM releases
   its claims, stops a begun segment and books a killed run at its budget. A `Not before:` (begin's 4) defers it.
@@ -71,8 +85,10 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   owner approves what was submitted, so a plan changed since is refused and nothing is released. In an approved
   chain an `Ask:` task is not held: its gate (`lanex-chain begin`, exit 5) stops it and records the stop that
   `lanex-chain answer` needs; `jobx answer` then puts the job on the queue anew.
-- The day's cap (`day_cap_usd`, the ledger's `booked` for the UTC day): past it `submit` holds new claude jobs and
-  `run` of a claude job defers it to the next UTC day; script jobs go on. A usage limit in a run's result is a stop
+- The day's cap (`day_cap_usd`, the ledger's `booked` of the plan's lines for the UTC day) only warns (the owner's
+  edit of question 5): once a UTC day a hook line `cap <day> ...` and `cap-asked`, which `queue --needs-owner`
+  shows as a question; the owner's answer is `pause` (the plan's claude jobs put back to its end, the next UTC
+  midnight or `--until`) and `resume`, both refused inside a job, their words in the ledger. A usage limit in a run's result is a stop
   (the reset's time in the note and in the stop); later claude jobs defer themselves to the reset (unknown: an
   hour). Both only move the job's start: nothing is run again by itself.
 - Hooks: each executable file in `hooks_dir` gets one line on its input when a job is held (`held <job> ...`),
@@ -87,13 +103,16 @@ too), base_allow, deny, sudo (the prefix, a
 list), rules_owner and rules_group (root), slurm_user, retry_minutes, seconds_per_minute (60; the tests' seam for a
 limit's length), day_cap_usd (none: no cap), hooks_dir, cgroup_file (/proc/self/cgroup; the tests' seam), limit_retry_minutes,
 standing_scripts (the owner's standing yes: a list of {file, sha256, args, words}; none: every script is held),
-credit (a block; `submit` reads its key_helper, the helper that prints the key; none: no job is on the credit).
+credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
+models; try_all; timeout_seconds, 15; refusal_words; key_refusal_words. None: no job is on the credit). The state
+folder also holds pause, cap-asked and credit-unsettled.
 
 Exit codes: 0 done; 1 refused (inside or outside a job, a plan not on main, a dirty worktree, a script changed, a
 deny-list Run: line, a miss); 2 usage, an unknown task, a task without Model: or Limit:; 3 its own state failed;
-75 put back (a claim was held, the day's cap, a usage limit); `run` otherwise exits with the gate's code. Standard library only; every outside
+75 put back (a claim was held, the owner's pause, a usage limit); `run` otherwise exits with the gate's code. Standard library only; every outside
 command runs under a time limit."""
 import datetime
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -105,6 +124,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import zoneinfo
 
@@ -113,9 +133,22 @@ PUT_BACK = 75
 CMD_TIMEOUT = 120
 EXPORT = ("PATH", "HOME", "USER", "LOGNAME", "LANG")   # what a job takes from its submitter's environment
 USAGE_LIMIT = re.compile(r"usage limit|hit your limit|limit reached|limit will reset", re.I)
+MONEY_WORDS = ("credit balance is too low",)     # the settings' credit.refusal_words, when it has none (Task 1)
+KEY_WORDS = ("invalid api key", "invalid x-api-key", "apikeyhelper script is failing")   # credit.key_refusal_words
+RESERVATION = re.compile(r"^[A-Za-z0-9._:#-]{1,80}$")
 WALL = ("You run as a job on a queue: nobody can be asked and nobody can approve anything. If you cannot finish "
         "the task, do not ask a question and do not look for another way: run `lanex-chain stop \"<your question, "
         "one line>\"` and end.")
+
+
+class quiet:
+    """Slurm's SIGTERM held off for a few lines (a settle and its record), then delivered."""
+    def __enter__(self):
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+
+    def __exit__(self, *exc):
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+        return False
 
 
 class Refused(Exception):
@@ -205,10 +238,11 @@ def ledger_lines(c):
 
 
 def spent_today(c):
-    """The day's booked dollars (UTC day), each job once."""
+    """The day's dollars the plan paid (UTC day), each job once: a line without `paid` is the plan's (older lines),
+    a line of the credit's counts nothing, nor a line that is no job's (the owner's pause)."""
     day, seen, total = utcnow().strftime("%Y-%m-%d"), set(), 0.0
     for e in ledger_lines(c):
-        if e.get("day") != day or e.get("job") in seen:
+        if e.get("day") != day or e.get("job") is None or e.get("job") in seen or e.get("paid", "plan") != "plan":
             continue
         seen.add(e.get("job"))
         total += float(e.get("booked") or 0)
@@ -216,14 +250,50 @@ def spent_today(c):
 
 
 def over_cap(c):
-    """None under the cap (or no cap), else the reason, for a comment."""
+    """None under the cap (or no cap), else (spent, cap): the plan's dollars today at or past it."""
     cap = c.get("day_cap_usd")
     if cap is None:
         return None
     spent = spent_today(c)
-    if spent < cap:
+    return None if spent < cap else (spent, cap)
+
+
+def cap_warning(c):
+    """Past the plan's day cap: once that UTC day, a hook line and the file `cap-asked` (shown by queue
+    --needs-owner, which asks the owner whether to pause). Nothing is held and nothing put back (the owner's edit of
+    question 5: the cap only warns)."""
+    past = over_cap(c)
+    if not past:
+        return
+    day, f = utcnow().strftime("%Y-%m-%d"), pathlib.Path(c["state_dir"]) / "cap-asked"
+    try:
+        if json.loads(f.read_text()).get("day") == day:
+            return
+    except (OSError, ValueError, AttributeError):
+        pass
+    f.write_text(json.dumps({"day": day, "booked": round(past[0], 2), "cap": past[1]}))
+    hook(c, f"cap {day} ${past[0]:.2f} of ${past[1]}")
+
+
+def cap_question(c):
+    """The line queue --needs-owner shows while today's cap was passed and no pause stands, else None."""
+    try:
+        asked = json.loads((pathlib.Path(c["state_dir"]) / "cap-asked").read_text())
+    except (OSError, ValueError):
         return None
-    return f"the day's cap: ${spent:.2f} of ${cap} booked today (UTC)"
+    if not isinstance(asked, dict) or asked.get("day") != utcnow().strftime("%Y-%m-%d") or pause_until(c):
+        return None
+    return (f"the plan paid ${spent_today(c):.2f} of jobs today (cap ${asked.get('cap')}): pause the plan's jobs "
+            f"until tomorrow? `jobx pause --words \"...\"`")
+
+
+def pause_until(c):
+    """The owner's pause of the plan's claude jobs: its end as a UTC time while it is ahead, else None."""
+    try:
+        t = datetime.datetime.fromisoformat(json.loads((pathlib.Path(c["state_dir"]) / "pause").read_text())["until"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return t if t > utcnow() else None
 
 
 def limit_until(c):
@@ -605,15 +675,12 @@ class Submitter:
                 "limit": t["Limit"], "chain": chain, "needs": needs}
         total = mins + self.c["margin_minutes"]
         ask = "; ".join(t["Ask"])
-        cap = over_cap(self.c)
         # held, and why: a chain not approved (its approval releases it); an Ask: outside a chain (inside an approved
-        # one the gate stops it, lanex-chain answer needs that stop); past the day's cap
+        # one the gate stops it, lanex-chain answer needs that stop). The day's cap holds nothing (it warns)
         if chain is not None and not approved:
             hold, why = "chain", f"the chain {chain} is not approved"
         elif ask and chain is None:
             hold, why = "ask", f"Ask: {ask}"
-        elif cap:
-            hold, why = "cap", cap
         else:
             hold, why = "", ""
         jid = self.job({**base, "kind": "claude", "model": model, "profile": "fixed" if fixed else "judged",
@@ -853,10 +920,13 @@ class Runner:
         self.begun = False                    # this run holds a begun segment of a chain (stop it on a kill)
         self.chain_out = ""
         self.wt = None
+        self.credit = None                    # the reservation this run holds: {id, budget, ran, settled}
+        self.put_back_to = None               # refused by the API while the plan's usage limit stands: its reset
+        self.what = f"{self.lane}:{self.task if self.task is not None else 'script'}#{self.job}"
         self.result = {"job": int(self.job), "key": key, "kind": self.spec["kind"], "lane": self.lane,
                        "task": self.task, "model": self.spec.get("model"), "session_id": None,
                        "total_cost_usd": None, "num_turns": None, "permission_denials": [], "killed": False,
-                       "exit": None, "steps": []}
+                       "exit": None, "steps": [], "paid": []}
 
     def note(self, text):
         self.result["steps"].append(text)
@@ -938,6 +1008,21 @@ class Runner:
                 say(f"lanex release {thing}: exit {r.returncode} {r.stderr.strip()}")
         self.claimed = []
 
+    def plan_waits(self):
+        """A claude job on the plan, not begun: the owner's pause, then the usage limit, put it back to their end
+        (PUT_BACK); else None. A job on the credit looks at neither (question 5)."""
+        until = pause_until(self.c)
+        if until:
+            why = f"the owner's pause of the plan's jobs, until {until:%Y-%m-%dT%H:%MZ}"
+        else:
+            until = limit_until(self.c)
+            if not until:
+                return None
+            why = f"the usage limit, until {until:%Y-%m-%dT%H:%MZ}"
+        code = self.defer(local_stamp(until), why)
+        self.result["exit"] = code
+        return code
+
     def put_back(self, holder):
         """A claim is held: again in retry_minutes."""
         return self.defer(f"now+{self.c['retry_minutes']}minutes", f"put back from {self.job}: {holder}")
@@ -988,6 +1073,178 @@ class Runner:
         lines += ["", "The task, as it is on main:", "", s["text"]]
         return "\n".join(lines)
 
+    # the credit (the lab's credit plan, Task 7): reserve, settle, exhausted; anything that goes wrong is the plan
+    def credit_wanted(self):
+        """Whether this claude job tries a reservation: a `credit` block, a wish that is not `no`, a budget for its
+        model, its second rules file written at submit, and `yes`, or try_all, or its model in credit.models."""
+        block = credit_block(self.c)
+        wish = self.spec.get("credit", "default")
+        model = self.spec.get("model")
+        if block is None or wish == "no" or self.c["budget_usd"].get(model) is None:
+            return False
+        if not (wish == "yes" or block.get("try_all") or model in (block.get("models") or [])):
+            return False
+        if not (self.rules / f"{self.spec['key']}.credit.json").exists():
+            self.note("no second rules file (submitted before the credit block): on the plan")
+            return False
+        return True
+
+    def credit_cmd(self, name, args):
+        block = credit_block(self.c) or {}
+        words = block.get(name)
+        timeout = block.get("timeout_seconds", 15)
+        if not (isinstance(words, list) and words and all(isinstance(w, str) for w in words)):
+            return subprocess.CompletedProcess([name], 126, "", f"the settings' credit.{name} is not a list of words")
+        if os.path.basename(words[0]) == "ssh":
+            # ssh joins its arguments and the far shell parses them again: jobx's words (an API's line among them)
+            # reach the ledger whole, never as shell text (Task 7's reviewer)
+            args = [shlex.quote(a) for a in args]
+        return run([*words, *args], timeout=timeout)
+
+    def settle_kept(self):
+        """The settles that failed before (credit-unsettled), tried again before this job's reserve: settled, or
+        refused by the ledger (exit 2: settled already, or no such reservation), the line goes; else it stays."""
+        f = self.state / "credit-unsettled"
+        if not f.exists():
+            return
+        with quiet(), open(self.state / "credit-unsettled.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            kept, lines = [], f.read_text().splitlines()
+            for i, line in enumerate(lines):
+                try:
+                    e = json.loads(line)
+                    usd = f"{float(e['usd']):.4f}"
+                    args = [str(e["id"]), usd, "--model", str(e["model"]), "--what", str(e["what"])]
+                    if not (RESERVATION.match(args[0]) and RESERVATION.match(args[3]) and RESERVATION.match(args[5])):
+                        raise ValueError(line)
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    self.note("a line of credit-unsettled that is no reservation: dropped")
+                    continue
+                r = self.credit_cmd("settle", args)
+                err = oneline(r.stderr)[:200]
+                if r.returncode == 0:
+                    self.note(f"settled reservation {e['id']} at ${usd} (kept from job {e.get('job')})")
+                elif r.returncode == 2 and re.search(r"already settled|no reservation", err):
+                    self.note(f"reservation {e['id']} not settled again: {err}")
+                elif r.returncode in (124, 255):          # the ledger can't be reached: the rest waits too
+                    kept += lines[i:]
+                    break
+                else:
+                    kept.append(line)
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text("".join(x + "\n" for x in kept))
+            tmp.replace(f)
+
+    def reserve(self):
+        """The reservation of the whole budget; exit 0 and an id: on the credit (the second rules file), anything
+        else the plan, with one line saying why (the spec's table; exit 7, not on the credit by the rule, says
+        nothing)."""
+        self.settle_kept()
+        model = self.spec["model"]
+        budget = float(self.c["budget_usd"][model])
+        r = self.credit_cmd("reserve", ["jobs", f"{budget:.2f}", "--what", self.what, "--model", model,
+                                        "--asked" if self.spec.get("credit") == "yes" else "--default"])
+        rid, err = r.stdout.strip(), oneline(r.stderr)[:200]
+        if r.returncode == 0 and RESERVATION.match(rid):
+            self.credit = {"id": rid, "budget": budget, "ran": False, "settled": False}
+            self.settings_file = self.rules / f"{self.spec['key']}.credit.json"
+            self.note(f"paid by the credit (reservation {rid}, ${budget:.2f} held)")
+            return
+        if r.returncode == 0:
+            self.note("the credit's ledger can't be reached (no reservation id): on the plan")
+        elif r.returncode == 6:
+            self.note(f"the credit can't pay ({err or 'exit 6'}): on the plan")
+        elif r.returncode == 5:
+            m = re.search(r"expired on (\S+?):?(\s|$)", err)
+            self.note(f"the key expired on {m.group(1)}: on the plan" if m else
+                      f"the key can't be used ({err or 'exit 5'}): on the plan")
+        elif r.returncode == 7:
+            self.result["credit"] = "not on the credit by the rule"
+        elif r.returncode == 124:
+            self.note(f"the credit's ledger can't be reached ({err}): on the plan")
+        else:
+            self.note(f"the credit's ledger can't be reached (exit {r.returncode}{': ' + err if err else ''}): "
+                      "on the plan")
+
+    def settle(self, usd, error=None):
+        """The reservation settled at what the run reports (its budget when it is unknown); a failed settle is kept
+        in credit-unsettled and settled before the next job's reserve (until then the ledger holds the whole
+        budget: the safe side)."""
+        cr = self.credit
+        if not cr or cr["settled"]:
+            return
+        amount = f"{max(float(usd or 0), 0):.4f}"
+        args = [cr["id"], amount, "--model", self.spec["model"], "--what", self.what]
+        if error:
+            args += ["--error", oneline(error)[:120]]
+        with quiet():                                     # Slurm's SIGTERM waits until it is settled or kept
+            r = self.credit_cmd("settle", args)
+            if r.returncode != 0:
+                with open(self.state / "credit-unsettled.lock", "a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    with open(self.state / "credit-unsettled", "a") as f:
+                        f.write(json.dumps({"id": cr["id"], "usd": amount, "model": self.spec["model"],
+                                            "what": self.what, "job": int(self.job)}) + "\n")
+            cr["settled"] = True
+        if r.returncode == 0:
+            self.note(f"settled reservation {cr['id']} at ${amount}")
+            return
+        self.note(f"the settle of reservation {cr['id']} failed (exit {r.returncode}: {oneline(r.stderr)[:200]}): "
+                  "kept, settled before the next job's reserve")
+
+    def refusal(self, data):
+        """`money` or `key` when the API refused the run on the credit (by the result's fields first, then the
+        words), else None. Task 1: subtype says `success` even then."""
+        if not data.get("is_error"):
+            return None
+        block = credit_block(self.c) or {}
+        status, kind = data.get("api_error_status"), str(data.get("api_error_type") or "")
+        text = str(data.get("result") or "").lower()
+        if status == 402 or kind == "billing_error" or any(
+                str(w).lower() in text for w in block.get("refusal_words") or MONEY_WORDS):
+            return "money"
+        if status == 401 or kind == "authentication_error" or any(
+                str(w).lower() in text for w in block.get("key_refusal_words") or KEY_WORDS):
+            return "key"
+        return None
+
+    def pay(self, paid, cost, budget, error=None):
+        """One line of the ledger for who paid this run (a changed-over job has two), and the credit's settle."""
+        self.book(cost, budget, paid)
+        self.result["paid"].append({"paid": paid, "cost": cost})
+        if paid == "credit":
+            self.settle(cost if cost is not None else budget, error)
+
+    def one_run(self, args, settings, limit, paid, budget):
+        """One `claude -p` under the time limit: (exit code, the result or None). Slurm's SIGTERM during it: booked
+        (and settled) at its budget."""
+        s = self.spec
+        cmd = ["claude", *args, "--model", s["model"], "--permission-mode", s["mode"],
+               "--settings", str(settings), "--output-format", "json",
+               "--max-turns", str(self.c["max_turns"]),
+               "--setting-sources", "user"]           # a worktree's own .claude/settings*.json never widens a job
+        if budget is not None:
+            cmd += ["--max-budget-usd", str(budget)]
+        with open(self.dir / "claude.json", "w") as out, open(self.dir / "claude.err", "a") as err:
+            try:
+                p = subprocess.run(["timeout", "-k", "30", str(max(int(limit), 1)), *cmd], cwd=self.wt, stdout=out,
+                                   stderr=err, stdin=subprocess.DEVNULL)
+                rc = p.returncode
+            except OSError as e:
+                err.write(str(e))
+                rc = 127
+            except Refused:                               # Slurm's SIGTERM during the run: booked at its budget
+                self.result["killed"] = True
+                self.pay(paid, None, budget)
+                raise
+        try:
+            data = json.loads((self.dir / "claude.json").read_text())
+        except ValueError:
+            data = None
+        if data is not None and not isinstance(data, dict):
+            data = None
+        return rc, data
+
     def work_claude(self):
         s = self.spec
         sid = str(uuid.uuid4())
@@ -995,47 +1252,41 @@ class Runner:
         budget = self.c["budget_usd"].get(s["model"])
         self.save()                                   # the id is written down before the run starts
         limit = minutes(s["limit"]) * self.c["seconds_per_minute"]
-        cmd = ["claude", "-p", self.message(), "--model", s["model"], "--permission-mode", s["mode"],
-               "--settings", str(self.settings_file), "--output-format", "json",
-               "--max-turns", str(self.c["max_turns"]), "--session-id", sid,
-               "--setting-sources", "user"]           # a worktree's own .claude/settings*.json never widens a job
-        if budget is not None:
-            cmd += ["--max-budget-usd", str(budget)]
+        paid = "credit" if self.credit else "plan"
         self.note(f"claude {s['model']} ({s['profile']}, {s['mode']}), session {sid}, limit {s['limit']}")
         held_before = self.held_jobs()
-        with open(self.dir / "claude.json", "w") as out, open(self.dir / "claude.err", "w") as err:
-            try:
-                p = subprocess.run(["timeout", "-k", "30", str(limit), *cmd], cwd=self.wt, stdout=out, stderr=err,
-                                   stdin=subprocess.DEVNULL)
-                rc = p.returncode
-            except OSError as e:
-                err.write(str(e))
-                rc = 127
-            except Refused:                               # Slurm's SIGTERM during the run: booked at its budget
-                self.result["killed"] = True
-                self.book(None, budget)
-                raise
+        t0 = time.monotonic()
+        if self.credit:
+            self.credit["ran"] = True
+        rc, data = self.one_run(["-p", self.message(), "--session-id", sid], self.settings_file, limit, paid, budget)
+        if data is not None and self.credit and self.refusal(data):
+            paid = "plan"
+            rc, data = self.change_over(data, sid, limit - (time.monotonic() - t0), budget)
+            if data is False:                         # put back, or a stop: no second run
+                self.released = self.released_during(held_before)
+                return False
+        elif data is not None and rc not in (124, 137):
+            self.pay(paid, data.get("total_cost_usd"), budget)
         self.result["claude_exit"] = rc
         self.released = self.released_during(held_before)
-        try:
-            data = json.loads((self.dir / "claude.json").read_text())
-        except ValueError:
-            data = None
         if rc in (124, 137) or data is None:
             self.result["killed"] = rc in (124, 137)
             self.note(f"claude ended with {rc}{' (killed at its limit)' if rc in (124, 137) else ''}, no result")
-            self.book(None, budget)
+            if not any(x["paid"] == paid for x in self.result["paid"]):   # booked (and settled) at its budget
+                self.pay(paid, None, budget)
             return False
-        for k in ("total_cost_usd", "num_turns", "permission_denials", "subtype", "is_error", "result"):
+        for k in ("num_turns", "permission_denials", "subtype", "is_error", "result"):
             self.result[k] = data.get(k)
-        if data.get("session_id") and data["session_id"] != sid:
+        costs = [x["cost"] for x in self.result["paid"]]
+        self.result["total_cost_usd"] = (round(sum(costs), 6) if len(costs) > 1 else costs[0]) \
+            if costs and None not in costs else None
+        if data.get("session_id") and data["session_id"] != self.result["session_id"]:
             self.result["session_id_seen"] = data["session_id"]
-        self.book(data.get("total_cost_usd"), budget)
         denied = len(data.get("permission_denials") or [])
         self.note(f"claude done: {data.get('subtype')}, {data.get('num_turns')} turns, "
                   f"${data.get('total_cost_usd')}, {denied} denied")
         ok = rc == 0 and not data.get("is_error")
-        if data.get("is_error") and USAGE_LIMIT.search(data.get("result") or ""):
+        if paid == "plan" and data.get("is_error") and USAGE_LIMIT.search(data.get("result") or ""):
             self.limit = self.usage_limit(data.get("result") or "")
             return False
         if not s.get("chain"):
@@ -1046,6 +1297,50 @@ class Runner:
             self.note(f"the run's verdict: {self.result['verdict']}")
             ok = ok and verdict == "verdict: pass"
         return ok
+
+    def change_over(self, first, sid, left, budget):
+        """The API refused the run on the credit (question 6): settled at what it reports, `exhausted` for money,
+        then once on the plan: --resume when it had turns, from the start when it had none. While the plan's usage
+        limit stands: put back to its reset (nothing begun), else a stop. Returns (rc, the plan run's result), or
+        (rc, False) when there is no second run."""
+        kind = self.refusal(first)
+        line = oneline(first.get("result") or "")[:120]
+        cost1 = float(first.get("total_cost_usd") or 0)
+        self.pay("credit", cost1, budget, error=line)
+        if kind == "money":
+            r = self.credit_cmd("exhausted", [line])
+            if r.returncode != 0:
+                self.note(f"credit exhausted not recorded (exit {r.returncode}: {oneline(r.stderr)[:200]})")
+        self.note(f"the API refused the credit ({'the key' if kind == 'key' else 'money'}: {line}): on the plan, once")
+        turns = int(first.get("num_turns") or 0)
+        until, what = pause_until(self.c), "the owner's pause of the plan's jobs"
+        if not until:
+            until, what = limit_until(self.c), "the plan's usage limit"
+        if until:
+            why = f"the credit refused and {what} stands, until {until:%Y-%m-%dT%H:%MZ}"
+            if turns == 0 and not self.begun:
+                self.put_back_to = (until, why)
+            else:
+                self.limit = why
+                self.note(why)
+            return 0, False
+        self.settings_file = self.rules / f"{self.spec['key']}.json"
+        session = sid                                 # the id this run set (--session-id)
+        if turns > 0:
+            args = ["-p", "go on with the task", "--resume", session]
+        else:
+            sid2 = str(uuid.uuid4())
+            self.result["session_id"] = sid2
+            self.save()
+            args = ["-p", self.message(), "--session-id", sid2]
+        (self.dir / "claude.json").replace(self.dir / "claude.credit.json")     # the first run's record kept
+        rc, data = self.one_run(args, self.settings_file, left, "plan", budget)
+        if data is None or rc in (124, 137):
+            return rc, data
+        total = data.get("total_cost_usd")
+        cost2 = None if total is None else max(round(float(total) - (cost1 if turns > 0 else 0), 6), 0)
+        self.pay("plan", cost2, budget)
+        return rc, data
 
     def held_jobs(self):
         """jobx's jobs held by the administrator now (their ids)."""
@@ -1076,16 +1371,19 @@ class Runner:
         self.note(note)
         return note
 
-    def book(self, cost, budget):
-        if any(e.get("job") == int(self.job) for e in ledger_lines(self.c)):
+    def book(self, cost, budget, paid="plan"):
+        """One line a job and payer (`paid`: credit or plan; a run that changed over is two lines), once."""
+        if any(e.get("job") == int(self.job) and e.get("paid", "plan") == paid for e in ledger_lines(self.c)):
             self.note("already booked in the ledger: not again")
             return
         entry = {"day": utcnow().strftime("%Y-%m-%d"), "job": int(self.job),
                  "lane": self.lane, "task": self.task, "model": self.spec.get("model"),
                  "session_id": self.result["session_id"], "cost": cost,
-                 "booked": cost if cost is not None else budget}
+                 "booked": cost if cost is not None else budget, "paid": paid}
         with open(self.state / "ledger", "a") as f:
             f.write(json.dumps(entry) + "\n")
+        if paid == "plan":
+            cap_warning(self.c)
 
     def work_script(self):
         s = self.spec
@@ -1134,6 +1432,8 @@ class Runner:
                 self.chain("stop", f"the job ended before its gate closed: {e}")
             raise
         finally:
+            if self.credit and not self.credit["settled"]:        # a reservation never used is given back
+                self.settle(self.credit["budget"] if self.credit["ran"] else 0)
             self.release()                                        # 6
             self.save()
             name = f"{self.lane}:{self.task if self.task is not None else 'script'}"
@@ -1148,18 +1448,11 @@ class Runner:
 
     def steps(self):
         self.place()                                          # 1
-        if self.spec["kind"] == "claude":                     # the day's cap and the usage limit: not begun
-            cap = over_cap(self.c)
-            if cap:
-                tomorrow = (utcnow() + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0,
-                                                                          microsecond=0)
-                code = self.defer(local_stamp(tomorrow), cap)
-                self.result["exit"] = code
-                return code
-            until = limit_until(self.c)
-            if until:
-                code = self.defer(local_stamp(until), f"the usage limit, until {until:%Y-%m-%dT%H:%MZ}")
-                self.result["exit"] = code
+        claude = self.spec["kind"] == "claude"
+        tries = claude and self.credit_wanted()
+        if claude and not tries:                              # on the plan: the pause and the usage limit, not begun
+            code = self.plan_waits()
+            if code is not None:
                 return code
         holder = self.claims()                                # 2
         if holder:
@@ -1167,6 +1460,12 @@ class Runner:
             code = self.put_back(holder)
             self.result["exit"] = code
             return code
+        if tries:                                             # between the claims and the gate: the reservation
+            self.reserve()
+            if self.credit is None:
+                code = self.plan_waits()
+                if code is not None:
+                    return code
         if self.spec.get("begin"):                            # 3
             rc = self.chain("begin", str(self.task))
             if rc == 4:                                       # Not before: not yet, nothing recorded
@@ -1182,6 +1481,10 @@ class Runner:
             work_rc = 0 if ok else 1
         else:
             work_rc = self.work_script()
+        if self.put_back_to:                                  # refused by the API, the plan at its usage limit
+            code = self.defer(local_stamp(self.put_back_to[0]), self.put_back_to[1])
+            self.result["exit"] = code
+            return code
         if self.released:                                     # a hold lifted by the run: a stop for the owner
             why = "released without approval during the run: job " + ", ".join(self.released)
             if self.spec.get("chain"):
@@ -1230,6 +1533,11 @@ class Runner:
 def cmd_run(c, args):
     if not inside_job():
         raise Refused(1, "run is called by the batch script inside a job; SLURM_JOB_ID is not set")
+    named = sorted(k for k in os.environ if k.startswith("ANTHROPIC_"))
+    if named:
+        # the key reaches a run only through the rules file's apiKeyHelper; one in the environment would outrank it
+        raise Refused(1, f"run refuses with {', '.join(named)} set: no ANTHROPIC_ variable may reach a job (where "
+                         "did it come from?); nothing begun")
     if len(args) != 1:
         raise Refused(2, "usage: jobx run <key>")
     key = args[0]
@@ -1280,6 +1588,13 @@ def squeue(c, jid=None):
     return [r for r in rows if r["job"] == str(jid)] if jid else rows
 
 
+def paid_text(res):
+    """What a run cost and who paid ("$0.15 credit", "$0.05 credit + $0.25 plan"), or None for an older record."""
+    parts = [(f"${p['cost']}" if p.get("cost") is not None else "cost unknown") + f" {p.get('paid')}"
+             for p in res.get("paid") or [] if isinstance(p, dict)]
+    return " + ".join(parts) or None
+
+
 def describe(c, row):
     idx = index(c, row["job"])
     kind = idx.get("kind", "?")
@@ -1294,6 +1609,9 @@ def describe(c, row):
 
 def cmd_queue(c, args):
     needs_owner = "--needs-owner" in args or "--needs-lee" in args
+    question = cap_question(c) if needs_owner else None
+    if question:
+        print(question)
     for row in squeue(c):
         line, held = describe(c, row)
         if needs_owner and not held and row["reason"] != "DependencyNeverSatisfied":
@@ -1351,7 +1669,7 @@ def cmd_show(c, args):
         if d.get("kind") == "script":
             print(f"result: exit {d.get('exit')}, no model")
         else:
-            print(f"result: exit {d.get('exit')}, cost {'$' + str(cost) if cost is not None else 'unknown'}, "
+            print(f"result: exit {d.get('exit')}, cost {paid_text(d) or ('$' + str(cost) if cost is not None else 'unknown')}, "
                   f"session {d.get('session_id')}, {len(d.get('permission_denials') or [])} denied"
                   f"{', verdict ' + d['verdict'] if d.get('verdict') else ''}"
                   f"{', killed at its limit' if d.get('killed') else ''}")
@@ -1596,7 +1914,8 @@ def cmd_history(c, args):
         if res.get("verdict"):
             tail.append(res["verdict"].replace("verdict: ", "verdict "))
         if idx.get("kind") == "claude" or cost is not None:
-            tail.append(f"${cost}" if cost is not None else ("cost unknown" if res.get("killed") else "no cost"))
+            tail.append(paid_text(res) or (f"${cost}" if cost is not None else
+                                           ("cost unknown" if res.get("killed") else "no cost")))
         for word, key in (("approved", "approved"), ("answered", "answered"), ("cancelled", "cancelled")):
             if isinstance(idx.get(key), dict) and idx[key].get("words"):
                 tail.append(f"{word}: {idx[key]['words']}")
@@ -1605,8 +1924,67 @@ def cmd_history(c, args):
     return 0
 
 
+# -- the owner's pause of the plan's jobs (past the day's cap: the cap only warns) -------------------------------
+def owner_words(args, values=("--words",)):
+    opts, rest = {}, list(args)
+    while rest:
+        a = rest.pop(0)
+        if a not in values or not rest:
+            raise Refused(2, f"unknown or incomplete: {a}")
+        opts[a[2:]] = rest.pop(0)
+    if not opts.get("words", "").strip():
+        raise Refused(2, "the owner's words are needed: --words \"<what the owner said>\"")
+    return opts
+
+
+def owner_line(c, entry):
+    """The owner's pause or resume in the jobs' ledger (a line that is no job's: the cap does not count it)."""
+    state = pathlib.Path(c["state_dir"])
+    state.mkdir(parents=True, exist_ok=True)
+    with open(state / "ledger", "a") as f:
+        f.write(json.dumps({"day": utcnow().strftime("%Y-%m-%d"), "at": utcnow().isoformat(timespec="seconds"),
+                            **entry}) + "\n")
+
+
+def cmd_pause(c, args):
+    refuse_inside(c, "pause")
+    opts = owner_words(args, ("--words", "--until"))
+    if opts.get("until"):
+        try:
+            until = datetime.datetime.fromisoformat(opts["until"])
+        except ValueError:
+            raise Refused(2, f"--until {opts['until']}: not a time (2026-12-13T12:00Z)")
+        until = until.replace(tzinfo=datetime.UTC) if until.tzinfo is None else until.astimezone(datetime.UTC)
+    else:
+        until = (utcnow() + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    if until <= utcnow():
+        raise Refused(2, f"--until {until.isoformat()} is past")
+    words = opts["words"].strip()
+    state = pathlib.Path(c["state_dir"])
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "pause").write_text(json.dumps({"until": until.isoformat(), "words": words,
+                                             "at": utcnow().isoformat(timespec="seconds")}))
+    owner_line(c, {"pause": True, "until": until.isoformat(), "words": words})
+    when = until.astimezone(zoneinfo.ZoneInfo(c["display_tz"])).strftime("%Y-%m-%d %H:%M %Z")
+    print(f"the plan's claude jobs wait until {when}; jobs on the credit and script jobs go on (jobx resume ends it)")
+    return 0
+
+
+def cmd_resume(c, args):
+    refuse_inside(c, "resume")
+    words = owner_words(args)["words"].strip()
+    f = pathlib.Path(c["state_dir"]) / "pause"
+    stood = pause_until(c) is not None
+    if f.exists():
+        f.unlink()
+    owner_line(c, {"resume": True, "words": words})
+    print("the plan's claude jobs run again" if stood else "no pause stood: nothing changed but the ledger's line")
+    return 0
+
+
 COMMANDS = {"submit": cmd_submit, "run": cmd_run, "queue": cmd_queue, "show": cmd_show, "approve": cmd_approve,
-            "answer": cmd_answer, "cancel": cmd_cancel, "history": cmd_history}
+            "answer": cmd_answer, "cancel": cmd_cancel, "history": cmd_history, "pause": cmd_pause,
+            "resume": cmd_resume}
 
 
 def main(argv):
@@ -1615,7 +1993,7 @@ def main(argv):
         return 2
     try:
         c = conf()
-        if argv[0] in ("approve", "answer", "cancel", "submit"):
+        if argv[0] in ("approve", "answer", "cancel", "submit", "pause", "resume"):
             refuse_inside(c, argv[0])
         return COMMANDS[argv[0]](c, argv[1:])
     except Refused as e:
