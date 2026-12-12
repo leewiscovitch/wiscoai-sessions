@@ -28,6 +28,7 @@ var commands = map[string]func(args []string, stdout io.Writer) error{
 	"state":   lanes.StateCmd,
 	"show":    lanes.ShowCmd,
 	"merge":   lanes.MergeCmd,
+	"push":    lanes.PushCmd,
 	"close":   lanes.CloseCmd,
 	"log":     lanes.LogCmd,
 	"ask":     lanes.AskCmd,
@@ -51,7 +52,8 @@ lanex list
 lanex open <lane> --repo <path|name> [--task "<text>"] [--model <m>] [--needs "<text>"]
 lanex state [<lane>] <state> ["<note>"]
 lanex show [<lane>]
-lanex merge [<lane>]
+lanex merge [<lane>] [--no-wait]
+lanex push [main|HEAD] [--no-wait]
 lanex close [<lane>] [--gone]
 lanex log <slug> [--lane <lane>]
 lanex ask "<question>" [--lane <lane>]

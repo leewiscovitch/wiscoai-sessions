@@ -27,7 +27,8 @@ this document in the same commit. In the examples `$` is the prompt; names are n
 - **No board on this host:** exit 3, `lanex: no board in <LANEX_HOME>; run lanex setup`
 - **The environment,** read by every command: `LANEX_HOME` (the host's folder), `LANEX_LANE` (the calling
   lane), `LANEX_HOST` (the host's name), `LANEX_BOOT_ID` (the boot id), `LANEX_NOW` (the clock, RFC 3339),
-  `LANEX_RELEASE_URL` (where the launcher fetches), `COLUMNS` (the width, when there is no terminal to ask); and
+  `LANEX_RELEASE_URL` (where the launcher fetches), `COLUMNS` (the width, when there is no terminal to ask); `LANEX_DISPLAY_TZ` (the zone of a time shown to a
+  person); `merge` sets `LANEX_CHECK_SINCE` for `.lanex/check` on a retry ("The retry" there); and
   two seams for tests only: `LANEX_SESSION_PID`, the session's process id that `hook start` records (in place of
   the search of `hooks.md`, "The session's process"); and `LANEX_BEFORE_PUSH`: a shell command a write runs once, after its commit and before
   its first push, without that variable in its environment (a test puts another host's write there, so the push
@@ -148,10 +149,27 @@ not the repo), `branch=`, for a queued lane `reason=`, for a lane with a session
 `silent since <time>`); then the three sections as the script prints them (`newest log entry:` followed by the
 path or `-`; the last two are empty on a host without the worktree). The script's `repo=` held a path.
 
-### `lanex merge [<lane>]` (also `--lane <lane>`)
+### `lanex merge [<lane>] [--no-wait]` (also `--lane <lane>`)
 
 Rebases the lane onto `origin/main` (no `origin`: `main`), runs its `.lanex/check`, pushes it to `main`,
 fast-forwards the main checkout. Writes nothing on the board. Every message is on stderr.
+
+**The merge lock.** After the lane's own checks (its branch, clean) and before anything else, `merge` takes the
+repo's merge lock: an exclusive `flock` on `<git dir of the main checkout>/lanex-merge.lock`, held through the
+fetch, the rebase, the check, the push and the fast-forward, and let go at exit. `lanex push` takes the same lock,
+so per repo and host one merge or push to `main` runs at a time and the others queue. The file holds `pid=`,
+`lane=`, `cmd=` (`merge` or `push`) and `since=` (UTC) of its holder, and is emptied when it lets go. A second
+caller waits (checking each second) and says so once; with `--no-wait` it refuses at once instead. A holder whose
+`pid=` no longer runs is taken over, even while the `flock` is still held (by an orphaned child); a free `flock`
+whose file names a live `lanex` that is not the caller (one that took over) is still waited for. The script
+closes the lock's descriptor for the check and git's network calls; the Go `lanex` opens it close-on-exec.
+
+**The retry.** When the push is refused and a new fetch shows `origin/main` moved (a push that bypassed the lock:
+another host or clone), the lane is rebased again and, the rebase clean, `.lanex/check` is run again with
+`LANEX_CHECK_SINCE=<the origin/main the last check passed on>` in its environment, then pushed again; at most 2
+retries. `LANEX_CHECK_SINCE` is a hint: a project's check may run only what the commits since it touch; a check that
+ignores it simply runs again. The first check runs with it unset. A refusal while `origin/main` did not move is not
+retried.
 
 | Case | Exit | Prints |
 |---|---|---|
@@ -164,10 +182,36 @@ fast-forwards the main checkout. Writes nothing on the board. Every message is o
 | `main` has commits `origin` lacks | 1 | `lanex: main in <repo> has unpushed commits; push or drop them first` |
 | the rebase conflicts | 1 | `lanex: the rebase onto <base> conflicts, nothing changed; in:` and the files; the rebase is aborted |
 | the check fails | 1 | `lanex: .lanex/check failed, nothing merged` |
-| the push is refused | 1 | `lanex: the push of <lane> to main was refused (main moved?); run lanex merge again` |
-| git failed | 3 | `lanex: git fetch failed`, `lanex: the main checkout could not fast-forward to <x>`, `lanex: lane <lane>: its worktree <path> is missing`, `lanex: the rebase was aborted but the lane is not at <commit>: look at <worktree>` |
+| waiting for the lock | - | `lanex: waiting for <holder>` once, then goes on when it is free; `<holder>` is `the merge of <lane> (since HH:MM <zone>)`, `the push of main (since ...)` or `another merge or push` (an empty file); the time in `LANEX_DISPLAY_TZ` (America/New_York when unset) |
+| the lock is held, `--no-wait` | 1 | `lanex: busy: <holder> holds the merge lock; nothing done (--no-wait)` |
+| the lock's holder is gone | - | `lanex: the merge lock's holder (pid <pid>) is gone; taking it over`, then goes on |
+| main moved during the check | - | `lanex: main moved during the check (a push that bypassed the lock); rebasing <lane> and checking again (retry <n> of 2)`, then the rebase (its conflict as above), the check, the push |
+| the push is refused (after 2 retries, or `origin/main` did not move) | 1 | `lanex: the push of <lane> to main was refused (main moved?); run lanex merge again` |
+| git failed | 3 | `lanex: git fetch failed`, `lanex: the main checkout could not fast-forward to <x>`, `lanex: lane <lane>: its worktree <path> is missing`, `lanex: the rebase was aborted but the lane is not at <commit>: look at <worktree>`, `lanex: cannot open <lock file>`, `lanex: cannot write <lock file>` |
 
 **New:** on a host that is not the lane's (`host=`): exit 1, `lanex: lane <lane> is on <host>`.
+
+### `lanex push [main|HEAD] [--no-wait]`
+
+For a session's small direct commit to `main` in a main checkout (a doc, a log entry): run there, on `main`.
+Takes the merge lock (as `merge` above: waits, `--no-wait`, a gone holder taken over; `lane=` is `$LANEX_LANE` or
+`-`, `cmd=push`), then fetches, rebases `main` onto `origin/main` (`git pull --rebase`) and pushes; a refused push
+is fetched, rebased and pushed again, at most 2 retries. No check is run: that is the caller's business. Needs no
+board. Every message is on stderr.
+
+| Case | Exit | Prints |
+|---|---|---|
+| pushed | 0 | `lanex: main pushed (<n> commit(s))` |
+| nothing to push | 0 | `lanex: nothing to push, main is at origin/main` (the checkout fast-forwarded to it) |
+| not in a main checkout (a worktree, no repo) | 1 | `lanex: lanex push runs in a main checkout on main; <folder> is not one` |
+| not on `main` | 1 | `lanex: the main checkout <repo> is on '<branch or a detached HEAD>', not main` |
+| dirty beyond the commit | 1 | `lanex: the main checkout <repo> is dirty:` and its files |
+| no `origin` | 1 | `lanex: <repo> has no origin; nothing to push` |
+| the lock is held, `--no-wait` | 1 | `lanex: busy: <holder> holds the merge lock; nothing done (--no-wait)` |
+| the rebase conflicts | 1 | `lanex: the rebase onto origin/main conflicts, nothing changed; in:` and the files; aborted, the commit kept |
+| the push is refused 3 times | 1 | `lanex: the push of main was refused (main moved?); run lanex push again` |
+| an argument other than `main`, `HEAD`, `--no-wait` | 2 | `lanex: usage: lanex push [main|HEAD] [--no-wait] (main only, from its main checkout)`; another option: `lanex: unknown option <x>` |
+| git failed | 3 | `lanex: git fetch failed`, `lanex: the main checkout could not fast-forward to origin/main`, the lock file's |
 
 ### `lanex close [<lane>]` (also `--lane <lane>`)
 

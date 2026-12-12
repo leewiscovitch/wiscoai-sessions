@@ -12,8 +12,13 @@
 #   lanex claim --any <pool> [--lane <lane>] [--for "<text>"]   claim the first free thing of the pool, print its name
 #   lanex release <thing>                                       free a claim, from any lane
 #   lanex list                                                  "<thing>  free" or "<thing>  <lane>  <since>  <for>"
-#   lanex merge [<lane>]       rebase the lane onto origin/main (no origin: main), run its .lanex/check, push it to
-#                              main, fast-forward the main checkout; refused when either side is dirty
+#   lanex merge [<lane>] [--no-wait]  rebase the lane onto origin/main (no origin: main), run its .lanex/check, push
+#                              it to main, fast-forward the main checkout; refused when either side is dirty. Under the
+#                              merge lock (waits for another merge or push of the repo on this host; --no-wait: exit 1);
+#                              a push refused because main moved meanwhile is rebased, checked again (LANEX_CHECK_SINCE=
+#                              the origin/main checked before) and pushed, at most twice
+#   lanex push [main|HEAD] [--no-wait]  in a main checkout on main: a direct commit (a doc, a log entry) under the
+#                              merge lock: pull --rebase and push; no check; refused when the checkout is dirty
 #   lanex close [<lane>]       remove the worktree, the branch and the lane; refused, each reason named, while it
 #                              holds a claim, is dirty, holds ignored files, is off its branch or mid-rebase, or has
 #                              commits not on main (also on origin/<lane>, removed with it); run from outside the worktree. Ignored files matching a line of the
@@ -31,7 +36,8 @@
 #   or a later session can free it; a lane is found, never guessed, so a session in the wrong folder is stopped,
 #   not given another lane's claims; the board shows every lane and every claim in one place, so nobody has to ask;
 #   a lane reaches main only rebased, checked and fast-forward (a conflict is aborted, never half-done), so main
-#   stays working for every host that follows it; a lane is closed only when nothing in it would be lost.
+#   stays working for every host that follows it; merges and pushes of a repo queue on one lock, so a long check is
+#   not lost to a push that lands meanwhile; a lane is closed only when nothing in it would be lost.
 set -u
 
 home=${LANEX_HOME:-$HOME/.local/state/lanex}
@@ -359,15 +365,102 @@ lane_arg() {
   resolve_lane "$lane"
 }
 
+# The merge lock: one merge or push to main at a time per repo on this host, an flock on <git dir>/lanex-merge.lock
+# of the main checkout, held from the fetch to the fast-forward; the file says who holds it (pid=, lane=, cmd=,
+# since= in UTC). Why: a merge's check runs for minutes; a second merge or a direct push landing meanwhile made the
+# first one's push be refused, and two lanes could keep losing to each other (2026-12-12). With the lock they queue.
+lock_fd=''
+lock_file=''
+
+# lock_holder: who the lock file names, for a person: "the merge of <lane> (since HH:MM <zone>)"
+lock_holder() {
+  local lane cmd since s
+  lane=$(kv "$lock_file" lane)
+  cmd=$(kv "$lock_file" cmd)
+  since=$(kv "$lock_file" since)
+  case $cmd in
+    merge) s="the merge of ${lane:--}" ;;
+    push) s="the push of main" ;;
+    *) echo "another merge or push"; return ;;
+  esac
+  [ -z "$since" ] ||
+    s+=" (since $(TZ="${LANEX_DISPLAY_TZ:-America/New_York}" date -d "$since" +'%H:%M %Z' 2> /dev/null || echo "${since:11:5} UTC"))"
+  echo "$s"
+}
+
+# lanex_pid <pid>: the pid runs, and is a lanex (a pid reused by another program after a kill -9 is not a holder)
+lanex_pid() { [ -n "$1" ] && kill -0 "$1" 2> /dev/null && grep -q lanex "/proc/$1/cmdline" 2> /dev/null; }
+
+# take_lock <repo> <merge|push> <lane> <no-wait: 0|1>: waits for the lock (says so once), or refuses at once with
+# --no-wait (exit 1); a holder whose pid is gone is taken over (an orphaned child may still hold the flock)
+take_lock() {
+  local gd pid said=''
+  gd=$(git -C "$1" rev-parse --absolute-git-dir 2> /dev/null) || die 3 "cannot find the git folder of $1"
+  lock_file=$gd/lanex-merge.lock
+  exec {lock_fd}>> "$lock_file" || die 3 "cannot open $lock_file"
+  while :; do
+    pid=$(kv "$lock_file" pid)
+    if flock -n "$lock_fd"; then
+      # free, unless a live lanex took it over from a gone holder and still runs
+      if [ "$pid" = "$$" ] || ! lanex_pid "$pid"; then break; fi
+    elif [ -n "$pid" ] && ! kill -0 "$pid" 2> /dev/null && [ ! -d "/proc/$pid" ]; then
+      echo "lanex: the merge lock's holder (pid $pid) is gone; taking it over" >&2
+      break
+    fi
+    [ "$4" = 1 ] && { echo "lanex: busy: $(lock_holder) holds the merge lock; nothing done (--no-wait)" >&2; exit 1; }
+    [ -n "$said" ] || { echo "lanex: waiting for $(lock_holder)" >&2; said=1; }
+    sleep 1
+  done
+  printf 'pid=%s\nlane=%s\ncmd=%s\nsince=%s\n' "$$" "$3" "$2" "$(date -u +%FT%TZ)" > "$lock_file" ||
+    die 3 "cannot write $lock_file"
+  trap free_lock EXIT
+}
+
+# shellcheck disable=SC2329  # run by the trap
+# free_lock: empties the lock file when it still names this process; the flock goes with the process
+free_lock() { [ -z "$lock_file" ] || [ "$(kv "$lock_file" pid)" != "$$" ] || : > "$lock_file"; }
+
+# no_wait_arg <args...>: sets nowait (0|1) and rest (the args without --no-wait)
+no_wait_arg() {
+  nowait=0
+  rest=()
+  local a
+  for a in "$@"; do
+    if [ "$a" = --no-wait ]; then nowait=1; else rest+=("$a"); fi
+  done
+}
+
+# rebase_lane <wt> <base>: rebases the lane onto base; a conflict is aborted (exit 1), never half-done
+rebase_lane() {
+  local old files
+  old=$(git -C "$1" rev-parse HEAD) || die 3 "cannot read the lane's HEAD"
+  git -C "$1" rebase -q "$2" > /dev/null 2>&1 && return 0
+  files=$(git -C "$1" diff --name-only --diff-filter=U)
+  git -C "$1" rebase --abort > /dev/null 2>&1
+  [ "$(git -C "$1" rev-parse HEAD)" = "$old" ] || die 3 "the rebase was aborted but the lane is not at $old: look at $1"
+  printf 'lanex: the rebase onto %s conflicts, nothing changed; in:\n%s\n' "$2" "${files:--}" >&2
+  exit 1
+}
+
+# fetch_origin <repo>: fetches origin; main must not hold commits origin lacks (a rebase onto origin/main would
+# leave them out)
+fetch_origin() {
+  git -C "$1" fetch -q origin {lock_fd}>&- >&2 || die 3 "git fetch failed"
+  git -C "$1" merge-base --is-ancestor main origin/main ||
+    { echo "lanex: main in $1 has unpushed commits; push or drop them first" >&2; exit 1; }
+}
+
 cmd_merge() {
   need_home
-  local lane repo wt base files old has_origin=''
-  lane=$(lane_arg "$@") || exit $?
+  local lane repo wt base files has_origin='' nowait rest since='' tries=0
+  no_wait_arg "$@"
+  lane=$(lane_arg "${rest[@]}") || exit $?
   lane_paths "$lane"
   [ -d "$wt" ] || die 3 "lane $lane: its worktree $wt is missing"
   [ "$(git -C "$wt" branch --show-current)" = "$lane" ] || { echo "lanex: $wt is not on branch $lane" >&2; exit 1; }
   files=$(dirty "$wt")
   [ -z "$files" ] || { printf 'lanex: the lane is dirty, commit or remove first:\n%s\n' "$files" >&2; exit 1; }
+  take_lock "$repo" merge "$lane" "$nowait"
   local cur
   cur=$(git -C "$repo" branch --show-current)
   [ "$cur" = main ] || { echo "lanex: the main checkout $repo is on '${cur:-a detached HEAD}', not main" >&2; exit 1; }
@@ -376,36 +469,76 @@ cmd_merge() {
   base=main
   if git -C "$repo" remote get-url origin > /dev/null 2>&1; then
     has_origin=1
-    git -C "$repo" fetch -q origin >&2 || die 3 "git fetch failed"
     base=origin/main
-    # main must not hold commits origin lacks: the lane, rebased onto origin/main, would leave them out
-    git -C "$repo" merge-base --is-ancestor main origin/main ||
-      { echo "lanex: main in $repo has unpushed commits; push or drop them first" >&2; exit 1; }
+    fetch_origin "$repo"
   fi
-  old=$(git -C "$wt" rev-parse HEAD) || die 3 "cannot read the lane's HEAD"
-  if ! git -C "$wt" rebase -q "$base" > /dev/null 2>&1; then
-    files=$(git -C "$wt" diff --name-only --diff-filter=U)
-    git -C "$wt" rebase --abort > /dev/null 2>&1
-    [ "$(git -C "$wt" rev-parse HEAD)" = "$old" ] || die 3 "the rebase was aborted but the lane is not at $old: look at $wt"
-    printf 'lanex: the rebase onto %s conflicts, nothing changed; in:\n%s\n' "$base" "${files:--}" >&2
-    exit 1
-  fi
-  if git -C "$repo" merge-base --is-ancestor "refs/heads/$lane" "$base"; then
-    [ -z "$has_origin" ] || git -C "$repo" merge -q --ff-only origin/main >&2 ||
-      die 3 "the main checkout could not fast-forward to origin/main"
-    echo "lanex: nothing to merge, $lane is on $base; the main checkout is at it" >&2
-    exit 0
-  fi
-  if [ -x "$wt/.lanex/check" ]; then
-    (cd "$wt" && ./.lanex/check) >&2 || { echo "lanex: .lanex/check failed, nothing merged" >&2; exit 1; }
-  fi
-  if [ -n "$has_origin" ]; then
+  while :; do
+    rebase_lane "$wt" "$base"
+    if git -C "$repo" merge-base --is-ancestor "refs/heads/$lane" "$base"; then
+      [ -z "$has_origin" ] || git -C "$repo" merge -q --ff-only origin/main >&2 ||
+        die 3 "the main checkout could not fast-forward to origin/main"
+      echo "lanex: nothing to merge, $lane is on $base; the main checkout is at it" >&2
+      exit 0
+    fi
+    if [ -x "$wt/.lanex/check" ]; then
+      # LANEX_CHECK_SINCE on a retry only: the origin/main the last check passed on
+      (cd "$wt" && if [ -n "$since" ]; then LANEX_CHECK_SINCE=$since ./.lanex/check; else env -u LANEX_CHECK_SINCE ./.lanex/check; fi) {lock_fd}>&- >&2 ||
+        { echo "lanex: .lanex/check failed, nothing merged" >&2; exit 1; }
+    fi
+    [ -n "$has_origin" ] || break
     # push first: refused when main moved meanwhile, and the main checkout is then left as it was
-    git -C "$repo" push -q origin "refs/heads/$lane:refs/heads/main" >&2 ||
+    git -C "$repo" push -q origin "refs/heads/$lane:refs/heads/main" {lock_fd}>&- >&2 && break
+    tries=$((tries + 1))
+    since=$(git -C "$repo" rev-parse origin/main)
+    # a push from elsewhere that bypassed the lock: fetch, rebase, check again (at most twice); a refusal for any
+    # other reason (main did not move) is not retried
+    [ "$tries" -le 2 ] && fetch_origin "$repo" && [ "$(git -C "$repo" rev-parse origin/main)" != "$since" ] ||
       { echo "lanex: the push of $lane to main was refused (main moved?); run lanex merge again" >&2; exit 1; }
-  fi
+    echo "lanex: main moved during the check (a push that bypassed the lock); rebasing $lane and checking again (retry $tries of 2)" >&2
+  done
   git -C "$repo" merge -q --ff-only "refs/heads/$lane" >&2 || die 3 "the main checkout could not fast-forward to $lane"
   echo "lanex: $lane merged into main${has_origin:+ and pushed}; once the lane is done: cd $repo && lanex close $lane"
+}
+
+# cmd_push [main|HEAD] [--no-wait]: a direct commit on main in a main checkout (a doc, a log entry) to origin,
+# under the merge lock, so it never lands in the middle of a lane's check: pull --rebase, push; no check run
+cmd_push() {
+  local nowait rest a repo cur files n tries=0
+  no_wait_arg "$@"
+  for a in "${rest[@]}"; do
+    case $a in
+      main | HEAD) ;;
+      -*) die 2 "unknown option $a" ;;
+      *) die 2 "usage: lanex push [main|HEAD] [--no-wait] (main only, from its main checkout)" ;;
+    esac
+  done
+  repo=$(git rev-parse --show-toplevel 2> /dev/null) && [ -d "$repo/.git" ] ||
+    { echo "lanex: lanex push runs in a main checkout on main; $PWD is not one" >&2; exit 1; }
+  cur=$(git -C "$repo" branch --show-current)
+  [ "$cur" = main ] || { echo "lanex: the main checkout $repo is on '${cur:-a detached HEAD}', not main" >&2; exit 1; }
+  files=$(dirty "$repo")
+  [ -z "$files" ] || { printf 'lanex: the main checkout %s is dirty:\n%s\n' "$repo" "$files" >&2; exit 1; }
+  git -C "$repo" remote get-url origin > /dev/null 2>&1 || { echo "lanex: $repo has no origin; nothing to push" >&2; exit 1; }
+  take_lock "$repo" push "${LANEX_LANE:--}" "$nowait"
+  while :; do
+    git -C "$repo" fetch -q origin {lock_fd}>&- >&2 || die 3 "git fetch failed"
+    if git -C "$repo" merge-base --is-ancestor main origin/main; then
+      git -C "$repo" merge -q --ff-only origin/main >&2 || die 3 "the main checkout could not fast-forward to origin/main"
+      echo "lanex: nothing to push, main is at origin/main" >&2
+      exit 0
+    fi
+    if ! git -C "$repo" rebase -q origin/main > /dev/null 2>&1; then
+      files=$(git -C "$repo" diff --name-only --diff-filter=U)
+      git -C "$repo" rebase --abort > /dev/null 2>&1
+      printf 'lanex: the rebase onto origin/main conflicts, nothing changed; in:\n%s\n' "${files:--}" >&2
+      exit 1
+    fi
+    n=$(git -C "$repo" rev-list --count origin/main..main)
+    git -C "$repo" push -q origin main:main {lock_fd}>&- >&2 && break
+    tries=$((tries + 1))
+    [ "$tries" -le 2 ] || { echo "lanex: the push of main was refused (main moved?); run lanex push again" >&2; exit 1; }
+  done
+  echo "lanex: main pushed ($n commit(s))" >&2
 }
 
 cmd_close() {
@@ -501,6 +634,7 @@ case $cmd in
   state) cmd_state "$@" ;;
   show) cmd_show "$@" ;;
   merge) cmd_merge "$@" ;;
+  push) cmd_push "$@" ;;
   close) cmd_close "$@" ;;
   log) cmd_log "$@" ;;
   *) die 2 "unknown command '$cmd'" ;;

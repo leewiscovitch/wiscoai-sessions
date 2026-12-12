@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # The repo's checks before a lane reaches main: the project's own ./test, nothing else.
 # Usage: run by `lanex merge` in the lane's worktree, after its rebase; by hand: .lanex/check
+# On a retry (main moved during the check) LANEX_CHECK_SINCE is the origin/main the last check passed on: a
+# project may run only what the commits since it touch; this one runs everything again.
 # Exit codes: those of ./test; 0 lets the merge go on, anything else stops it with main untouched.
 # Rule carried: a lane merges only checked (lanes.md, "Merge at the end of every task"), so main keeps working
 # for everyone who follows it.

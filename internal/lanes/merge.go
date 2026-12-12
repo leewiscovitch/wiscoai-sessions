@@ -80,11 +80,71 @@ func laneHere(args []string, bools ...string) (lane string, rec map[string]strin
 	return
 }
 
-// MergeCmd is `lanex merge [<lane>]` (commands.md): rebase the lane onto origin/main (no origin: main), run its
-// .lanex/check, push it to main, fast-forward the main checkout; refused when either side is dirty. A conflict is
-// aborted, never half-done, so main stays working for every host that follows it. Writes nothing on the board.
+// fetchOrigin fetches origin; main must not hold commits origin lacks (the lane, rebased onto origin/main, would
+// leave them out).
+func fetchOrigin(repo string) error {
+	if _, err := gnet(repo, "fetch", "-q", "origin"); err != nil {
+		return exit.New(exit.Failed, "git fetch failed")
+	}
+	if _, err := g(repo, "merge-base", "--is-ancestor", "main", "origin/main"); err != nil {
+		return exit.New(exit.Refused, "main in %s has unpushed commits; push or drop them first", repo)
+	}
+	return nil
+}
+
+// rebaseLane rebases the lane onto base; a conflict is aborted (exit 1), never half-done.
+func rebaseLane(wt, base string) error {
+	old, err := g(wt, "rev-parse", "HEAD")
+	if err != nil {
+		return exit.New(exit.Failed, "cannot read the lane's HEAD")
+	}
+	old = strings.TrimSpace(old)
+	if _, err := g(wt, "rebase", "-q", base); err == nil {
+		return nil
+	}
+	files, _ := g(wt, "diff", "--name-only", "--diff-filter=U")
+	g(wt, "rebase", "--abort")
+	if now, _ := g(wt, "rev-parse", "HEAD"); strings.TrimSpace(now) != old {
+		return exit.New(exit.Failed, "the rebase was aborted but the lane is not at %s: look at %s", old, wt)
+	}
+	files = strings.TrimSpace(files)
+	if files == "" {
+		files = "-"
+	}
+	return exit.New(exit.Refused, "the rebase onto %s conflicts, nothing changed; in:\n%s", base, files)
+}
+
+// runCheck runs the lane's .lanex/check (when it is executable), its output on stderr; since, when not empty, is
+// LANEX_CHECK_SINCE in its environment (a retry: the origin/main the last check passed on), else that is unset.
+func runCheck(wt, since string) error {
+	if !isExec(filepath.Join(wt, ".lanex", "check")) {
+		return nil
+	}
+	cmd := exec.Command("./.lanex/check")
+	cmd.Dir = wt
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "LANEX_CHECK_SINCE=") {
+			cmd.Env = append(cmd.Env, e)
+		}
+	}
+	if since != "" {
+		cmd.Env = append(cmd.Env, "LANEX_CHECK_SINCE="+since)
+	}
+	if err := cmd.Run(); err != nil {
+		return exit.New(exit.Refused, ".lanex/check failed, nothing merged")
+	}
+	return nil
+}
+
+// MergeCmd is `lanex merge [<lane>] [--no-wait]` (commands.md): under the repo's merge lock, rebase the lane onto
+// origin/main (no origin: main), run its .lanex/check, push it to main, fast-forward the main checkout; refused when
+// either side is dirty. A conflict is aborted, never half-done, so main stays working for every host that follows
+// it. A push refused because main moved meanwhile (a push that bypassed the lock) is rebased, checked again with
+// LANEX_CHECK_SINCE and pushed, at most twice. Writes nothing on the board.
 func MergeCmd(args []string, stdout io.Writer) error {
-	lane, _, repo, _, err := laneHere(args)
+	lane, _, repo, opts, err := laneHere(args, "--no-wait")
 	if err != nil {
 		return err
 	}
@@ -98,6 +158,11 @@ func MergeCmd(args []string, stdout io.Writer) error {
 	if files := dirty(wt); files != "" {
 		return exit.New(exit.Refused, "the lane is dirty, commit or remove first:\n%s", files)
 	}
+	lock, err := takeLock(repo, "merge", lane, opts["--no-wait"] != "")
+	if err != nil {
+		return err
+	}
+	defer lock.release()
 	cur, _ := g(repo, "branch", "--show-current")
 	if cur = strings.TrimSpace(cur); cur != "main" {
 		if cur == "" {
@@ -111,55 +176,50 @@ func MergeCmd(args []string, stdout io.Writer) error {
 	base, hasOrigin := "main", false
 	if _, err := g(repo, "remote", "get-url", "origin"); err == nil {
 		hasOrigin = true
-		if _, err := gnet(repo, "fetch", "-q", "origin"); err != nil {
-			return exit.New(exit.Failed, "git fetch failed")
-		}
 		base = "origin/main"
-		// main must not hold commits origin lacks: the lane, rebased onto origin/main, would leave them out
-		if _, err := g(repo, "merge-base", "--is-ancestor", "main", "origin/main"); err != nil {
-			return exit.New(exit.Refused, "main in %s has unpushed commits; push or drop them first", repo)
+		if err := fetchOrigin(repo); err != nil {
+			return err
 		}
 	}
-	old, err := g(wt, "rev-parse", "HEAD")
-	if err != nil {
-		return exit.New(exit.Failed, "cannot read the lane's HEAD")
-	}
-	old = strings.TrimSpace(old)
-	if _, err := g(wt, "rebase", "-q", base); err != nil {
-		files, _ := g(wt, "diff", "--name-only", "--diff-filter=U")
-		g(wt, "rebase", "--abort")
-		if now, _ := g(wt, "rev-parse", "HEAD"); strings.TrimSpace(now) != old {
-			return exit.New(exit.Failed, "the rebase was aborted but the lane is not at %s: look at %s", old, wt)
+	since := ""
+	for tries := 1; ; tries++ {
+		if err := rebaseLane(wt, base); err != nil {
+			return err
 		}
-		files = strings.TrimSpace(files)
-		if files == "" {
-			files = "-"
-		}
-		return exit.New(exit.Refused, "the rebase onto %s conflicts, nothing changed; in:\n%s", base, files)
-	}
-	if _, err := g(repo, "merge-base", "--is-ancestor", "refs/heads/"+lane, base); err == nil {
-		if hasOrigin {
-			if _, err := g(repo, "merge", "-q", "--ff-only", "origin/main"); err != nil {
-				return exit.New(exit.Failed, "the main checkout could not fast-forward to origin/main")
+		if _, err := g(repo, "merge-base", "--is-ancestor", "refs/heads/"+lane, base); err == nil {
+			if hasOrigin {
+				if _, err := g(repo, "merge", "-q", "--ff-only", "origin/main"); err != nil {
+					return exit.New(exit.Failed, "the main checkout could not fast-forward to origin/main")
+				}
 			}
+			fmt.Fprintf(os.Stderr, "lanex: nothing to merge, %s is on %s; the main checkout is at it\n", lane, base)
+			return nil
 		}
-		fmt.Fprintf(os.Stderr, "lanex: nothing to merge, %s is on %s; the main checkout is at it\n", lane, base)
-		return nil
-	}
-	if check := filepath.Join(wt, ".lanex", "check"); isExec(check) {
-		cmd := exec.Command("./.lanex/check")
-		cmd.Dir = wt
-		cmd.Stdout = os.Stderr
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			return exit.New(exit.Refused, ".lanex/check failed, nothing merged")
+		if err := runCheck(wt, since); err != nil {
+			return err
 		}
-	}
-	if hasOrigin {
+		if !hasOrigin {
+			break
+		}
 		// push first: refused when main moved meanwhile, and the main checkout is then left as it was
-		if _, err := gnet(repo, "push", "-q", "origin", "refs/heads/"+lane+":refs/heads/main"); err != nil {
-			return exit.New(exit.Refused, "the push of %s to main was refused (main moved?); run lanex merge again", lane)
+		if _, err := gnet(repo, "push", "-q", "origin", "refs/heads/"+lane+":refs/heads/main"); err == nil {
+			break
 		}
+		refused := exit.New(exit.Refused, "the push of %s to main was refused (main moved?); run lanex merge again", lane)
+		if tries > 2 {
+			return refused
+		}
+		// a push from elsewhere that bypassed the lock: fetch, rebase, check again; a refusal for any other reason
+		// (main did not move) is not retried
+		prev, _ := g(repo, "rev-parse", "origin/main")
+		since = strings.TrimSpace(prev)
+		if err := fetchOrigin(repo); err != nil {
+			return err
+		}
+		if now, _ := g(repo, "rev-parse", "origin/main"); strings.TrimSpace(now) == since {
+			return refused
+		}
+		fmt.Fprintf(os.Stderr, "lanex: main moved during the check (a push that bypassed the lock); rebasing %s and checking again (retry %d of 2)\n", lane, tries)
 	}
 	if _, err := g(repo, "merge", "-q", "--ff-only", "refs/heads/"+lane); err != nil {
 		return exit.New(exit.Failed, "the main checkout could not fast-forward to %s", lane)
@@ -169,5 +229,82 @@ func MergeCmd(args []string, stdout io.Writer) error {
 		pushed = " and pushed"
 	}
 	fmt.Fprintf(os.Stderr, "lanex: %s merged into main%s; once the lane is done: cd %s && lanex close %s\n", lane, pushed, repo, lane)
+	return nil
+}
+
+// PushCmd is `lanex push [main|HEAD] [--no-wait]` (commands.md): in a main checkout on main, a direct commit (a
+// doc, a log entry) to origin under the merge lock, so it never lands in the middle of a lane's check: pull
+// --rebase and push, at most two retries; no check run; refused when the checkout is dirty. Needs no board.
+func PushCmd(args []string, stdout io.Writer) error {
+	noWait := false
+	for _, a := range args {
+		switch {
+		case a == "--no-wait":
+			noWait = true
+		case a == "main" || a == "HEAD":
+		case strings.HasPrefix(a, "-"):
+			return exit.New(exit.Usage, "unknown option %s", a)
+		default:
+			return exit.New(exit.Usage, "usage: lanex push [main|HEAD] [--no-wait] (main only, from its main checkout)")
+		}
+	}
+	here, _ := os.Getwd()
+	top, err := g(here, "rev-parse", "--show-toplevel")
+	repo := strings.TrimSpace(top)
+	if st, serr := os.Stat(filepath.Join(repo, ".git")); err != nil || serr != nil || !st.IsDir() {
+		return exit.New(exit.Refused, "lanex push runs in a main checkout on main; %s is not one", here)
+	}
+	cur, _ := g(repo, "branch", "--show-current")
+	if cur = strings.TrimSpace(cur); cur != "main" {
+		if cur == "" {
+			cur = "a detached HEAD"
+		}
+		return exit.New(exit.Refused, "the main checkout %s is on '%s', not main", repo, cur)
+	}
+	if files := dirty(repo); files != "" {
+		return exit.New(exit.Refused, "the main checkout %s is dirty:\n%s", repo, files)
+	}
+	if _, err := g(repo, "remote", "get-url", "origin"); err != nil {
+		return exit.New(exit.Refused, "%s has no origin; nothing to push", repo)
+	}
+	lane := os.Getenv("LANEX_LANE")
+	if lane == "" {
+		lane = "-"
+	}
+	lock, err := takeLock(repo, "push", lane, noWait)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+	n := ""
+	for tries := 1; ; tries++ {
+		if _, err := gnet(repo, "fetch", "-q", "origin"); err != nil {
+			return exit.New(exit.Failed, "git fetch failed")
+		}
+		if _, err := g(repo, "merge-base", "--is-ancestor", "main", "origin/main"); err == nil {
+			if _, err := g(repo, "merge", "-q", "--ff-only", "origin/main"); err != nil {
+				return exit.New(exit.Failed, "the main checkout could not fast-forward to origin/main")
+			}
+			fmt.Fprintln(os.Stderr, "lanex: nothing to push, main is at origin/main")
+			return nil
+		}
+		if _, err := g(repo, "rebase", "-q", "origin/main"); err != nil {
+			files, _ := g(repo, "diff", "--name-only", "--diff-filter=U")
+			g(repo, "rebase", "--abort")
+			if files = strings.TrimSpace(files); files == "" {
+				files = "-"
+			}
+			return exit.New(exit.Refused, "the rebase onto origin/main conflicts, nothing changed; in:\n%s", files)
+		}
+		c, _ := g(repo, "rev-list", "--count", "origin/main..main")
+		n = strings.TrimSpace(c)
+		if _, err := gnet(repo, "push", "-q", "origin", "main:main"); err == nil {
+			break
+		}
+		if tries > 2 {
+			return exit.New(exit.Refused, "the push of main was refused (main moved?); run lanex push again")
+		}
+	}
+	fmt.Fprintf(os.Stderr, "lanex: main pushed (%s commit(s))\n", n)
 	return nil
 }

@@ -11,8 +11,9 @@ How several sessions work on one repo at once. A repo that has lanes says so in 
   and released in the closing step. A held thing is never taken: say so and stop, or do other work. A stale claim
   is released by its holder or by the owner, who is a lane too.
 - **Any free host,** unless the task's `Needs:` line names one, with its reason in brackets.
-- **Merge at the end of every task:** `lanex merge` (a rebase onto `main`, the repo's checks, a fast-forward, a
-  push). Deploy from a lane only to hosts it holds; a host is put back on `main` before it is released.
+- **Merge at the end of every task:** `lanex merge` (rebase, the repo's checks, fast-forward, push); a direct
+  commit to `main`: `lanex push`. Deploy from a lane only to hosts it holds; a host is put back on `main` before
+  it is released.
 - **Stopping:** commit; the log entry says where the lane stopped, what it holds and what is only on its hosts;
   `lanex state <lane> stopped "<why>"`. A question for the owner: `lanex state <lane> waiting "<the question>"`.
   Another session picks the lane up in the same worktree, on any free host.
