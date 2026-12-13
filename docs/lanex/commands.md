@@ -185,6 +185,15 @@ contained in `origin/main` it fast-forwards to `origin/main`, or, when `main` ho
 onto `origin/main` (`lanex: main in <repo> holds commits of its own; replaying them onto origin/main`; they stay
 unpushed for `lanex push`). Not contained: exit 3.
 
+**Stale commits.** Before its rebase, `merge` leaves out the lane's commits (not merges) whose change is on
+`origin/main` already under another hash: the same lines added and removed in the same files (`git patch-id
+--stable` of the patch without context, `-U0`), looked for among `origin/main`'s commits since that commit's fork
+point. A lane holds them when an older copy of itself comes back into it (a job ran on `origin/<lane>` as it was
+before a merge, and its head was merged into the lane): git's own skip compares patches with their context, and a
+merged commit whose context moved would be replayed and conflict. It says `lanex: leaving out <n> commit(s) already
+on main by their change (an older copy of the lane):` and one `  <short> <subject>` line each, then rebases with
+those dropped (`git rebase -i --empty=drop`, its todo edited, nothing asked). The bash `lanex` only, so far.
+
 **A failed rebase** (here and in `push`) never goes on: it is aborted, the command exits 1 and git's own words
 (naming an untracked or changed file in the way) are printed; a conflict names its files as before.
 

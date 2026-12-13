@@ -363,4 +363,43 @@ has "again: lint" merge_failed_again
 [ -e "$LANEX_HOME/checks/fixc" ] && miss "merge_failed_again: checks/fixc left after the merge"
 is 0 "$lanex" close fixc
 
+# merge_drops_stale: a lane whose branch holds its pre-merge commits again (a job ran on origin/<lane> as it was
+# before the merge, and its head was merged back into the lane). The stale commit's change is on main under another
+# hash and patch (its context moved), and main changed its line since: a plain rebase would replay it and conflict.
+# The merge drops it by its change (the patch without context) and merges the job's commit alone
+git -C "$other" pull -q --ff-only
+printf 'one\ntwo\nthree\nfour\n' > "$other/s"
+git -C "$other" add s
+git -C "$other" commit -q -m "s"
+git -C "$other" push -q origin main
+git -C "$fx" pull -q --ff-only
+wt=$("$lanex" open fixd --repo "$fx" --task "a task")
+printf 'one\nLANE\nthree\nfour\n' > "$wt/s"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$wt/.lanex/check" # fixc's check stays on main: a passing one here
+git -C "$wt" commit -q -am "lane fixd edits line two"
+stale=$(git -C "$wt" rev-parse HEAD)
+git -C "$other" pull -q --ff-only
+printf 'one\ntwo\nthree\nFOUR\n' > "$other/s"
+git -C "$other" commit -q -am "main edits line four"
+git -C "$other" push -q origin main
+is 0 "$lanex" merge fixd
+job="$tmp/job" # the job's clone at the stale head, its commit on top
+git clone -q "$origin" "$job"
+git -C "$job" fetch -q "$wt" "$stale"
+git -C "$job" checkout -q -b fixd "$stale"
+commit "$job" jobfile "the job's commit"
+git -C "$wt" fetch -q "$job" fixd
+git -C "$wt" merge -q --no-edit FETCH_HEAD > /dev/null
+git -C "$other" pull -q --ff-only
+printf 'one\nMAIN\nthree\nFOUR\n' > "$other/s"
+git -C "$other" commit -q -am "main edits line two again"
+git -C "$other" push -q origin main
+is 0 "$lanex" merge fixd
+has "already on main by their change" merge_drops_stale
+git -C "$origin" log --oneline main | grep -q "the job's commit" || miss "merge_drops_stale: the job's commit not on main"
+[ "$(git -C "$origin" show main:s | sed -n 2p)" = MAIN ] || miss "merge_drops_stale: main's line two lost"
+[ "$(git -C "$origin" log --oneline main | grep -c "lane fixd edits line two")" -eq 1 ] ||
+  miss "merge_drops_stale: the stale commit replayed"
+is 0 "$lanex" close fixd
+
 exit "$fail"

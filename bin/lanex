@@ -20,6 +20,8 @@
 #                              main checkout is fast-forwarded too (when it cannot: fetch, origin/main, or main's own
 #                              commits replayed on it). A rebase that fails for any reason stops with exit 1. The
 #                              check gets LANEX_CHECK_FAILED=<state>/checks/<lane>: what failed, kept for the next one
+#                              Before the rebase, the lane's commits whose change is on main already under another
+#                              hash (an older copy of the lane merged back) are left out, each named
 #   lanex push [main|HEAD] [--no-wait]  in a main checkout on main: a direct commit (a doc, a log entry) under the
 #                              merge lock: pull --rebase and push; no check; refused when the checkout is dirty
 #   lanex close [<lane>]       remove the worktree, the branch and the lane; refused, each reason named, while it
@@ -444,13 +446,44 @@ no_wait_arg() {
   done
 }
 
-# rebase_in <dir> <base>: rebases the checkout in dir onto base. Any failure stops the command (exit 1) with git's own
+# stale_in <dir> <base>: the commits of HEAD not on base (merges left out) whose change is on base already under
+# another hash: the same lines added and removed in the same files (git patch-id of the patch without context, so a
+# commit rebased onto moved context still matches), looked for among base's commits since that commit's fork point.
+# One full hash a line, oldest first. A lane holds such commits again when a job ran on origin/<lane> as it was
+# before a merge and its head came back into the lane: git's own skip compares patches with context and misses them
+stale_in() {
+  local c mb forks=' ' main_ids lane_ids
+  for c in $(git -C "$1" rev-list --no-merges "$2..HEAD"); do
+    mb=$(git -C "$1" merge-base "$c" "$2") || continue
+    case $forks in *" $mb "*) ;; *) forks+="$mb " ;; esac
+  done
+  [ "$forks" != ' ' ] || return 0
+  main_ids=$(for mb in $forks; do git -C "$1" log --no-merges -p -U0 --format='commit %H' "$mb..$2"; done |
+    git -C "$1" patch-id --stable | cut -d' ' -f1 | sort -u)
+  [ -n "$main_ids" ] || return 0
+  lane_ids=$(git -C "$1" log --reverse --no-merges -p -U0 --format='commit %H' "$2..HEAD" | git -C "$1" patch-id --stable)
+  awk 'NR == FNR { on[$1] = 1; next } ($1 in on) { print $2 }' <(printf '%s\n' "$main_ids") <(printf '%s\n' "$lane_ids")
+}
+
+# the rebase's todo editor when commits are dropped: "pick <short>" of a hash in LANEX_DROP becomes "drop"
+# shellcheck disable=SC2016  # expanded by git's sh, not here
+drop_editor='f() { awk -v d="$LANEX_DROP" '"'"'BEGIN { n = split(d, h, " ") } $1 == "pick" { for (i = 1; i <= n; i++) if (index(h[i], $2) == 1) $1 = "drop" } { print }'"'"' "$1" > "$1.lanex" && mv "$1.lanex" "$1"; }; f'
+
+# rebase_in <dir> <base> [drop]: rebases the checkout in dir onto base; with drop, the commits stale_in names first
+# (said, one line each) are left out. Any failure stops the command (exit 1) with git's own
 # words (it names the untracked or changed files in the way) and, for a conflict, the files; the rebase is aborted,
 # never half-done, and a branch left stale is never gone on with
 rebase_in() {
-  local old files err
+  local old files err stale=''
   old=$(git -C "$1" rev-parse HEAD) || die 3 "cannot read the HEAD of $1"
-  err=$(git -C "$1" rebase -q "$2" 2>&1) && return 0
+  [ "${3:-}" != drop ] || stale=$(stale_in "$1" "$2")
+  if [ -n "$stale" ]; then
+    printf 'lanex: leaving out %s commit(s) already on main by their change (an older copy of the lane):\n' "$(wc -l <<< "$stale")" >&2
+    git -C "$1" log --no-walk=unsorted --format='  %h %s' $stale >&2
+    err=$(LANEX_DROP="${stale//$'\n'/ }" GIT_SEQUENCE_EDITOR=$drop_editor git -C "$1" rebase -q -i --empty=drop "$2" 2>&1) && return 0
+  else
+    err=$(git -C "$1" rebase -q "$2" 2>&1) && return 0
+  fi
   files=$(git -C "$1" diff --name-only --diff-filter=U)
   git -C "$1" rebase --abort > /dev/null 2>&1
   [ "$(git -C "$1" rev-parse HEAD)" = "$old" ] || die 3 "the rebase was aborted but $1 is not at $old: look at it"
@@ -511,7 +544,7 @@ cmd_merge() {
     fetch_origin "$repo"
   fi
   while :; do
-    rebase_in "$wt" "$base"
+    rebase_in "$wt" "$base" drop
     if git -C "$repo" merge-base --is-ancestor "refs/heads/$lane" "$base"; then
       [ -z "$has_origin" ] || ff_main "$repo" origin/main "$has_origin"
       echo "lanex: nothing to merge, $lane is on $base; the main checkout is at it" >&2
