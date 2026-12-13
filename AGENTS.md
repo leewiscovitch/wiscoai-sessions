@@ -30,10 +30,11 @@ read-only; this repo follows its own rules.
   queue` shows a chain as one block with the commands that answer it (`--flat`: a line a job), and a task of
   `Model: none` is script jobs only (its `Allowed:` lines)
 - **`bin/docsx`** reads a repo's docs by their parts (`map`, `section`, `head`; a header of five fields in YAML
-  frontmatter, read by a parser of its own; a repo's facts in `.docsx.toml`): one Python file, standard library,
-  Python 3.11 or newer, its head the rules it carries, no value of any lab. Its tests are `tests/docsx_test.py`
-  (fixture `tests/fixtures/docsx/repo/`), run by `tests/docsx_test.sh`. Its plan is in the owner's lab repo
-  (Part 1 of the docs plan); later tasks add `check`, `gen`, `propose`
+  frontmatter, read by a parser of its own; a repo's facts in `.docsx.toml`) and checks them (`check`: `header`,
+  `links`, `refs`, `gen`, a failure in `.docsx-known` passing; `gen` writes the generated block): one Python file,
+  standard library, Python 3.11 or newer, its head the rules it carries, no value of any lab. Its tests are
+  `tests/docsx_test.py` (fixtures `tests/fixtures/docsx/repo/` and `check/`), run by `tests/docsx_test.sh`. Its
+  plan is in the owner's lab repo (Part 1 of the docs plan); Task 3 adds `propose`
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before

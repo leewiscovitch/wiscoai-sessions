@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Offline tests of bin/docsx: reading a doc (the header's subset, headings, fences), the config, and the commands
-`map`, `section`, `head`, `--version`. The fixture repo is tests/fixtures/docsx/repo/ (six small docs, one of each
-kind); files that are not clean text (CRLF, a BOM, bytes that are not UTF-8, an empty file, a symlink) are made in
+`map`, `section`, `head`, `--version`; the checks (`check`: `header`, `links`, `refs`, `gen`; the known list), and
+`gen`. The fixture repos are tests/fixtures/docsx/repo/ (six small docs, one of each kind, for reading) and
+tests/fixtures/docsx/check/ (every check passes, one failure known; each failing case is a copy of it in a temporary
+folder with one change); files that are not clean text (CRLF, a BOM, bytes that are not UTF-8, an empty file, a symlink) are made in
 a temporary folder, so the fixture stays plain text.
     python3 tests/docsx_test.py        (from the repo root; tests/docsx_test.sh runs it for ./test)"""
 import datetime
@@ -9,6 +11,7 @@ import importlib.machinery
 import importlib.util
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -219,7 +222,7 @@ class ConfigTest(unittest.TestCase):
 
 class CommandTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(run("--version"), (0, "1\n", ""))
+        self.assertEqual(run("--version"), (0, "2\n", ""))
 
     def test_usage(self):
         rc, out, err = run()
@@ -346,6 +349,382 @@ class BadFileTest(unittest.TestCase):
     def test_symlink(self):
         os.symlink("good.md", self.root / "link.md")
         self.check("link.md", "symlink")
+
+
+CHECK = HERE / "fixtures" / "docsx" / "check"
+LAST_OK = "docsx check: ok (1 known)"
+NOT_GEN = "header,links,refs"
+
+
+class CheckRepo(unittest.TestCase):
+    """A copy of the check fixture in a temporary folder, changed by each test."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name) / "repo"
+        shutil.copytree(CHECK, self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, rel, text):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def read(self, rel):
+        return (self.root / rel).read_text()
+
+    def edit(self, rel, old, new):
+        text = self.read(rel)
+        self.assertIn(old, text, f"{rel} has no {old!r}")
+        self.write(rel, text.replace(old, new, 1))
+
+    def check(self, *args):
+        return run("check", *args, cwd=self.root)
+
+    def fails(self, *lines, args=()):
+        """`docsx check` exits 1 and prints exactly these new failures, then the count. Without `--only`, the
+        checks but `gen` (a page added changes the generated block; GenTest checks that)."""
+        rc, out, err = self.check(*(args if "--only" in args else (*args, "--only", NOT_GEN)))
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(rc, 1, out + err)
+        got = out.splitlines()
+        self.assertEqual(got[:-1], list(lines), out)
+        self.assertEqual(got[-1], f"docsx check: failed: {len(lines)} new (1 known)")
+        return out
+
+    def passes(self, *args):
+        rc, out, err = self.check(*(args if "--only" in args else (*args, "--only", NOT_GEN)))
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("Traceback", err)
+        return out
+
+
+HEADER = "---\nsummary: New\nstatus: current\nchecked: 2026-01-01\ncovers: []\n---\n\n# New\n"
+
+
+class CheckFixtureTest(CheckRepo):
+    def test_fixture_passes_with_one_known(self):
+        out = self.passes()
+        self.assertEqual(out, LAST_OK + "\n")
+
+    def test_full_prints_everything(self):
+        rc, out, err = self.check("--full")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, 'refs docs/web.md: docs/old.md "Renamed"\n'
+                              "docsx check: failed: 0 new (1 known)\n")
+
+    def test_list(self):
+        rc, out, err = self.check("--list")
+        self.assertEqual(rc, 0)
+        self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["header", "links", "refs", "gen"])
+        rc, out, err = self.check("--list", "--only", "refs,links")
+        self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["links", "refs"])
+
+    def test_only_unknown(self):
+        rc, out, err = self.check("--only", "spelling")
+        self.assertEqual(rc, 2)
+        self.assertIn("spelling", err)
+
+    def test_only_leaves_other_known_lines_alone(self):
+        out = self.passes("--only", "links")
+        self.assertEqual(out, "docsx check: ok (0 known)\n")
+
+    def test_checks_table(self):
+        self.assertEqual(list(dx.CHECKS), ["header", "links", "refs", "gen"])
+        f = dx.Failure("links", "docs/a.md", "x.md: no such file")
+        self.assertEqual(f.line, "links docs/a.md: x.md: no such file")
+
+    def test_old_needs(self):
+        self.edit(".docsx.toml", "needs = 2", "needs = 3")
+        rc, out, err = self.check()
+        self.assertEqual(rc, 2)
+        self.assertIn("needs docsx 3", err)
+
+
+class HeaderCheckTest(CheckRepo):
+    def test_no_header(self):
+        self.write("docs/new.md", "# New\n")
+        self.fails("header docs/new.md: no header")
+
+    def test_malformed(self):
+        self.write("docs/new.md", "---\nsummary:\tNew\n---\n# New\n")
+        self.fails("header docs/new.md: a malformed header: line 2: a tab (spaces only)")
+
+    def test_required_per_status(self):
+        self.write("docs/a.md", "---\nsummary: A\nstatus: current\ncovers: []\n---\n# A\n")
+        self.write("docs/b.md", "---\nsummary: B\nstatus: current\nchecked: 2026-01-01\n---\n# B\n")
+        self.write("docs/c.md", "---\nsummary: C\nstatus: record\n---\n# C\n")
+        self.write("docs/d.md", "---\nsummary: D\nstatus: stale\n---\n# D\n")
+        self.write("docs/e.md", "---\nstatus: stale\nwhy: w\n---\n# E\n")
+        self.write("docs/f.md", "---\nsummary: F\n---\n# F\n")
+        self.fails("header docs/a.md: no checked (a current page needs it)",
+                   "header docs/b.md: no covers (a current page needs it; [] when it covers no code)",
+                   "header docs/c.md: no since (a record needs it)",
+                   "header docs/d.md: no why (a stale page needs it)",
+                   "header docs/e.md: no summary",
+                   "header docs/f.md: no status (current, record or stale)")
+
+    def test_bad_status(self):
+        self.write("docs/new.md", HEADER.replace("current", "draft"))
+        self.fails("header docs/new.md: status: draft is none of current, record, stale")
+
+    def test_checked_in_the_future(self):
+        self.write("docs/new.md", HEADER.replace("2026-01-01", "2999-01-01"))
+        self.fails("header docs/new.md: checked: 2999-01-01 lies in the future")
+
+    def test_covers(self):
+        self.write("docs/new.md", HEADER.replace("covers: []", "covers: [roles/web, tools/deploy/, roles/db/]"))
+        self.fails("header docs/new.md: covers: roles/db/: no such file or folder",
+                   "header docs/new.md: covers: roles/web: a folder: end it with /",
+                   "header docs/new.md: covers: tools/deploy/: not a folder")
+
+    def test_hosts(self):
+        self.write("docs/new.md", HEADER.replace("covers: []", "covers: []\nhosts: [web2, web9, _meta]"))
+        self.fails("header docs/new.md: hosts: _meta is no host or group",
+                   "header docs/new.md: hosts: web9 is no host or group")
+
+    def test_names(self):
+        cfg = dx.load_config(self.root)
+        self.assertEqual(dx.names(cfg), {"all", "web", "web1", "web2"})
+
+    def test_names_run_once(self):
+        self.edit(".docsx.toml", 'hosts = "cat inventory.json"', 'hosts = "echo x >> calls; cat inventory.json"')
+        self.edit("docs/old.md", "why: the ports moved", "why: the ports moved\nhosts: [web2]")
+        self.passes()
+        self.assertEqual(self.read("calls"), "x\n")
+
+    def test_names_command_fails(self):
+        self.edit(".docsx.toml", 'hosts = "cat inventory.json"', 'hosts = "exit 4"')
+        rc, out, err = self.check()
+        self.assertEqual(rc, 2)
+        self.assertIn("exit 4", err)
+
+    def test_summary_too_long(self):
+        self.write("docs/new.md", HEADER.replace("summary: New", "summary: " + "x" * 201))
+        self.fails("header docs/new.md: summary: 201 characters, more than 200")
+
+    def test_summary_of_several_lines(self):
+        self.write("docs/new.md", HEADER.replace("summary: New", "summary: |\n  one\n  two"))
+        out = self.fails("header docs/new.md: a malformed header: the header: a nested map or an indented line "
+                         "(line 3): only scalars and lists")
+        self.assertIn("docs/new.md", out)
+
+    def test_record_folder_and_no_header_pass(self):
+        self.write("docs/log/2026-01-02.md", "# Another note\n")
+        self.write("AGENTS.md", self.read("AGENTS.md") + "\nMore.\n")
+        self.passes()
+
+    def test_unreadable_file(self):
+        (self.root / "docs" / "crlf.md").write_bytes(b"# A\r\n")
+        self.fails("header docs/crlf.md: CRLF line ends (LF only)")
+
+
+class LinksCheckTest(CheckRepo):
+    def test_missing_file_and_anchor(self):
+        self.write("docs/new.md", HEADER + "[a](gone.md), [b](web.md#nowhere), [c](#new), [d](#none), "
+                   "[e](../roles/db/), [f](<web.md#cache> \"title\")\n")
+        self.fails("links docs/new.md: #none: no such heading",
+                   "links docs/new.md: ../roles/db/: no such file",
+                   "links docs/new.md: gone.md: no such file",
+                   "links docs/new.md: web.md#nowhere: no such heading in docs/web.md")
+
+    def test_out_of_the_repo(self):
+        self.write("docs/new.md", HEADER + "[out](../../elsewhere.md)\n")
+        self.fails("links docs/new.md: ../../elsewhere.md: leaves the repo")
+
+    def test_wrapped_text_and_reference_definition(self):
+        self.write("docs/new.md", HEADER + "[a link\nthat wraps](gone.md)\n\n[r]: other.md\n")
+        self.fails("links docs/new.md: gone.md: no such file",
+                   "links docs/new.md: other.md: no such file")
+
+    def test_record_checks_files_only(self):
+        self.write("docs/log/2026-01-02.md", "# N\n\n[a](../web.md#none) [b](../gone.md)\n")
+        self.fails("links docs/log/2026-01-02.md: ../gone.md: no such file")
+
+    def test_anchor_of_a_repeat_and_backticks(self):
+        self.write("docs/new.md", HEADER + "\n## A\n\n## A\n\n[x](#a-1) [y](old.md#the-fix-2025-01-01)\n")
+        self.passes()
+
+    def test_skip(self):
+        self.edit(".docsx.toml", 'no_header = ["AGENTS.md"]', 'no_header = ["AGENTS.md"]\nskip = ["docs/skip/"]')
+        self.write("docs/skip/x.md", "# X\n[a](gone.md) `docs/web.md` \"Gone\"\n")
+        self.passes()
+
+
+class RefsCheckTest(CheckRepo):
+    def test_renamed_heading(self):
+        self.edit("docs/old.md", "## The fix\n", "## The repair\n")
+        self.fails('links docs/web.md: old.md#the-fix: no such heading in docs/old.md',
+                   'refs docs/web.md: docs/old.md "Old" > "The fix"',
+                   'refs docs/web.md: docs/old.md "The fix"')
+
+    def test_wrapped(self):
+        self.edit("docs/past.md", "## How it went", "## How it ran")
+        self.fails('links docs/web.md: past.md#how-it-went: no such heading in docs/past.md',
+                   'refs docs/web.md: docs/past.md "How it went"')
+
+    def test_link_form(self):
+        self.write("docs/new.md", HEADER + '[the page](web.md) "Proxies" and [it](web.md#cache) "Gone"\n')
+        self.fails('refs docs/new.md: docs/web.md "Gone"')
+
+    def test_bare_form_from_the_folder_and_root(self):
+        self.write("docs/new.md", HEADER + 'web.md "Proxies", docs/web.md "Cache", web.md "Gone", '
+                   'AGENTS.md "Never", ../AGENTS.md "Never", `./web.md` "Cache"\n')
+        self.fails('refs docs/new.md: docs/web.md "Gone"')
+
+    def test_trailing_group_and_spaces(self):
+        self.write("docs/new.md", HEADER + '`docs/old.md` "The `fix`" and `docs/web.md`  "The  web\ntier"\n')
+        self.passes()
+
+    def test_title_before_a_subtitle_and_dates(self):
+        self.write("docs/new.md", HEADER + "\n## Two links: the second link\n\n## The checks (`x`, 2026-01-02)\n\n"
+                   "## Stage 3 - the end\n\n"
+                   '`docs/new.md` "Two links", "The checks (`x`)", "The checks", "Stage 3" and "Two"\n')
+        self.fails('refs docs/new.md: docs/new.md "Two"')
+
+    def test_bold_leads(self):
+        self.write("docs/new.md", HEADER + "\n## Run\n\n**With a runner** (`r`): text.\n\n- **Kept off.** Text.\n\n"
+                   '`docs/new.md` "With a runner", "Kept off", "Run" > "With a runner" and "New" > "Kept off"\n'
+                   "\n```\n**In a fence**\n```\n\n"
+                   '`docs/new.md` "In a fence"\n')
+        self.fails('refs docs/new.md: docs/new.md "In a fence"',
+                   'refs docs/new.md: docs/new.md "New" > "Kept off"')
+
+    def test_list_of_headings(self):
+        self.write("docs/new.md", HEADER + '`docs/web.md` "Proxies", "Gone" and "Cache"\n')
+        self.fails('refs docs/new.md: docs/web.md "Gone"')
+
+    def test_chain_needs_the_parent(self):
+        self.write("docs/new.md", HEADER + '`docs/web.md` "Cache" > "Proxies"\n')
+        self.fails('refs docs/new.md: docs/web.md "Cache" > "Proxies"')
+
+    def test_ambiguous_passes(self):
+        self.write("docs/new.md", HEADER + "\n## Run\n\n### As run\n\n## Again\n\n### As run\n\n"
+                   'See `docs/new.md` "As run".\n')
+        self.passes()
+
+    def test_missing_file(self):
+        self.write("docs/new.md", HEADER + 'See `docs/gone.md` "Somewhere".\n')
+        self.fails('refs docs/new.md: docs/gone.md "Somewhere": no such file')
+
+    def test_another_repos_form_is_left(self):
+        self.write("docs/new.md", HEADER + 'See other-repo:docs/gone.md "Somewhere" and '
+                   '`other-repo:docs/gone.md` "Somewhere".\n')
+        self.passes()
+
+    def test_not_in_a_record(self):
+        self.write("docs/past.md", self.read("docs/past.md") + '\n`docs/web.md` "Gone"\n')
+        self.passes()
+
+
+class RatchetTest(CheckRepo):
+    def test_only_the_new_one_is_printed(self):
+        self.write("docs/new.md", HEADER + "[a](gone.md)\n")
+        self.fails("links docs/new.md: gone.md: no such file")
+
+    def test_fixed_known_line(self):
+        self.edit("docs/web.md", ' One that went: `docs/old.md` "Renamed".', "")
+        rc, out, err = self.check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, 'known docs/web.md: fixed, take it out: refs docs/old.md "Renamed"\n'
+                              "docsx check: failed: 1 new (0 known)\n")
+
+    def test_the_same_failure_twice_is_one_line(self):
+        self.write("docs/new.md", HEADER + "[a](gone.md) and [b](gone.md)\n")
+        self.fails("links docs/new.md: gone.md: no such file")
+
+    def test_write_known(self):
+        self.write("docs/new.md", HEADER + "[a](gone.md)\n")
+        self.write("docs/b.md", "# B\n")
+        rc, out, err = self.check("--only", NOT_GEN, "--write-known")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.read(".docsx-known"),
+                         "header docs/b.md: no header\n"
+                         "links docs/new.md: gone.md: no such file\n"
+                         'refs docs/web.md: docs/old.md "Renamed"\n')
+        rc, out, err = self.check("--only", NOT_GEN)
+        self.assertEqual((rc, out), (0, "docsx check: ok (3 known)\n"))
+
+    def test_write_known_with_only_keeps_the_others(self):
+        self.write("docs/new.md", HEADER + "[a](gone.md)\n")
+        rc, out, err = self.check("--only", "links", "--write-known")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.read(".docsx-known"),
+                         "links docs/new.md: gone.md: no such file\n"
+                         'refs docs/web.md: docs/old.md "Renamed"\n')
+
+    def test_known_file_renamed(self):
+        (self.root / "docs" / "web.md").rename(self.root / "docs" / "www.md")
+        self.edit("AGENTS.md", "`docs/web.md` \"Proxies\"", "`docs/www.md` \"Proxies\"")
+        self.edit("AGENTS.md", "- `docs/web.md`:", "- `docs/www.md`:")
+        self.edit("docs/log/2026-01-01.md", "../web.md", "../www.md")
+        self.edit("docs/past.md", "(web.md", "(www.md")
+        rc, out, err = self.check()
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, 'refs docs/www.md: docs/old.md "Renamed"\n'
+                              'known docs/web.md: fixed, take it out: refs docs/old.md "Renamed"\n'
+                              "docsx check: failed: 2 new (0 known)\n")
+
+
+class GenTest(CheckRepo):
+    def test_block_byte_for_byte(self):
+        want = self.read("AGENTS.md")
+        start = want.index("<!-- docsx:where -->\n") + len("<!-- docsx:where -->\n")
+        end = want.index("<!-- /docsx:where -->")
+        self.write("AGENTS.md", want[:start] + "- an old line\n" + want[end:])
+        rc, out, err = run("gen", cwd=self.root)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.read("AGENTS.md"), want)
+        rc, out, err = run("gen", cwd=self.root)
+        self.assertEqual(self.read("AGENTS.md"), want)
+        self.assertEqual(run("gen", "--check", cwd=self.root)[0], 0)
+
+    def test_check_shows_a_diff(self):
+        self.edit("docs/web.md", "proxies and the cache\"", "proxies, the cache\"")
+        rc, out, err = run("gen", "--check", cwd=self.root)
+        self.assertEqual(rc, 1)
+        self.assertIn("-- `docs/web.md`: The web tier: proxies and the cache", out)
+        self.assertIn("+- `docs/web.md`: The web tier: proxies, the cache", out)
+        self.fails("gen AGENTS.md: the generated block differs from the headers (docsx gen writes it)",
+                   args=("--only", "header,links,refs,gen"))
+
+    def test_new_page_sorts_in(self):
+        self.write("docs/new.md", HEADER)
+        self.assertEqual(run("gen", cwd=self.root)[0], 0)
+        text = self.read("AGENTS.md")
+        lines = text.split("<!-- docsx:where -->\n")[1].split("<!-- /docsx:where -->")[0].splitlines()
+        self.assertEqual(lines[0], "- `docs/new.md`: New")
+
+    def test_no_markers(self):
+        self.edit("AGENTS.md", "<!-- /docsx:where -->\n", "")
+        rc, out, err = run("gen", cwd=self.root)
+        self.assertEqual(rc, 2)
+        self.assertIn("<!-- /docsx:where -->", err)
+        rc, out, err = run("gen", "--check", cwd=self.root)
+        self.assertEqual(rc, 2)
+
+    def test_no_gen_table(self):
+        self.write(".docsx.toml", "needs = 2\n")
+        rc, out, err = run("gen", cwd=self.root)
+        self.assertEqual(rc, 2)
+        self.assertIn("[gen]", err)
+        self.assertEqual(run("check", "--only", "gen", cwd=self.root)[0], 0)
+
+
+class DefaultsCheckTest(unittest.TestCase):
+    def test_no_config_ends_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "README.md").write_text("# R\n\n[x](gone.md) `a.md` \"B\"\n")
+            (root / "bad.md").write_bytes(b"\xff")
+            rc, out, err = run("check", "--full", cwd=root)
+            self.assertEqual(rc, 1)
+            self.assertNotIn("Traceback", err)
+            self.assertIn("header README.md: no header", out)
+            self.assertIn("links README.md: gone.md: no such file", out)
+            self.assertTrue(out.endswith("docsx check: failed: 4 new (0 known)\n"), out)
 
 
 if __name__ == "__main__":

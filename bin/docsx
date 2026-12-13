@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""docsx: a repo's docs read by their parts: a doc's headings with their line ranges, one section, the headers as
-a table. Later versions add the checks (headers, links, section references), the generated "Where things are"
-block, and more; this one reads.
+"""docsx: a repo's docs read by their parts and checked: a doc's headings with their line ranges, one section,
+the headers as a table; the checks (headers, links, section references, the generated block) against a list of
+known failures that may only shrink; the generated "Where things are" block.
 
   docsx map <doc>                       one line per heading, indented by level: `<from>-<to>  <text>`
   docsx section <doc> "<Heading>"       that section's lines (its heading to the line before the next heading of
@@ -9,14 +9,23 @@ block, and more; this one reads.
                                         not unique
   docsx head [<doc>...]                 the headers as a table: path | status | checked | summary; no argument:
                                         every doc of the repo that has a header
+  docsx check [--full] [--list] [--only <check>[,<check>]] [--write-known]
+                                        the checks (`header`, `links`, `refs`, `gen`); one line per failure,
+                                        `<check> <path>: <what>`, only those not in `.docsx-known`; the last line
+                                        `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)`.
+                                        --full: every failure, the known ones too (exit 1 when any); --list: the
+                                        checks that would run; --write-known: today's failures into the list
+  docsx gen [--check]                   write the generated block of `[gen] file` between its markers; --check:
+                                        exit 1 with a diff when it differs
   docsx --version                       a whole number (a repo's `needs` is compared with it)
 
 A <doc> is a path from the current folder; the repo's root is the nearest folder up with `.docsx.toml` or `.git`,
 and paths are printed from there.
 
-Exit codes: 0 done; 1 a file that cannot be read as a doc, or a malformed header (`head`); 2 usage, or a
-`.docsx.toml` that cannot be read or asks for a newer docsx; 3 a file or a section that is not there (an ambiguous
-heading too: each is listed with its lines and its parent).
+Exit codes: 0 done; 1 a check failed, the generated block differs (`gen --check`), a file that cannot be read as
+a doc, or a malformed header (`head`); 2 usage, a `.docsx.toml` that cannot be read or asks for a newer docsx, the
+`[names] hosts` command failing, no `[gen] file` or no markers in it; 3 a file or a section that is not there (an
+ambiguous heading too: each is listed with its lines and its parent).
 
 What it carries and why:
 - The header is YAML frontmatter, but read by a parser of its own for the subset the header uses (plain and
@@ -38,12 +47,45 @@ What it carries and why:
   `no_header` (docs checked without one), `big`, `summary_max`, and the tables `gen`, `names`, `facts`,
   `commands`, `site` that later versions read. An unknown key is refused (a typo would otherwise do nothing).
   Without the file: the defaults. A repo that needs a newer docsx is refused rather than half-checked.
+- The checks. `header`: a doc (not a record by folder, not `no_header`) with no header or a malformed one; no
+  `summary` or `status`; `checked` and `covers` missing on a current page, `since` on a record, `why` on a stale
+  one; a date in the future; a summary over `summary_max` (200); a `covers` path that is not there, a folder
+  without its `/`, a file with one; a `hosts` name the `[names] hosts` command does not print (every key of its
+  JSON but `_meta`, and every member of a `hosts` list; run once, by the shell, from the root or `[names] cwd`;
+  no command: `hosts` is not checked). A file that cannot be read is a `header` failure too.
+  `links`: a relative link (`[x](path#anchor)`, `![x](path)`, a `[x]: path` definition) to a file or an anchor
+  that is not there, or that leaves the repo; `http(s):`, `mailto:` and any other scheme, and `#` alone, are
+  skipped; a link in a fence or in inline code is none. `refs`: a quoted section reference whose name is not in
+  that file. `gen`: the generated block differs. In a record (a record folder, or `status: record`) `refs` is not
+  checked and `links` checks the file only; in a `skip` path nothing is read.
+- A reference is a path ending in `.md` (in backticks, a markdown link's target, or bare, not after `name:`, which
+  is another repo's form), then on the same line or the next a name in double quotes; more names may follow
+  joined by `,` or `and` (each checked in the same file) or `>` (`"Parent" > "Heading"`: the second under the
+  first). Inline code holding a `"` is no reference (a page that shows the form). The path resolves from the
+  repo's root, then from the quoting file's folder (a link: its folder first). A name stands for a heading when
+  it is the heading as written (backticks count; spaces collapsed), or without a trailing ` (...)` group, or with
+  the dates taken out of that group (`The checks (`x`, 2026-01-02)` as "The checks (`x`)"), or the heading's title
+  before a subtitle (the heading goes on with `:`, ` (`, a dash or `,`: "Two links" for "Two links: the second").
+  A bold lead (`**Name**` opening a paragraph or a list item) is quoted like a heading, its parent the heading it
+  sits under. A name that fits several headings passes (one of them is meant).
+- The ratchet: `.docsx-known` (at the root) holds today's failures, one line each, `<check> <path>: <what>`,
+  sorted by bytes, no line numbers (an edit above a failure does not change its line); identical failures in a
+  file are one line. A failure in the list passes; one that is not fails; a line of the list that no longer fails
+  is itself a failure, `known <path>: fixed, take it out: <check> <what>`, so the list only shrinks. A file
+  renamed: its old lines are "fixed", its new ones "new". `--only` leaves the other checks' lines alone.
+- The generated block (`[gen] file`, between `<!-- <marker> -->` and `<!-- /<marker> -->`, marker
+  `docsx:where`): one line per doc with a header, ``- `<path>`: <summary>``, `STALE: ` before a stale page's
+  summary, `(record since <date>) ` before a record's; and each `[gen] extra` line (`{ path, line }`, the line as
+  written) sorted in by its `path`. Sorted by the bytes of the path, so two branches that each add a page change
+  different lines and git's merge is what `gen` writes. The summary comes through unchanged.
 - The files of a git repo are git's (tracked and untracked, not ignored), so a build folder or a venv is never
   read; elsewhere the folder is walked. Docs are sorted by the bytes of their path (no locale).
 """
 import argparse
 import dataclasses
 import datetime
+import difflib
+import json
 import os
 import pathlib
 import re
@@ -51,7 +93,7 @@ import subprocess
 import sys
 import tomllib
 
-VERSION = 1
+VERSION = 2
 
 FIELDS = ("summary", "status", "checked", "covers", "hosts", "since", "why")
 LIST_FIELDS = ("covers", "hosts")
@@ -67,6 +109,10 @@ class DocError(Exception):
 
 class MissingError(Exception):
     """A file or a section that is not there (exit 3)."""
+
+
+class UsageError(Exception):
+    """A command line that cannot be done (exit 2)."""
 
 
 class ConfigError(Exception):
@@ -526,6 +572,502 @@ def kind(doc, config=None):
     return "doc"
 
 
+# ---- the checks ----------------------------------------------------------------------------------------------
+
+STATUSES = ("current", "record", "stale")
+NEEDED = {"current": (("checked", "a current page needs it"),
+                      ("covers", "a current page needs it; [] when it covers no code")),
+          "record": (("since", "a record needs it"),),
+          "stale": (("why", "a stale page needs it"),)}
+KNOWN = ".docsx-known"
+
+
+@dataclasses.dataclass(frozen=True)
+class Failure:
+    check: str
+    path: str
+    what: str
+
+    @property
+    def line(self):
+        return f"{self.check} {self.path}: {self.what}"
+
+
+_NAMES = {}
+
+
+def names(config):
+    """The names a header's `hosts` may hold: every key and every member of a `hosts` list of the JSON that the
+    `[names] hosts` command prints (run by the shell from the root, or from `[names] cwd`; once per process).
+    None when the repo names no command (then `hosts` is not checked)."""
+    cmd = config.names.get("hosts")
+    if not cmd:
+        return None
+    key = (str(config.root), cmd)
+    if key not in _NAMES:
+        cwd = config.root / config.names.get("cwd", ".")
+        try:
+            p = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
+        except OSError as e:
+            raise ConfigError(f".docsx.toml: [names] hosts: {e}") from None
+        if p.returncode != 0:
+            raise ConfigError(f".docsx.toml: [names] hosts: `{cmd}` failed with exit {p.returncode}: "
+                              f"{p.stderr.strip()[-200:]}")
+        try:
+            data = json.loads(p.stdout)
+        except json.JSONDecodeError as e:
+            raise ConfigError(f".docsx.toml: [names] hosts: `{cmd}` printed no JSON: {e}") from None
+        found = set()
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if not k.startswith("_"):
+                    found.add(k)
+                if isinstance(v, dict) and isinstance(v.get("hosts"), list):
+                    found.update(str(h) for h in v["hosts"])
+        _NAMES[key] = found
+    return _NAMES[key]
+
+
+def is_record(doc):
+    """A record: in a record folder, or `status: record` in its header. Its links are checked for the file only,
+    its references not at all."""
+    return kind(doc) == "record" or (doc.header or {}).get("status") == "record"
+
+
+def check_header(config, docs_):
+    out = []
+    known_names = None
+    today = datetime.date.today()
+    for d in docs_:
+        k = kind(d)
+        fail = lambda what, d=d: out.append(Failure("header", d.path, what))  # noqa: E731
+        if d.header_error:
+            fail(f"a malformed header: {d.header_error}")
+            continue
+        if k != "doc":
+            continue
+        h = d.header
+        if h is None:
+            fail("no header")
+            continue
+        summary = h.get("summary")
+        if summary is None:
+            fail("no summary")
+        elif "\n" in summary:
+            fail("summary: more than one line")
+        elif len(summary) > config.summary_max:
+            fail(f"summary: {len(summary)} characters, more than {config.summary_max}")
+        status = h.get("status")
+        if status is None:
+            fail("no status (current, record or stale)")
+        elif status not in STATUSES:
+            fail(f"status: {status} is none of {', '.join(STATUSES)}")
+        else:
+            for field, why in NEEDED[status]:
+                if field not in h:
+                    fail(f"no {field} ({why})")
+        for field in DATE_FIELDS:
+            if field in h and h[field] > today:
+                fail(f"{field}: {h[field]} lies in the future")
+        for c in h.get("covers", []):
+            p = config.root / c.rstrip("/")
+            if not c or not os.path.lexists(p) or not _inside(config.root, p):
+                fail(f"covers: {c}: no such file or folder")
+            elif c.endswith("/") and not p.is_dir():
+                fail(f"covers: {c}: not a folder")
+            elif not c.endswith("/") and p.is_dir():
+                fail(f"covers: {c}: a folder: end it with /")
+        if h.get("hosts"):
+            if known_names is None:
+                known_names = names(config)
+            if known_names is not None:
+                for n in h["hosts"]:
+                    if n not in known_names:
+                        fail(f"hosts: {n} is no host or group")
+    return out
+
+
+def _inside(root, p):
+    try:
+        pathlib.Path(os.path.normpath(p)).relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _code_spans(line, keep):
+    """The line with each inline code span blanked (spaces of its length), but the spans `keep(content)` says to
+    keep."""
+    out = []
+    i = 0
+    while True:
+        j = line.find("`", i)
+        if j < 0:
+            out.append(line[i:])
+            return "".join(out)
+        n = len(line[j:]) - len(line[j:].lstrip("`"))
+        tick = "`" * n
+        k = j + n
+        while True:
+            k = line.find(tick, k)
+            if k < 0 or line[k + n:k + n + 1] != "`":
+                break
+            k += len(line[k:]) - len(line[k:].lstrip("`"))
+        if k < 0:
+            out.append(line[i:j + n])
+            i = j + n
+            continue
+        content = line[j + n:k]
+        out.append(line[i:j])
+        out.append(line[j:k + n] if keep(content) else " " * (k + n - j))
+        i = k + n
+
+
+def prose(doc, keep=lambda c: False):
+    """The doc's text outside its header and fences (fence lines left blank, so paragraphs stay apart), its code
+    spans blanked but those `keep` keeps."""
+    start = 0
+    if doc.header is not None or doc.header_error:
+        _, _, start = parse_header(doc.lines)
+    inside = set()
+    for f in doc.fences:
+        inside.update(range(f.line_from, f.line_to + 1))
+    return "\n".join("" if (i < start or i + 1 in inside) else _code_spans(ln, keep)
+                     for i, ln in enumerate(doc.lines))
+
+
+LINK_RE = re.compile(r"\]\(\s*(<[^>\n]*>|[^\s()]+)(?:\s+(?:\"[^\"]*\"|'[^']*'|\([^)]*\)))?\s*\)")
+DEF_RE = re.compile(r"^ {0,3}\[[^\]\n]+\]:[ \t]+(<[^>\n]*>|\S+)", re.M)
+SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+class _Loader:
+    """Docs loaded once per run, by path from the root: the Doc, or the line why it cannot be read."""
+
+    def __init__(self, config, docs_):
+        self.config = config
+        self.cache = {d.path: d for d in docs_}
+
+    def get(self, rel):
+        if rel not in self.cache:
+            try:
+                self.cache[rel] = load_doc(self.config.root, rel)
+            except (DocError, MissingError) as e:
+                self.cache[rel] = e
+        return self.cache[rel]
+
+
+def _unquote(s):
+    return re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), s)
+
+
+def check_links(config, docs_):
+    out = []
+    loader = _Loader(config, docs_)
+    root = config.root.resolve()
+    for d in docs_:
+        text = prose(d)
+        targets = [m.group(1) for m in LINK_RE.finditer(text)] + [m.group(1) for m in DEF_RE.finditer(text)]
+        record = is_record(d)
+        for t in targets:
+            if t.startswith("<") and t.endswith(">"):
+                t = t[1:-1]
+            if not t or t == "#" or SCHEME_RE.match(t) or t.startswith("//"):
+                continue
+            path, _, frag = t.partition("#")
+            path = _unquote(path)
+            if path:
+                base = root if path.startswith("/") else (root / d.path).parent
+                p = pathlib.Path(os.path.normpath(base / path.lstrip("/")))
+                if not _inside(root, p):
+                    out.append(Failure("links", d.path, f"{t}: leaves the repo"))
+                    continue
+                if not os.path.lexists(p):
+                    out.append(Failure("links", d.path, f"{t}: no such file"))
+                    continue
+                rel = p.relative_to(root).as_posix()
+            else:
+                rel = d.path
+            if not frag or record or not rel.endswith(".md") or not (root / rel).is_file():
+                continue
+            target = loader.get(rel)
+            if not isinstance(target, Doc):
+                continue  # a file that cannot be read is the header check's
+            if _unquote(frag).lower() not in {h.anchor for h in target.headings}:
+                where = "" if rel == d.path else f" in {rel}"
+                out.append(Failure("links", d.path, f"{t if path else '#' + frag}: no such heading{where}"))
+    return out
+
+
+PATH = r"(?:\.\.?/)*[A-Za-z0-9_][A-Za-z0-9_./-]*\.md"
+QUOTED = r'"((?:[^"\n]|\n(?!\s*\n))+)"'
+REF_RE = re.compile(
+    r"(?:`(?P<code>" + PATH + r")`"                       # `docs/x.md` "Heading"
+    r"|\]\(\s*<?(?P<link>[^\s()<>#]+\.md)(?:#[^\s()<>]*)?>?\s*\)"  # [x](docs/x.md) "Heading"
+    r"|(?<![A-Za-z0-9_./:`-])(?P<bare>" + PATH + r"))"   # docs/x.md "Heading" (not repo:path)
+    r"[ \t]*\n?[ \t]*" + QUOTED.replace("(", "(?P<name>", 1) +
+    r"(?P<more>(?:[ \t]*\n?[ \t]*(?:>|,|,?[ \t]+and)[ \t]*\n?[ \t]*" + QUOTED.replace("(", "(?:", 1) + r")*)")
+MORE_RE = re.compile(r"[ \t]*\n?[ \t]*(>|,|,?[ \t]+and)[ \t]*\n?[ \t]*" + QUOTED)
+
+
+def _norm(s):
+    return " ".join(s.split())
+
+
+DATE_IN_GROUP = re.compile(r"(?:,\s*|\s+)\d{4}-\d{2}-\d{2}(?=\)$)|\(\d{4}-\d{2}-\d{2},\s*")
+TITLE_END = (":", " (", " —", " –", " - ", ",")
+
+
+def _heading_names(text):
+    """The forms a heading is quoted by: as written, without its trailing ` (...)` group, and with the dates taken
+    out of that group (`The checks (`x`, 2026-01-02)` is quoted as "The checks (`x`)")."""
+    t = _norm(text)
+    out = {t}
+    short = re.sub(r"\s*\([^()]*\)$", "", t)
+    if short:
+        out.add(short)
+    undated = DATE_IN_GROUP.sub(lambda m: "(" if m.group(0).startswith("(") else "", t)
+    out.add(undated)
+    return out
+
+
+def _quotes(name, text):
+    """True when a quoted name stands for a heading: one of its forms, or its title before a subtitle (the
+    heading starts with the name, then `:`, ` (`, a dash or `,`)."""
+    forms = _heading_names(text)
+    return name in forms or any(f.startswith(name) and f[len(name):].startswith(TITLE_END) for f in forms)
+
+
+BOLD_LEAD = re.compile(r" {0,3}(?:[-*+] +|\d+[.)] +)?\*\*(.+?)\*\*")
+
+
+def bold_leads(doc):
+    """The doc's bold leads: (name, the heading it sits under or None) for each paragraph or list item that starts
+    with `**Name**`, outside fences. A page quotes them as it quotes headings."""
+    inside = set()
+    for f in doc.fences:
+        inside.update(range(f.line_from, f.line_to + 1))
+    out = []
+    hs = doc.headings
+    for i, ln in enumerate(doc.lines):
+        m = BOLD_LEAD.match(ln)
+        if m and i + 1 not in inside:
+            under = None
+            for h in hs:
+                if h.line_from <= i + 1 <= h.line_to:
+                    under = h  # the innermost: headings come in order
+            out.append((m.group(1).rstrip(".:").strip(), under))
+    return out
+
+
+def _has(doc, name, parent=None):
+    name = _norm(name)
+    for h in doc.headings:
+        if _quotes(name, h.text):
+            if parent is None or (h.parent is not None and _quotes(_norm(parent), h.parent.text)):
+                return True
+    if not hasattr(doc, "_bold"):
+        doc._bold = bold_leads(doc)
+    for b, under in doc._bold:
+        if _quotes(name, b):
+            if parent is None or (under is not None and _quotes(_norm(parent), under.text)):
+                return True
+    return False
+
+
+def references(doc):
+    """The doc's quoted section references: (path as written, form, [(parent or None, heading)...])."""
+    text = prose(doc, keep=lambda c: '"' not in c)
+    found = []
+    for m in REF_RE.finditer(text):
+        form = "link" if m.group("link") else ("code" if m.group("code") else "bare")
+        path = m.group("link") or m.group("code") or m.group("bare")
+        items = [(None, m.group("name"))]
+        for sep, name in MORE_RE.findall(m.group("more") or ""):
+            if sep == ">":
+                items[-1] = (items[-1][1], name)
+            else:
+                items.append((None, name))
+        found.append((path, form, items))
+    return found
+
+
+def _resolve(config, doc, path, form):
+    """A referenced path from the root, then from the quoting file's folder (a link: the folder first)."""
+    root = config.root.resolve()
+    here = (root / doc.path).parent
+    bases = (here, root) if form == "link" else (root, here)
+    for b in bases:
+        p = pathlib.Path(os.path.normpath(b / path))
+        if _inside(root, p) and p.is_file():
+            return p.relative_to(root).as_posix()
+    return None
+
+
+def check_refs(config, docs_):
+    out = []
+    loader = _Loader(config, docs_)
+    for d in docs_:
+        if is_record(d):
+            continue
+        for path, form, items in references(d):
+            rel = _resolve(config, d, path, form)
+            shown = rel or os.path.normpath(path)
+            if rel is None:
+                out.append(Failure("refs", d.path, f'{shown} "{_norm(items[0][1])}": no such file'))
+                continue
+            target = loader.get(rel)
+            if not isinstance(target, Doc):
+                out.append(Failure("refs", d.path, f"{rel}: cannot be read: {target}"))
+                continue
+            for parent, name in items:
+                if not _has(target, name, parent):
+                    q = f'"{_norm(parent)}" > "{_norm(name)}"' if parent else f'"{_norm(name)}"'
+                    out.append(Failure("refs", d.path, f"{rel} {q}"))
+    return out
+
+
+def _gen_parts(config):
+    """(file, its text, the index of the block's first line, the index of its end marker): ConfigError when the
+    repo has no [gen] file or the file lacks a marker."""
+    gfile = config.gen.get("file")
+    if not gfile:
+        raise ConfigError(".docsx.toml: no [gen] file (the file that holds the generated block)")
+    marker = config.gen.get("marker", "docsx:where")
+    start_m, end_m = f"<!-- {marker} -->", f"<!-- /{marker} -->"
+    p = config.root / gfile
+    if not p.is_file():
+        raise ConfigError(f"[gen] file {gfile}: no such file")
+    lines = p.read_text(encoding="utf-8").split("\n")
+    try:
+        start = next(i for i, ln in enumerate(lines) if ln.strip() == start_m) + 1
+        end = next(i for i in range(start, len(lines)) if lines[i].strip() == end_m)
+    except StopIteration:
+        raise ConfigError(f"{gfile}: no markers {start_m} and {end_m} (the block goes between them)") from None
+    return gfile, lines, start, end
+
+
+def gen_lines(config, docs_):
+    """The generated block: one line per doc with a header and every `[gen] extra` line, sorted by path's bytes."""
+    rows = []
+    for d in docs_:
+        h = d.header
+        if not h or not h.get("summary"):
+            continue
+        s = h["summary"]
+        if h.get("status") == "stale":
+            s = "STALE: " + s
+        elif h.get("status") == "record" and h.get("since"):
+            s = f"(record since {h['since']}) {s}"
+        rows.append((d.path, f"- `{d.path}`: {s}"))
+    for e in config.gen.get("extra", []):
+        if not isinstance(e, dict) or not isinstance(e.get("path"), str) or not isinstance(e.get("line"), str):
+            raise ConfigError(".docsx.toml: [gen] extra: each a table with `path` and `line`")
+        rows.append((e["path"], e["line"]))
+    rows.sort(key=lambda r: (r[0].encode("utf-8", "surrogateescape"), r[1]))
+    return [r[1] for r in rows]
+
+
+def check_gen(config, docs_):
+    if not config.gen.get("file"):
+        return []
+    gfile, lines, start, end = _gen_parts(config)
+    if lines[start:end] != gen_lines(config, docs_):
+        return [Failure("gen", gfile, "the generated block differs from the headers (docsx gen writes it)")]
+    return []
+
+
+# Each check takes (config, docs) and returns its failures; later versions add facts, commands, xrefs, web.
+CHECKS = {
+    "header": check_header,
+    "links": check_links,
+    "refs": check_refs,
+    "gen": check_gen,
+}
+CHECK_INFO = {
+    "header": "a doc with no header, a malformed one, a field missing for its status, a covers path or a hosts "
+              "name that is not there",
+    "links": "a relative link to a file or an anchor that is not there (a record: the file only)",
+    "refs": 'a quoted section reference (`path.md` "Heading") whose heading is not in that file',
+    "gen": "the generated block differs from what the headers give",
+}
+NIGHTLY_ONLY = ()  # checks that run only with --full (the nightly's) join here: later, xrefs and web
+
+
+def read_known(root):
+    p = pathlib.Path(root) / KNOWN
+    if not p.is_file():
+        return set()
+    return {ln.rstrip() for ln in p.read_text(encoding="utf-8").split("\n") if ln.strip()}
+
+
+def _bytes(s):
+    return s.encode("utf-8", "surrogateescape")
+
+
+def cmd_check(root, args):
+    config = load_config(root)
+    wanted = list(CHECKS) if not args.only else [c.strip() for c in args.only.split(",") if c.strip()]
+    unknown = [c for c in wanted if c not in CHECKS]
+    if unknown:
+        raise UsageError(f"no check {', '.join(unknown)} (the checks: {', '.join(CHECKS)})")
+    run_ = [c for c in CHECKS if c in wanted and (args.full or c not in NIGHTLY_ONLY)]
+    if args.list:
+        for c in run_:
+            print(f"{c:<8} {CHECK_INFO.get(c, '')}")
+        return 0
+    errors = []
+    docs_ = docs(config, errors=errors)
+    found = set()
+    if "header" in run_:
+        for e in errors:
+            path, _, what = e.partition(": ")
+            found.add(Failure("header", path, what).line)
+    for c in run_:
+        found.update(f.line for f in CHECKS[c](config, docs_))
+    known = read_known(root)
+    mine = {k for k in known if k.split(" ", 1)[0] in run_}
+    if args.write_known:
+        lines = sorted((known - mine) | found, key=_bytes)
+        (pathlib.Path(root) / KNOWN).write_text("".join(ln + "\n" for ln in lines), encoding="utf-8")
+        print(f"docsx check: wrote {KNOWN}: {len(lines)} lines")
+        return 0
+    new = sorted(found - mine, key=_bytes)
+    old = sorted(found & mine, key=_bytes)
+    fixed = []
+    for k in sorted(mine - found, key=_bytes):
+        check, rest = k.split(" ", 1)
+        path, _, what = rest.partition(": ")
+        fixed.append(f"known {path}: fixed, take it out: {check} {what}")
+    shown = (sorted(new + old, key=_bytes) if args.full else new) + fixed
+    for ln in shown:
+        print(ln)
+    if new or fixed or (args.full and old):
+        print(f"docsx check: failed: {len(new) + len(fixed)} new ({len(old)} known)")
+        return 1
+    print(f"docsx check: ok ({len(old)} known)")
+    return 0
+
+
+def cmd_gen(root, args):
+    config = load_config(root)
+    gfile, lines, start, end = _gen_parts(config)
+    errors = []
+    block = gen_lines(config, docs(config, errors=errors))
+    for e in errors:
+        _say(e)
+    if lines[start:end] == block:
+        return 0
+    if args.check:
+        sys.stdout.writelines(difflib.unified_diff([ln + "\n" for ln in lines[start:end]],
+                                                   [ln + "\n" for ln in block],
+                                                   f"{gfile} (as it is)", f"{gfile} (from the headers)"))
+        return 1
+    new = lines[:start] + block + lines[end:]
+    (config.root / gfile).write_text("\n".join(new), encoding="utf-8")
+    return 0
+
+
 # ---- the commands --------------------------------------------------------------------------------------------
 
 def _rel(root, arg):
@@ -630,6 +1172,13 @@ def main(argv=None):
     p.add_argument("heading")
     p = sub.add_parser("head", help="the headers as a table")
     p.add_argument("docs", nargs="*")
+    p = sub.add_parser("check", help="the checks; a failure in .docsx-known passes")
+    p.add_argument("--full", action="store_true", help="every failure, the known ones too")
+    p.add_argument("--list", action="store_true", help="the checks that would run")
+    p.add_argument("--only", metavar="CHECK[,CHECK]", help="only these checks")
+    p.add_argument("--write-known", action="store_true", help="write today's failures into .docsx-known")
+    p = sub.add_parser("gen", help="write the generated block")
+    p.add_argument("--check", action="store_true", help="exit 1 with a diff when the block differs")
     args = ap.parse_args(argv)
     if args.cmd is None:
         ap.print_usage(sys.stderr)
@@ -637,8 +1186,9 @@ def main(argv=None):
     try:
         root = find_root(pathlib.Path.cwd())
         load_config(root)  # a repo that needs a newer docsx is refused by every command
-        return {"map": cmd_map, "section": cmd_section, "head": cmd_head}[args.cmd](root, args)
-    except ConfigError as e:
+        return {"map": cmd_map, "section": cmd_section, "head": cmd_head, "check": cmd_check,
+                "gen": cmd_gen}[args.cmd](root, args)
+    except (ConfigError, UsageError) as e:
         _say(str(e))
         return 2
     except MissingError as e:

@@ -1,0 +1,3 @@
+{"_meta": {"hostvars": {"web1": {}, "web2": {}}},
+ "all": {"children": ["ungrouped", "web"]},
+ "web": {"hosts": ["web1", "web2"]}}

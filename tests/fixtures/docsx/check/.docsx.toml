@@ -1,0 +1,16 @@
+# A small repo for tests/docsx_test.py's checks: every check passes, one failure is known (.docsx-known)
+needs = 2
+docs = ["*.md", "docs/**/*.md"]
+records = ["docs/log/"]
+no_header = ["AGENTS.md"]
+
+[names]
+hosts = "cat inventory.json"
+
+[gen]
+file = "AGENTS.md"
+marker = "docsx:where"
+extra = [
+  { path = "roles/", line = "- `roles/`: the roles, one folder each" },
+  { path = "tools/", line = "- The tools in `tools/` (by hand)" },
+]
