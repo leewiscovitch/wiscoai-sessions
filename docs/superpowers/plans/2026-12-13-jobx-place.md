@@ -39,7 +39,7 @@ nothing but your lane's branch (jobx does that), and you never force anything or
 - [x] **Step 3:** The code, until `bash tests/jobx_test.sh` passes; then every `bash tests/*_test.sh` you can run.
 - [x] **Step 4:** Docs: the jobx section that describes the place (README/AGENTS or the docs the repo keeps for
   jobx: `grep -rn "ff-only\|its place" --include=*.md .`).
-- [ ] **Step 5:** Commit (only these files). A short note of what you chose and what the merging session must
+- [x] **Step 5:** Commit (only these files). A short note of what you chose and what the merging session must
   check, in the commit message's body. The last line of your last message is `verdict: pass` or `verdict: fail`.
 
 Expect: `bash tests/jobx_test.sh` passes.
