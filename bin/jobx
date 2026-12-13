@@ -69,7 +69,8 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   a new branch: never forced, and the stale commits never reach lanex merge's rebase (a `merge -s ours` would, and
   conflicts once main changes their lines). Plan 2026-12-13-jobx-place (jobs 129, 130).
 - A chain is submitted only when the lane's worktree holds main's plan (its jobs' rules come from main, its
-  fingerprint from the worktree).
+  fingerprint from the worktree). A worktree only left behind by a rebase-merge (clean, its head and `origin/<lane>`
+  all on main by content) is first moved to `origin/main` by `submit` and `approve`, as a run's place does.
 - Profiles: a model in `fixed_models` runs `dontAsk` with the base list and the task's `Run:` lines; any other runs
   `auto` (the classifier, told what the project is by the machine's managed settings) with only the `Run:` lines. A
   `Run:` line that overlaps the deny list is refused (a narrow allow rule wins over the classifier).
@@ -845,7 +846,7 @@ def cmd_submit(c, args):
         plan = repo_path(pos[0])
         text = on_main(clone, plan)
         wt = worktree(c, repo, lane, clone)
-        same_plan(wt, plan, text)
+        same_plan(wt, plan, text, lane)
         show = run(["lanex-chain", "show", plan, *pos[1:2]], cwd=wt, show=True)  # show takes no --lane: the plan is read here
         if show.returncode != 0:
             raise Refused(1, f"lanex-chain show failed ({show.returncode}): {show.stderr.strip()}; nothing "
@@ -889,13 +890,45 @@ def cmd_submit(c, args):
     return 0
 
 
-def same_plan(wt, plan, main_text):
-    """The jobs' rules come from main, lanex-chain's fingerprint from the lane's worktree: both must be one text."""
-    try:
-        here = (pathlib.Path(wt) / plan).read_text()
-    except OSError:
-        here = None
-    if here != main_text:
+def all_on_main_in(wt, ref):
+    """True when every commit of <ref> not on origin/main is there by content (`git cherry` shows no `+`)."""
+    r = run(["git", "cherry", "origin/main", ref], cwd=wt)
+    return r.returncode == 0 and not any(line.startswith("+") for line in r.stdout.splitlines())
+
+
+def stale_to_main(wt, lane):
+    """A lane's worktree left behind by a rebase-merge (its head, and origin/<lane>'s, all on main by content) and
+    clean is moved to origin/main, as a run's place does (Runner.from_main): a fast-forward, else `git reset
+    --keep`. Anything else is left as it is (never lose work). -> True when it moved. Found 2026-12-13 (lane
+    jellyfin-site): submit refused such a worktree and the move was made by hand."""
+    st = run(["git", "status", "--porcelain"], cwd=wt)
+    if st.returncode != 0 or st.stdout.strip() or not all_on_main_in(wt, "HEAD"):
+        return False
+    if run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{lane}"], cwd=wt).returncode == 0 and \
+            not all_on_main_in(wt, f"origin/{lane}"):
+        return False
+    if run(["git", "merge-base", "--is-ancestor", "HEAD", "origin/main"], cwd=wt).returncode == 0:
+        m = run(["git", "merge", "--ff-only", "-q", "origin/main"], cwd=wt)
+    else:
+        m = run(["git", "reset", "-q", "--keep", "origin/main"], cwd=wt)
+    if m.returncode != 0:
+        return False
+    print(f"jobx: the lane's worktree {wt} was all on main by content; the worktree moved to origin/main",
+          file=sys.stderr)
+    return True
+
+
+def same_plan(wt, plan, main_text, lane=None):
+    """The jobs' rules come from main, lanex-chain's fingerprint from the lane's worktree: both must be one text.
+    A worktree only left behind by a rebase-merge is first brought to main (stale_to_main)."""
+    def here():
+        try:
+            return (pathlib.Path(wt) / plan).read_text()
+        except OSError:
+            return None
+    if here() != main_text and lane and stale_to_main(wt, lane) and here() == main_text:
+        return
+    if here() != main_text:
         raise Refused(1, f"{plan} in the lane's worktree is not the one on main: the jobs' rules and the chain's "
                          "fingerprint would come from two texts. Bring the lane to main first; nothing done")
 
@@ -2060,7 +2093,7 @@ def cmd_approve(c, args, src=None):
     repo, clone = clone_of(c, opts)
     fetch(clone)
     wt = worktree(c, repo, lane, clone)
-    same_plan(wt, plan, on_main(clone, plan))
+    same_plan(wt, plan, on_main(clone, plan), lane)
     show = run(["lanex-chain", "show", plan, target], cwd=wt, show=True)
     fp = re.search(r"fingerprint (\S+)", show.stdout.splitlines()[0] if show.stdout else "")
     if show.returncode != 0 or not fp:

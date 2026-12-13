@@ -2215,6 +2215,33 @@ class Jobx(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(self.submitted(), [])
 
+    def test_chain_submit_moves_a_worktree_all_on_main_to_main(self):
+        # coordinator's hand-over of 2026-12-13 (lane jellyfin-site): after a rebase-merge the lane's worktree is at
+        # the old lane head, its plan older than main's; submit refused, the move was done by hand. Clean, and all
+        # its commits (and origin/<lane>'s) on main by content: submit makes the move itself, as a run's place does
+        self.chain_ok()
+        wt = self.lane_rebase_merged("lane")
+        self.push_plan(PLAN.replace("look at host-a", "look at host-y"))
+        r = self.jobx("submit", "--chain", "docs/plan.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("all on main by content; the worktree moved to origin/main", r.stdout + r.stderr)
+        self.assertEqual(self.head("HEAD", wt), self.head("origin/main", wt))
+        self.assertTrue(self.submitted())
+
+    def test_chain_submit_keeps_a_worktree_with_work_not_on_main(self):
+        self.chain_ok()
+        wt = self.lane_rebase_merged("lane")
+        (wt / "local.txt").write_text("never pushed\n")
+        git("add", "local.txt", cwd=wt)
+        git("commit", "-qm", "local work", cwd=wt)
+        before = self.head("HEAD", wt)
+        self.push_plan(PLAN.replace("look at host-a", "look at host-y"))
+        r = self.jobx("submit", "--chain", "docs/plan.md")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("not the one on main", r.stderr)
+        self.assertEqual(self.head("HEAD", wt), before)                 # never lose work
+        self.assertEqual(self.submitted(), [])
+
     def test_approve_reads_the_hold_and_print_from_the_rules(self):
         # the index is the user's: changing its hold kind or its fingerprint changes nothing
         self.chain_ok(approved=False)
