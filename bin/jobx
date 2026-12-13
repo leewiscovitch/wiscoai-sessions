@@ -62,6 +62,11 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   its claims, stops a begun segment and books a killed run at its budget. A `Not before:` (begin's 4) defers it.
 - A `Run:` line is normalised before it is checked: a wrapper as its first word (bash, env, python3, ssh, timeout,
   sudo, jobx, lanex-chain ...), a wildcard as the command, or a tool other than Edit/Write/Read of `./` is refused.
+- A run's place: the lane's worktree, clean, fast-forwarded to `origin/<lane>` (else refused). When `origin/<lane>`
+  is all on main by content (`git cherry origin/main` shows no `+`: lanex merge rebased it) the run starts from
+  `origin/main` instead, unless the worktree holds a commit not on main (refused: never lose work); a run that then
+  commits gets `git merge -s ours` of the stale `origin/<lane>` at its end, on the lane branch only, so the push
+  is a fast-forward (never forced) and lanex merge's rebase drops it. Plan 2026-12-13-jobx-place (jobs 129, 130).
 - A chain is submitted only when the lane's worktree holds main's plan (its jobs' rules come from main, its
   fingerprint from the worktree).
 - Profiles: a model in `fixed_models` runs `dontAsk` with the base list and the task's `Run:` lines; any other runs
@@ -1011,6 +1016,7 @@ class Runner:
         self.begun = False                    # this run holds a begun segment of a chain (stop it on a kill)
         self.chain_out = ""
         self.wt = None
+        self.stale_lane = None                # origin/<lane>'s head when it was all on main and the run began there
         self.credit = None                    # the reservation this run holds: {id, budget, ran, settled}
         self.put_back_to = None               # refused by the API while the plan's usage limit stands: its reset
         self.what = f"{self.lane}:{self.task if self.task is not None else 'script'}#{self.job}"
@@ -1048,11 +1054,40 @@ class Runner:
         run(["git", "fetch", "-q", "origin"], cwd=self.wt)
         if run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.lane}"],
                cwd=self.wt).returncode == 0:
-            m = run(["git", "merge", "--ff-only", "-q", f"origin/{self.lane}"], cwd=self.wt)
-            if m.returncode != 0:
-                raise Refused(1, f"the worktree is not at origin/{self.lane}'s head: {m.stderr.strip()}")
+            if self.all_on_main(f"origin/{self.lane}"):
+                self.from_main()
+            else:
+                m = run(["git", "merge", "--ff-only", "-q", f"origin/{self.lane}"], cwd=self.wt)
+                if m.returncode != 0:
+                    raise Refused(1, f"the worktree is not at origin/{self.lane}'s head: {m.stderr.strip()}")
         self.note(f"place: {self.wt}")
         self.collections()
+
+    def all_on_main(self, ref):
+        """True when every commit of <ref> not on origin/main is there by content (`git cherry` shows no `+`): a
+        lane rebase-merged by lanex merge, its commits on main under other hashes. Plan 2026-12-13-jobx-place."""
+        r = run(["git", "cherry", "origin/main", ref], cwd=self.wt)
+        if r.returncode != 0:
+            raise Refused(1, f"git cherry origin/main {ref} failed: {r.stderr.strip()}; nothing begun")
+        return not any(line.startswith("+") for line in r.stdout.splitlines())
+
+    def from_main(self):
+        """origin/<lane> is all on main by content (job 129: a fast-forward to it stopped every later task, the
+        worktree at main by then or behind it): the run starts from origin/main's head. Only when the worktree
+        holds nothing that is not on main by content (never lose work: a local commit is refused, as before), and
+        by `git reset --keep` (a clean worktree, checked above: nothing of the worktree's own is touched). The
+        stale origin/<lane> is kept for push() (a merge -s ours at the end, so its push is a fast-forward)."""
+        if not self.all_on_main("HEAD"):
+            raise Refused(1, f"the worktree holds commits not on main (nor on origin/{self.lane}, which is all "
+                             "on main by content): nothing begun, nothing moved")
+        self.stale_lane = run(["git", "rev-parse", f"origin/{self.lane}"], cwd=self.wt).stdout.strip()
+        if run(["git", "merge-base", "--is-ancestor", "HEAD", "origin/main"], cwd=self.wt).returncode == 0:
+            m = run(["git", "merge", "--ff-only", "-q", "origin/main"], cwd=self.wt)
+        else:
+            m = run(["git", "reset", "-q", "--keep", "origin/main"], cwd=self.wt)
+        if m.returncode != 0:
+            raise Refused(1, f"the worktree could not move to origin/main: {m.stderr.strip()}; nothing begun")
+        self.note(f"origin/{self.lane} is all on main by content; started from main")
 
     def collections(self):
         """The worktree's Ansible collections (ignored by git, so a new worktree has none), installed when
@@ -1505,6 +1540,22 @@ class Runner:
         return p.returncode
 
     def push(self):
+        """The run's commits to origin/<lane> (HEAD:<lane>, never forced). After a start from main (from_main) the
+        stale origin/<lane> is not HEAD's ancestor: when the run made commits, `git merge -s ours` of it, on the
+        lane branch only and at the end of the run, makes the push a fast-forward and keeps history; its tree is
+        the run's own, and lanex merge (a plain rebase onto origin/main) drops that merge and the stale commits,
+        already on main by patch, so main never sees them. No commit of the run: nothing pushed, as before."""
+        if self.stale_lane:
+            ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=self.wt)
+            if ahead.returncode != 0 or ahead.stdout.strip() in ("", "0"):
+                return
+            if run(["git", "merge-base", "--is-ancestor", self.stale_lane, "HEAD"], cwd=self.wt).returncode != 0:
+                m = run(["git", "merge", "-q", "-s", "ours", "--no-edit", "-m",
+                         f"jobx: origin/{self.lane} was all on main by content; this run started from main",
+                         self.stale_lane], cwd=self.wt)
+                self.note(f"merge -s ours of the stale origin/{self.lane}: exit {m.returncode}")
+                if m.returncode != 0:
+                    return
         ahead = run(["git", "rev-list", "--count", f"origin/{self.lane}..HEAD"], cwd=self.wt)
         if ahead.returncode != 0:
             ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=self.wt)

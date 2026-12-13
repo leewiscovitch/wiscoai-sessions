@@ -65,6 +65,9 @@ for r in rules:
             time.sleep(r["sleep"])
         if r.get("then_rules") is not None:      # what the world looks like after this call (a run's side effect)
             pathlib.Path(os.environ["FAKE_RULES"]).write_text(json.dumps(r["then_rules"]))
+        if r.get("sh"):                          # a side effect in the caller's folder (a run's commit)
+            import subprocess
+            subprocess.run(r["sh"], shell=True, check=True)
         sys.stdout.write(r.get("out", ""))
         sys.stderr.write(r.get("err", ""))
         sys.exit(r.get("rc", 0))
@@ -737,6 +740,125 @@ class Jobx(unittest.TestCase):
         r = self.jobx("show", "1001")
         self.assertIn("result: exit 0, no model", r.stdout)
         self.assertNotIn("session None", r.stdout)
+
+    # -- the place when origin/<lane> is all on main by content (plan 2026-12-13-jobx-place, Task 1) ----------
+    def lane_rebase_merged(self, worktree_at="lane"):
+        """origin/<lane> holds a commit, then main takes it rebased (other hash, same content) and one more; the
+        lane's worktree is at the old lane head ("lane") or was moved to origin/main by hand ("main")."""
+        seed = self.tmp / "seed"
+        git("checkout", "-q", "-b", "lane-work", cwd=seed)
+        (seed / "lane.txt").write_text("the lane's work\n")
+        git("add", "lane.txt", cwd=seed)
+        git("commit", "-qm", "lane work", cwd=seed)
+        git("push", "-q", "origin", f"HEAD:refs/heads/{LANE}", cwd=seed)
+        git("checkout", "-q", "main", cwd=seed)
+        (seed / "other.txt").write_text("main moved\n")
+        git("add", "other.txt", cwd=seed)
+        git("commit", "-qm", "main moved first", cwd=seed)
+        git("cherry-pick", "lane-work", cwd=seed)                       # the rebase-merge: the same patch, anew
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        git("fetch", "-q", "origin", cwd=self.clone)
+        wt = self.repos / f"repo-{LANE}"
+        git("worktree", "add", "-q", "--track", "-b", LANE, str(wt), f"origin/{LANE}", cwd=self.clone)
+        git("config", "user.email", "t@example.org", cwd=wt)
+        git("config", "user.name", "t", cwd=wt)
+        if worktree_at == "main":
+            git("reset", "-q", "--hard", "origin/main", cwd=wt)         # job 129's case: moved by hand
+        return wt
+
+    def head(self, ref, cwd):
+        return subprocess.run(["git", "rev-parse", ref], cwd=cwd, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def test_place_lane_all_on_main_by_content_starts_from_main(self):
+        wt = self.lane_rebase_merged("lane")
+        key = self.submit_and_key("1")
+        self.claude_ok()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"origin/{LANE} is all on main by content; started from main", r.stdout)
+        env = [json.loads(line) for line in (self.rec / "claude.env").read_text().splitlines()]
+        self.assertEqual(env[0]["cwd"], str(wt))
+        self.assertEqual(self.head("HEAD", wt), self.head("origin/main", wt))   # nothing committed: still main
+
+    def test_place_lane_all_on_main_worktree_moved_to_main_by_hand(self):
+        wt = self.lane_rebase_merged("main")
+        key = self.submit_and_key("1")
+        self.claude_ok()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("not at origin", r.stderr)
+        self.assertEqual(self.head("HEAD", wt), self.head("origin/main", wt))
+
+    def test_place_lane_with_work_not_on_main_unchanged(self):
+        wt = self.lane_rebase_merged("lane")
+        seed = self.tmp / "seed"
+        git("checkout", "-q", "lane-work", cwd=seed)
+        (seed / "more.txt").write_text("not on main\n")
+        git("add", "more.txt", cwd=seed)
+        git("commit", "-qm", "more lane work", cwd=seed)
+        git("push", "-q", "origin", f"HEAD:refs/heads/{LANE}", cwd=seed)
+        key = self.submit_and_key("1")
+        self.claude_ok()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)                     # a fast-forward to origin/<lane>, as today
+        self.assertNotIn("all on main", r.stdout)
+        self.assertEqual(self.head("HEAD", wt), self.head(f"origin/{LANE}", wt))
+        # and moved by hand to main, the same lane is refused as today (not a fast-forward)
+        git("reset", "-q", "--hard", "origin/main", cwd=wt)
+        self.clear_rec()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"not at origin/{LANE}'s head", r.stderr)
+        self.assertEqual(self.calls("claude"), [])
+
+    def test_place_lane_all_on_main_but_a_local_commit_is_refused(self):
+        wt = self.lane_rebase_merged("lane")
+        (wt / "local.txt").write_text("never pushed\n")
+        git("add", "local.txt", cwd=wt)
+        git("commit", "-qm", "local work", cwd=wt)
+        before = self.head("HEAD", wt)
+        key = self.submit_and_key("1")
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not on main", r.stderr)
+        self.assertEqual(self.head("HEAD", wt), before)                 # never lose work
+        self.assertEqual(self.calls("claude"), [])
+
+    def test_push_after_lane_all_on_main_merges_ours_at_the_end_so_lanex_merge_rebases_clean(self):
+        """Choice: at the end of the run, on the lane branch only, `git merge -s ours origin/<lane>` makes the
+        run's head a descendant of the stale origin/<lane> (its tree the run's own), so the push is a fast-forward
+        and nothing is forced; lanex merge rebases (plain `git rebase origin/main`) and drops that merge and the
+        stale commits (already on main by patch), so main never sees them."""
+        wt = self.lane_rebase_merged("lane")
+        stale = self.head(f"origin/{LANE}", wt)
+        key = self.submit_and_key("1")
+        self.rules.setdefault("claude", []).append(
+            {"match": "", "out": json.dumps(RESULT), "rc": 0,
+             "sh": "echo run > run.txt && git add run.txt && git commit -qm 'the run'"})
+        self.write_rules()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pushed", r.stdout)
+        self.assertIn("exit 0", [s for s in r.stdout.splitlines() if "pushed" in s][0])
+        git("fetch", "-q", "origin", cwd=wt)
+        lane = self.head(f"origin/{LANE}", wt)
+        self.assertEqual(lane, self.head("HEAD", wt))
+        anc = subprocess.run(["git", "merge-base", "--is-ancestor", stale, lane], cwd=wt)
+        self.assertEqual(anc.returncode, 0)                             # a fast-forward of the old lane head
+        self.assertEqual(self.head(f"{lane}^{{tree}}", wt), self.head(f"{lane}^1^{{tree}}", wt))   # ours
+        self.assertEqual((wt / "run.txt").read_text(), "run\n")
+        # lanex merge's rebase (rebase_in: git rebase -q origin/main) stood in: no conflict, only the run's commit
+        m = self.tmp / "merger"
+        git("clone", "-q", "-b", LANE, str(self.tmp / "origin.git"), str(m), cwd=self.tmp)
+        git("config", "user.email", "t@example.org", cwd=m)
+        git("config", "user.name", "t", cwd=m)
+        git("rebase", "-q", "origin/main", cwd=m)
+        log = subprocess.run(["git", "log", "--format=%s", "origin/main..HEAD"], cwd=m, capture_output=True,
+                             text=True, check=True).stdout.split()
+        self.assertEqual(log, ["the", "run"])
+        self.assertEqual(sorted(p.name for p in m.iterdir() if p.name != ".git"),
+                         ["docs", "lane.txt", "other.txt", "run.txt", "tools"])
 
     def with_requirements(self, text="collections:\n  - name: community.general\n"):
         """main gets ansible/requirements.yml and an ignored ansible/collections/, as this repo has."""
