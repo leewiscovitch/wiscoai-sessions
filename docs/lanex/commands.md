@@ -320,6 +320,10 @@ free: host-e, camera     reserved: host-d for console from 18:00
 - Bare: the current one, four lines `session=<id>`, `since=<time>`, `host=<host>`, `note=<text>` (no `note=` line
   when empty), exit 0; none set: `lanex: no coordinator set`, exit 1. With the primary out of reach, the local copy,
   its first line saying so
+- `name [<new>]`: bare, prints the coordinator's name (default `kord`); with a word, sets it (letters, digits, `-`,
+  at most 32; else exit 2). The name is a per-deployment setting kept in the state folder (`coordinator-name`), the
+  session's title is `<name> YYYY.MM.DD` (`rules/coordinator.md`). The bare show ends with `name=<name>`. The bash
+  `lanex` keeps it on this host only
 - `--history`: one line per coordinator, newest first, the current one first: `<since> <session> <host> <note>`;
   none set: exit 1
 - `--line`: the one line `coordinator: <session> (since <time>)`, nothing when none is set, exit 0 and no stale

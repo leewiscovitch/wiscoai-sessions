@@ -74,4 +74,20 @@ is 2 "$lanex" coordinator set sess-x extra
 is 2 "$lanex" coordinator --nope
 is 2 "$lanex" coordinator sess-x
 
+# the name: default kord, set, shown, refused when bad
+is 0 "$lanex" coordinator name
+[ "$out" = kord ] || miss "default name is '$out'"
+is 0 "$lanex" coordinator
+has "name=kord"
+is 0 "$lanex" coordinator name orc-2
+is 0 "$lanex" coordinator name
+[ "$out" = orc-2 ] || miss "set name reads '$out'"
+is 0 "$lanex" coordinator
+has "name=orc-2"
+is 2 "$lanex" coordinator name 'bad name'
+is 2 "$lanex" coordinator name -x
+is 2 "$lanex" coordinator name a b
+is 0 "$lanex" coordinator name
+[ "$out" = orc-2 ] || miss "a refused name changed it to '$out'"
+
 exit "$fail"

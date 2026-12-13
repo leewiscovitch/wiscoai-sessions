@@ -27,7 +27,9 @@
 #                              main checkout's .lanex/disposable (globs: what .lanex/open makes) are removed with it
 #   lanex coordinator set <session-id> [--note "<text>"]   write the current coordinator (session, time, host, note);
 #                              the one before it is kept as history
-#   lanex coordinator [--history|--line]  the current one (session= since= host= note=; none: exit 1), the list newest
+#   lanex coordinator name [<new>]   print the coordinator's name (default kord), or set it (letters, digits, -; at
+#                              most 32): a per-deployment setting, kept in the state folder beside the coordinator
+#   lanex coordinator [--history|--line]  the current one (session= since= host= note= name=; none: exit 1), the list newest
 #                              first, or the one line "coordinator: <id> (since <time>)" (nothing when none; exit 0)
 #   lanex log <slug> [--lane <lane>]   print <worktree>/docs/log/<UTC date>-<HHMM>-<lane>-<slug>.md (makes the folder;
 #                              a slug starting with "<lane>-" loses it, so the lane is not named twice)
@@ -633,6 +635,18 @@ cmd_close() {
 cmd_coordinator() {
   local f id='' note='' mode=show host since n=0 old
   f=$home/coordinator
+  if [ "${1:-}" = name ]; then
+    shift
+    [ $# -le 1 ] || die 2 "usage: lanex coordinator name [<new>]"
+    if [ $# -eq 0 ]; then
+      if [ -s "$home/coordinator-name" ]; then cat "$home/coordinator-name"; else echo kord; fi
+      return 0
+    fi
+    [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,31}$ ]] || die 2 "bad name '$1' (letters, digits, -; at most 32)"
+    [ -d "$home" ] || die 3 "state folder $home does not exist"
+    printf '%s\n' "$1" > "$home/coordinator-name.new" && mv "$home/coordinator-name.new" "$home/coordinator-name" || die 3 "cannot write $home/coordinator-name"
+    return 0
+  fi
   if [ "${1:-}" = set ]; then
     shift
     mode="set"
@@ -668,7 +682,7 @@ cmd_coordinator() {
       [ -z "$note" ] || printf 'note=%s\n' "$note" >> "$f.new"
       mv "$f.new" "$f" || die 3 "cannot write $f"
       ;;
-    show) [ -f "$f" ] || { echo "lanex: no coordinator set" >&2; exit 1; }; cat "$f" ;;
+    show) [ -f "$f" ] || { echo "lanex: no coordinator set" >&2; exit 1; }; cat "$f"; printf 'name=%s\n' "$(cmd_coordinator name)" ;;
     line) [ -f "$f" ] && printf 'coordinator: %s (since %s)\n' "$(kv "$f" session)" "$(kv "$f" since)"; exit 0 ;;
     history)
       [ -f "$f" ] || { echo "lanex: no coordinator set" >&2; exit 1; }
