@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""jobx-page: the owner's approval page in front of `jobx gate` (a board of columns: what waits for the owner, what
+runs, what stopped, the approvals log; a chain's steps with its approval's sizes; a job's text).
+
+Usage: jobx-page            (settings from the environment, below; it listens until stopped)
+Exit codes: 0 stopped, 2 a setting is missing or wrong (said on stderr at start).
+
+The page's whole power is the gate's: every request becomes one JSON request to `jobx gate` on the board (over
+SSH, one key, one forced command), and the gate's answer goes back word for word. The page holds no state, no
+database, no secret but the key; it words no release itself (the gate's `sizes` carry the words).
+
+Who it is (the rules it carries, and why):
+- A request is served only when it comes from the proxy in front (JOBX_PAGE_EDGE: addresses, networks or names,
+  a name resolved at each request): anyone else could write X-Forwarded-For. Anything else: 403
+- The client is the right-most X-Forwarded-For entry that is not one of the proxies (JOBX_PAGE_PROXIES): entries
+  to its left are the client's own text, never taken. None: 403. It goes to the gate as `from`; the gate checks
+  it against its own list and records it (the page decides nothing by it)
+- An action (POST) needs `Content-Type: application/json` and the page's own header `X-Jobx-Page: 1`, and an
+  `Origin`, when sent, of the same host: a page elsewhere in the owner's browser cannot send those without a
+  preflight the page never answers
+- /api/act takes approve and cancel with chain, lane, job, id, size, words; nothing else reaches the gate (a
+  `from` in the body is dropped, a `token` refused). /act takes a notification's one-time token and its verb
+- The key arrives base64 in JOBX_PAGE_KEY_B64 and is written once to a 0600 file in a 0700 folder; the gate's
+  command never sees the variable
+
+Settings (environment):
+  JOBX_PAGE_GATE        the gate's command as a JSON list; "{key}" and "{known_hosts}" become the two files, e.g.
+                        ["ssh","-T","-i","{key}","-o","UserKnownHostsFile={known_hosts}","-o","BatchMode=yes",
+                         "user@board"]
+  JOBX_PAGE_EDGE        the proxy in front: addresses, networks or names, comma separated (required)
+  JOBX_PAGE_PROXIES     the proxies before it, as they appear in X-Forwarded-For: networks, comma separated
+  JOBX_PAGE_KEY_B64     the SSH key, base64 (optional); JOBX_PAGE_KNOWN_HOSTS the board's known_hosts lines
+  JOBX_PAGE_LISTEN      host:port (default 0.0.0.0:8080); JOBX_PAGE_TIMEOUT seconds per gate call (default 30)
+  JOBX_PAGE_TITLE       the page's title; JOBX_PAGE_TZ the time zone times are shown in (default UTC)
+  JOBX_PAGE_RUN_DIR     where the key's files go (default a new private temporary folder)
+Tests: tests/jobx_page_test.py (a fake gate)."""
+import base64
+import http.server
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+
+MAX_BODY = 16384
+ACT_FIELDS = ("chain", "lane", "job", "id", "size", "words")
+TOKEN = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
+JOB = re.compile(r"^[1-9][0-9]{0,8}$")
+
+
+def die(msg):
+    print(f"jobx-page: {msg}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def nets(text, names=False):
+    """A comma list into networks (and, with names, host names kept as text)."""
+    out = []
+    for part in (p.strip() for p in (text or "").split(",")):
+        if not part:
+            continue
+        try:
+            out.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            if names and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", part):
+                out.append(part)
+            else:
+                die(f"not an address or network: {part!r}")
+    return out
+
+
+def conf(env):
+    """The settings, checked: a wrong one stops the page at start, not at the owner's press."""
+    try:
+        gate = json.loads(env.get("JOBX_PAGE_GATE") or "")
+    except ValueError:
+        gate = None
+    if not isinstance(gate, list) or not gate or not all(isinstance(x, str) and x for x in gate):
+        die("JOBX_PAGE_GATE: the gate's command as a JSON list of strings")
+    edge = nets(env.get("JOBX_PAGE_EDGE"), names=True)
+    if not edge:
+        die("JOBX_PAGE_EDGE: the proxy in front (without it nobody is trusted)")
+    listen = env.get("JOBX_PAGE_LISTEN") or "0.0.0.0:8080"
+    host, _, port = listen.rpartition(":")
+    if not port.isdigit():
+        die("JOBX_PAGE_LISTEN: host:port")
+    try:
+        timeout = float(env.get("JOBX_PAGE_TIMEOUT") or 30)
+    except ValueError:
+        die("JOBX_PAGE_TIMEOUT: seconds")
+    key = None
+    if env.get("JOBX_PAGE_KEY_B64"):
+        try:
+            key = base64.b64decode(env["JOBX_PAGE_KEY_B64"], validate=True)
+        except ValueError:
+            die("JOBX_PAGE_KEY_B64: not base64")
+        if not key.endswith(b"\n"):
+            key += b"\n"                                 # ssh refuses a key file without its last newline
+    return {"gate": gate, "edge": edge, "proxies": nets(env.get("JOBX_PAGE_PROXIES")),
+            "listen": (host or "0.0.0.0", int(port)), "timeout": timeout, "key": key,
+            "known_hosts": env.get("JOBX_PAGE_KNOWN_HOSTS") or "", "title": env.get("JOBX_PAGE_TITLE") or "jobs",
+            "tz": env.get("JOBX_PAGE_TZ") or "UTC", "run_dir": env.get("JOBX_PAGE_RUN_DIR") or ""}
+
+
+def private_files(c):
+    """The key and known_hosts as files only the page's user reads; the gate's argv with them in place."""
+    run = c["run_dir"] or tempfile.mkdtemp(prefix="jobx-page-")
+    os.makedirs(run, mode=0o700, exist_ok=True)
+    os.chmod(run, 0o700)
+    paths = {"key": os.path.join(run, "key"), "known_hosts": os.path.join(run, "known_hosts")}
+    for name, data in (("key", c["key"] or b""), ("known_hosts", (c["known_hosts"].strip() + "\n").encode()
+                                                   if c["known_hosts"].strip() else b"")):
+        fd = os.open(paths[name], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(paths[name], 0o600)
+    argv = [a.replace("{key}", paths["key"]).replace("{known_hosts}", paths["known_hosts"]) for a in c["gate"]]
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": run, "LANG": "C.UTF-8"}
+    return argv, env
+
+
+class Refuse(Exception):
+    def __init__(self, status, said):
+        super().__init__(said)
+        self.status, self.said = status, said
+
+
+def in_nets(addr, entries):
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    for e in entries:
+        if isinstance(e, str):
+            try:
+                found = {i[4][0] for i in socket.getaddrinfo(e, None)}
+            except OSError:
+                continue
+            if addr in found:
+                return True
+        elif ip.version == e.version and ip in e:
+            return True
+    return False
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "jobx-page"
+    sys_version = ""
+
+    # -- the answers --------------------------------------------------------------------------------------------
+    def send(self, status, body, ctype="application/json; charset=utf-8"):
+        data = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                                                    "form-action 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write(f"jobx-page: {self.address_string()} {fmt % args}\n")
+
+    # -- who it is ----------------------------------------------------------------------------------------------
+    def client(self):
+        c = self.server.conf
+        if not in_nets(self.client_address[0], c["edge"]):
+            raise Refuse(403, "not through the proxy in front of the page")
+        chain = [p.strip() for h in self.headers.get_all("X-Forwarded-For") or [] for p in h.split(",")]
+        for addr in reversed([p for p in chain if p]):
+            try:
+                ip = ipaddress.ip_address(addr)
+            except ValueError:
+                raise Refuse(403, "X-Forwarded-For: not an address")
+            if any(ip.version == n.version and ip in n for n in c["proxies"]):
+                continue
+            return str(ip)
+        raise Refuse(403, "no client address in X-Forwarded-For")
+
+    def body(self):
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json" or self.headers.get("X-Jobx-Page") != "1":
+            raise Refuse(403, "an action comes from the page itself")
+        origin = self.headers.get("Origin")
+        if origin and urllib.parse.urlsplit(origin).netloc != (self.headers.get("Host") or ""):
+            raise Refuse(403, "an action comes from the page itself (Origin)")
+        try:
+            n = int(self.headers.get("Content-Length") or "")
+        except ValueError:
+            raise Refuse(411, "Content-Length")
+        if n > MAX_BODY:
+            raise Refuse(413, f"at most {MAX_BODY} bytes")
+        try:
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise Refuse(400, "not JSON")
+        if not isinstance(req, dict):
+            raise Refuse(400, "one JSON object")
+        return req
+
+    # -- the gate -----------------------------------------------------------------------------------------------
+    def gate(self, req):
+        s = self.server
+        try:
+            r = subprocess.run(s.gate_argv, input=json.dumps(req).encode(), capture_output=True,
+                               timeout=s.conf["timeout"], env=s.gate_env)
+        except subprocess.TimeoutExpired:
+            raise Refuse(504, f"the gate did not answer in {s.conf['timeout']:g} seconds: nothing is known done; "
+                              "look again before pressing again")
+        except OSError as e:
+            raise Refuse(502, f"the gate's command did not start: {e}")
+        try:
+            ans = json.loads(r.stdout.decode("utf-8"))
+            if not isinstance(ans, dict):
+                raise ValueError
+        except (ValueError, UnicodeDecodeError):
+            text = (r.stderr + r.stdout).decode("utf-8", "replace").strip()[-2000:]
+            raise Refuse(502, f"the gate gave no answer (exit {r.returncode}): {text}")
+        return ans
+
+    # -- the routes ---------------------------------------------------------------------------------------------
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def route(self, method):
+        url = urllib.parse.urlsplit(self.path)
+        try:
+            frm = self.client()
+            if url.path in STATIC:
+                if method != "GET":
+                    raise Refuse(405, "GET")
+                return self.send(200, STATIC[url.path][1], STATIC[url.path][0])
+            if url.path in ("/api/list", "/api/show"):
+                if method != "GET":
+                    raise Refuse(405, "GET")
+                if url.path == "/api/list":
+                    ans = self.gate({"verb": "list", "from": frm})
+                    ans["page"] = {"title": self.server.conf["title"], "tz": self.server.conf["tz"], "from": frm}
+                    return self.send(200, ans)
+                job = urllib.parse.parse_qs(url.query).get("job", [""])
+                if len(job) != 1 or not JOB.fullmatch(job[0]):
+                    raise Refuse(400, "job: a job's number")
+                return self.send(200, self.gate({"verb": "show", "job": int(job[0]), "from": frm}))
+            if url.path in ("/api/act", "/act"):
+                if method != "POST":
+                    raise Refuse(405, "POST")
+                req = self.body()
+                if req.get("verb") not in ("approve", "cancel"):
+                    raise Refuse(400, "verb: approve or cancel")
+                if url.path == "/act":
+                    if not isinstance(req.get("token"), str) or not TOKEN.fullmatch(req["token"]):
+                        raise Refuse(400, "token: a notification's token")
+                    out = {"verb": req["verb"], "token": req["token"]}
+                    if isinstance(req.get("words"), str) and req["words"].strip():
+                        out["words"] = req["words"]
+                else:
+                    if "token" in req:
+                        raise Refuse(400, "a token goes to /act")
+                    out = {"verb": req["verb"], **{k: req[k] for k in ACT_FIELDS if k in req}}
+                out["from"] = frm
+                return self.send(200, self.gate(out))
+            raise Refuse(404, "no such page")
+        except Refuse as e:
+            self.send(e.status, {"ok": False, "code": e.status, "said": e.said})
+
+
+def make_server(c, addr=None):
+    srv = http.server.ThreadingHTTPServer(addr or c["listen"], Handler)
+    srv.daemon_threads = True
+    srv.conf = c
+    srv.gate_argv, srv.gate_env = private_files(c)
+    return srv
+
+
+# -- what the browser gets: the board (layout B), desktop first, fluid; no outside fetch -------------------------
+INDEX = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jobs</title><link rel="stylesheet" href="/style.css"></head>
+<body><div id="app">Asking the board…</div><script src="/app.js"></script></body></html>
+"""
+
+APP = r"""// jobx-page's board: drawn from `jobx gate list`; a press goes to the gate and its answer is shown word for word.
+"use strict";
+let L = null;          // the last list
+let pending = null;    // the action waiting for its "Yes"
+let answer = null;     // the gate's last answer to an action
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const pill = (s, t) => `<span class="pill s-${esc(s)}">${esc(t || s)}</span>`;
+function when(s) {
+  if (!s) return "";
+  const d = new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? s : s + "Z");
+  if (isNaN(d)) return esc(s);
+  const tz = (L && L.page && L.page.tz) || "UTC";
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: tz, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false, timeZoneName: "short" }).format(d);
+  } catch (e) { return d.toISOString(); }
+}
+const money = (x) => (x == null ? "" : "$" + Number(x).toFixed(2));
+
+async function load() {
+  try {
+    const r = await fetch("/api/list", { cache: "no-store" });
+    const a = await r.json();
+    if (!a.ok) { L = L || { chains: [], jobs: [], approvals: [], page: a.page || {} }; L.error = a.said || ("HTTP " + r.status); }
+    else { L = a; }
+  } catch (e) { L = L || { chains: [], jobs: [], approvals: [], page: {} }; L.error = "the page cannot reach the gate: " + e; }
+  render();
+}
+
+function topBar() {
+  const p = L.page || {};
+  document.title = p.title || "jobs";
+  return `<header class="top"><a class="brand" href="#/">${esc(p.title || "jobs")}</a>
+    <nav><a class="tab" href="#/">Board</a><a class="tab" href="#/log">Approvals log</a></nav>
+    <div class="snapinfo dim">drawn ${when(L.at)} · you are ${esc(p.from || "?")}
+      <button class="btn small" id="reload">Look again</button></div></header>
+    ${L.error ? `<div class="err">${esc(L.error)}</div>` : ""}`;
+}
+
+function taskDots(c) {
+  return `<div class="mini">${c.tasks.map((t) => {
+    const j = t.jobs[t.jobs.length - 1] || {};
+    const s = j.held ? "held" : j.state || "";
+    return `<a href="#/job/${esc(j.job)}" class="dot s-${esc(s)}" title="Task ${esc(t.n)}: ${esc(s)}">${esc(t.n)}</a>`;
+  }).join("")}</div>`;
+}
+function chainCard(c) {
+  const open = c.actions && c.actions.length ? `<a class="btn primary small" href="#/chain/${encodeURIComponent(c.lane)}/${encodeURIComponent(c.chain)}">Review and approve</a>`
+    : `<a class="btn small" href="#/chain/${encodeURIComponent(c.lane)}/${encodeURIComponent(c.chain)}">Open</a>`;
+  return `<div class="bcard st-${esc(c.state)}"><div class="bcard-head"><b>chain ${esc(c.chain)}</b> ${pill(c.state)}</div>
+    <div class="dim">lane ${esc(c.lane)} · ${c.tasks.length} task${c.tasks.length === 1 ? "" : "s"} · ${esc(c.print)}</div>
+    <div class="why2">${esc(c.why)}</div>${taskDots(c)}${open}</div>`;
+}
+function jobCard(j) {
+  const s = j.held ? "held" : j.state;
+  return `<a class="bcard st-${esc(s)}" href="#/job/${esc(j.job)}"><div class="bcard-head"><b>${esc(j.job)} ${esc(j.name)}</b> ${pill(s)}</div>
+    <div class="why2">${esc(j.kind)} ${esc(j.model)}${j.why ? " · " + esc(j.why) : ""}${j.cost != null ? " · " + money(j.cost) : ""}</div></a>`;
+}
+function board() {
+  const waiting = [...L.chains.filter((c) => c.actions && c.actions.length).map(chainCard), ...L.jobs.filter((j) => j.actions && j.actions.length).map(jobCard)];
+  const running = [...L.chains.filter((c) => c.state === "running" || (c.state === "approved" && !(c.actions || []).length)).map(chainCard),
+    ...L.jobs.filter((j) => !(j.actions || []).length && j.state !== "ended").map(jobCard)];
+  const stopped = L.chains.filter((c) => c.state === "stopped").map(chainCard);
+  const col = (t, cls, items) => `<div class="bcol ${cls}"><h2>${t} <span class="count">${items.length}</span></h2>${items.join("") || '<p class="dim">none</p>'}</div>`;
+  return `<div class="board">${col("Waiting for you", "c-held", waiting)}${col("Running and queued", "c-run", running)}
+    ${col("Stopped", "c-stop", stopped)}<div class="bcol"><h2>Approvals <a class="more" href="#/log">all ten</a></h2>${logLines(5)}</div></div>`;
+}
+function logLines(n) {
+  const a = (L.approvals || []).slice(-n).reverse();
+  return a.map((e) => `<div class="logline"><span class="dim">${when(e.at)}</span> ${esc(e.action)} ${esc(e.chain || "")}
+    ${e.tasks && e.tasks.length ? "Tasks " + esc(e.tasks.join(",")) : ""} <span class="dim">via ${esc(e.via)}${e.from ? " from " + esc(e.from) : ""}</span> “${esc(e.words)}”</div>`).join("") || '<p class="dim">none</p>';
+}
+function logTable() {
+  const rows = (L.approvals || []).slice().reverse().map((e) => `<tr><td>${when(e.at)}</td><td>${esc(e.via)}</td><td>${esc(e.from || "-")}</td>
+    <td>${esc(e.action)}</td><td>${esc(e.lane || "")}:${esc(e.chain || "")}</td><td>${esc((e.tasks || []).join(", "))}</td>
+    <td>${esc((e.jobs || []).join(", "))}</td><td><code>${esc(e.print || "")}</code></td><td>“${esc(e.words)}”</td></tr>`).join("");
+  return `<h2>The approvals log <span class="dim">(its last ten lines)</span></h2><table class="hist"><thead><tr><th>when</th><th>via</th><th>from</th>
+    <th>action</th><th>chain</th><th>tasks</th><th>jobs</th><th>fingerprint</th><th>words</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function stepView(t) {
+  const lines = t.lines || {};
+  const cmds = [...(lines.Allowed || []), ...(lines.Run || [])];
+  const checks = ["Start", "Expect", "Judge", "Ask"].flatMap((k) => (lines[k] || []).map((v) => k + ": " + v));
+  const head = [t.model && "Model " + t.model, t.needs && "Needs " + t.needs, t.limit && "Limit " + t.limit].filter(Boolean).join(" · ");
+  const jobs = t.jobs.map((j) => `<a class="jobline" href="#/job/${esc(j.job)}"><span class="jid">${esc(j.job)}</span>
+      <span class="kind">${esc(j.kind)} ${esc(j.model)}</span>${pill(j.held ? "held" : j.state)}
+      <span class="right"><span class="why">${esc(j.why)}</span>${j.verdict ? pill(j.verdict === "pass" ? "passed" : "failed", "verdict " + j.verdict) : ""}
+      <span class="cost">${money(j.cost)}</span></span></a>`).join("");
+  return `<li class="step"><div class="step-head"><span class="stepno">${esc(t.n)}</span> Task ${esc(t.n)}: ${esc(t.title)}</div>
+    <div class="step-meta">${esc(head)}</div>
+    ${cmds.map((c) => `<pre class="cmd">$ ${esc(String(c).replace(/^`|`$/g, ""))}</pre>`).join("")}
+    ${checks.length ? `<details class="checks" open><summary>${checks.length} check${checks.length > 1 ? "s" : ""}</summary>${checks.map((c) => `<div class="check">${esc(c)}</div>`).join("")}</details>` : ""}
+    <div class="jobs">${jobs}</div></li>`;
+}
+function chainView(lane, name) {
+  const c = L.chains.find((x) => x.lane === lane && x.chain === name);
+  if (!c) return `<a class="back" href="#/">← the board</a><p>Chain ${esc(name)} of lane ${esc(lane)} is not in the queue now.</p>${answerBox()}`;
+  const acts = c.actions || [];
+  let act = "";
+  if (acts.length) {
+    const sizes = c.sizes || [];
+    const through = sizes.filter((s) => s.size.startsWith("through "));
+    act = `<div class="appr-act">
+      <label class="wordsbox">Your words (optional)<input type="text" id="words" maxlength="300" placeholder="approve on the screen"></label>
+      <div class="btns">
+        ${sizes.some((s) => s.size === "all") ? `<button class="btn primary" data-size="all">Approve all</button>` : ""}
+        ${through.length > 1 ? `<span class="through"><button class="btn" id="through-go">Approve through Task</button><select id="through">${through.map((s) => `<option value="${esc(s.size)}"${pending && pending.req.size === s.size ? " selected" : ""}>${esc(s.size.split(" ")[1])}</option>`).join("")}</select></span>` : ""}
+        ${sizes.some((s) => s.size === "next") ? `<button class="btn" data-size="next">Approve the next step</button>` : ""}
+        ${acts.includes("cancel") ? `<button class="btn danger" id="cancel">Cancel the chain</button>` : ""}
+      </div>${confirmBox()}</div>`;
+  } else if (c.state === "stopped") {
+    act = `<div class="shell"><div class="dim">For a shell on the board (no button for a stop):</div>
+      <pre class="cmd">${esc(c.answer || "")}\n${esc(c.cancel || "")}</pre></div>`;
+  }
+  return `<a class="back" href="#/">← the board</a><section class="approval st-${esc(c.state)}">
+    <div class="appr-head"><div><div class="appr-title">chain <b>${esc(c.chain)}</b> ${pill(c.state, c.why)}</div>
+      <div class="dim">lane ${esc(c.lane)} · ${esc(c.plan)} · submitted ${when(c.submitted)}</div></div>
+      <div class="appr-sum">${c.tasks.length} task${c.tasks.length === 1 ? "" : "s"}<br><span class="dim">fingerprint ${esc(c.print)}${c.id ? " · id " + esc(c.id) : ""}</span></div></div>
+    <ol class="steps">${c.tasks.map(stepView).join("")}</ol>${act}${answerBox()}</section>`;
+}
+function confirmBox() {
+  if (!pending) return "";
+  return `<div class="confirm"><b>${esc(pending.text)}?</b>
+    <button class="btn primary small" id="yes">Yes</button> <button class="btn small" id="back">Back</button></div>`;
+}
+function answerBox() {
+  if (!answer) return "";
+  return `<div class="answer-box ${answer.ok ? "ok" : "bad"}"><div><b>The gate's answer</b> (exit ${esc(answer.code)}):</div><pre class="out">${esc(answer.said)}</pre></div>`;
+}
+async function jobView(job) {
+  const j = L.jobs.find((x) => String(x.job) === job);
+  const acts = j && j.actions && j.actions.length;
+  let text = "";
+  try {
+    const a = await (await fetch("/api/show?job=" + encodeURIComponent(job), { cache: "no-store" })).json();
+    text = a.ok ? a.text : a.said;
+  } catch (e) { text = String(e); }
+  const btns = acts ? `<div class="appr-act"><label class="wordsbox">Your words (optional)<input type="text" id="words" maxlength="300"></label>
+    <div class="btns"><button class="btn primary" id="job-approve">Approve job ${esc(job)}</button><button class="btn danger" id="cancel">Cancel job ${esc(job)}</button></div>${confirmBox()}</div>` : "";
+  return `<a class="back" href="#/">← the board</a><section class="detail"><div class="big">job ${esc(job)}</div><pre class="out">${esc(text)}</pre>${btns}${answerBox()}</section>`;
+}
+
+async function act(req) {
+  pending = null;
+  answer = { ok: false, code: "", said: "sent; waiting for the gate…" };
+  render();
+  try {
+    const r = await fetch("/api/act", { method: "POST", headers: { "Content-Type": "application/json", "X-Jobx-Page": "1" }, body: JSON.stringify(req) });
+    answer = await r.json();
+  } catch (e) { answer = { ok: false, code: "", said: "no answer from the page: " + e + " (nothing is known done; look again)" }; }
+  await load();
+}
+
+async function render() {
+  const route = (location.hash || "#/").slice(2).split("/").map(decodeURIComponent);
+  let main;
+  if (route[0] === "chain") main = chainView(route[1], route[2]);
+  else if (route[0] === "job") main = await jobView(route[1]);
+  else if (route[0] === "log") main = logTable();
+  else main = board();
+  $("app").innerHTML = topBar() + `<main>${main}</main>`;
+  wire(route);
+}
+
+function wire(route) {
+  const r = $("reload");
+  if (r) r.onclick = () => { answer = null; load(); };
+  const words = () => ($("words") ? $("words").value.trim() : "");
+  if (route[0] === "chain") {
+    const c = L.chains.find((x) => x.lane === route[1] && x.chain === route[2]);
+    if (!c) return;
+    const ask = (size) => {
+      const s = (c.sizes || []).find((x) => x.size === size);
+      if (!s) return;
+      pending = { text: s.text, req: { verb: "approve", chain: c.chain, lane: c.lane, id: c.id, size: size } };
+      answer = null; render();
+    };
+    document.querySelectorAll("button[data-size]").forEach((b) => { b.onclick = () => ask(b.dataset.size); });
+    if ($("through-go")) $("through-go").onclick = () => ask($("through").value);
+    if ($("cancel")) $("cancel").onclick = () => {
+      pending = { text: `Cancel chain ${c.chain} of lane ${c.lane}`, req: { verb: "cancel", chain: c.chain, lane: c.lane, id: c.id } };
+      answer = null; render();
+    };
+  }
+  if (route[0] === "job") {
+    const j = L.jobs.find((x) => String(x.job) === route[1]);
+    if (j && $("job-approve")) $("job-approve").onclick = () => { pending = { text: `Approve job ${j.job} (${j.name})`, req: { verb: "approve", job: j.job, id: j.id } }; answer = null; render(); };
+    if (j && $("cancel")) $("cancel").onclick = () => { pending = { text: `Cancel job ${j.job} (${j.name})`, req: { verb: "cancel", job: j.job, id: j.id } }; answer = null; render(); };
+  }
+  if ($("yes")) $("yes").onclick = () => { const w = words(); act(Object.assign({}, pending.req, w ? { words: w } : {})); };
+  if ($("back")) $("back").onclick = () => { pending = null; render(); };
+}
+
+window.addEventListener("hashchange", () => { pending = null; answer = null; render(); });
+setInterval(() => { if (!pending && (location.hash || "#/").length <= 2) load(); }, 30000);
+load();
+"""
+
+CSS = """:root { --bg: #f6f7f9; --card: #fff; --ink: #1d2330; --dim: #6b7385; --line: #e2e5eb;
+  --held: #b4580a; --held-bg: #fff4e8; --run: #1f63c6; --run-bg: #eaf2ff; --ok: #1d7a46; --ok-bg: #e9f7ef;
+  --bad: #b42318; --bad-bg: #fdecea; --mute: #8a90a0; --mute-bg: #f0f1f4;
+  --mono: ui-monospace, "SFMono-Regular", "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  color: var(--ink); background: var(--bg); }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #12151b; --card: #1a1f27; --ink: #e4e7ee; --dim: #9098a9; --line: #2b313c; --held: #f0a35e;
+    --held-bg: #33240f; --run: #7fb0ff; --run-bg: #14243d; --ok: #6fd39b; --ok-bg: #12301f; --bad: #ff8a80;
+    --bad-bg: #3a1714; --mute-bg: #232832; } }
+* { box-sizing: border-box; } body { margin: 0; } a { color: inherit; text-decoration: none; }
+code, pre { font-family: var(--mono); font-size: 12.5px; }
+h2 { font-size: 15px; margin: 18px 0 8px; } .dim { color: var(--dim); } main { padding: 4px 24px 40px; }
+.top { display: flex; align-items: center; gap: 24px; padding: 10px 24px; background: var(--card);
+  border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+.brand { font-weight: 700; font-size: 16px; } .top nav { display: flex; gap: 4px; }
+.tab { padding: 6px 12px; border-radius: 6px; color: var(--dim); } .tab:hover { background: var(--mute-bg); }
+.snapinfo { margin-left: auto; font-size: 12.5px; display: flex; gap: 10px; align-items: center; }
+.err { background: var(--bad-bg); color: var(--bad); padding: 8px 24px; font-weight: 600; white-space: pre-wrap; }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 600;
+  background: var(--mute-bg); color: var(--mute); white-space: nowrap; }
+.s-held, .s-approved { background: var(--held-bg); color: var(--held); }
+.s-running, .s-pending { background: var(--run-bg); color: var(--run); }
+.s-passed, .s-completed { background: var(--ok-bg); color: var(--ok); }
+.s-failed, .s-stopped { background: var(--bad-bg); color: var(--bad); }
+.jobline { display: flex; align-items: center; gap: 10px; padding: 5px 8px; border-radius: 6px; }
+.jobline:hover { background: var(--mute-bg); }
+.jid { font-family: var(--mono); font-weight: 700; min-width: 2.5em; text-align: right; } .kind { color: var(--dim); min-width: 8em; }
+.right { margin-left: auto; display: flex; gap: 10px; align-items: center; white-space: nowrap; }
+.why { color: var(--dim); font-size: 12.5px; } .cost { font-family: var(--mono); }
+.approval, .detail { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin-bottom: 12px; }
+.approval.st-held, .approval.st-approved { border: 2px solid var(--held); }
+.appr-head { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; } .appr-title { font-size: 17px; }
+.appr-sum { margin-left: auto; text-align: right; }
+.steps { list-style: none; padding: 0; margin: 14px 0; } .step { border-top: 1px solid var(--line); padding: 10px 0 8px; }
+.step-head { font-weight: 600; display: flex; gap: 10px; align-items: baseline; }
+.stepno { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--held-bg); color: var(--held); font-size: 12px; }
+.step-meta { color: var(--dim); font-size: 12.5px; margin: 2px 0 4px 32px; }
+pre.cmd { background: #0f1420; color: #e6edf3; padding: 7px 10px; border-radius: 6px; margin: 4px 0 4px 32px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.shell pre.cmd { margin-left: 0; } .jobs { margin-left: 24px; }
+.checks { margin-left: 32px; font-size: 12.5px; color: var(--dim); } .check { font-family: var(--mono); font-size: 12px; padding: 1px 0; }
+details summary { cursor: pointer; color: var(--dim); font-size: 12.5px; }
+.appr-act { border-top: 1px solid var(--line); padding-top: 12px; }
+.wordsbox { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--dim); max-width: 520px; }
+.wordsbox input { padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; font: inherit; background: var(--bg); color: var(--ink); }
+.btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; align-items: center; }
+.btn { display: inline-block; padding: 7px 14px; border-radius: 7px; border: 1px solid var(--line); background: var(--card);
+  color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; }
+.btn.primary { background: var(--held); border-color: var(--held); color: #fff; } .btn.danger { color: var(--bad); border-color: var(--bad); }
+.btn.small { padding: 3px 10px; font-size: 12.5px; }
+.through { display: inline-flex; gap: 4px; align-items: center; } .through select { padding: 6px; border-radius: 6px; font: inherit; }
+.confirm { background: var(--held-bg); border-radius: 8px; padding: 9px 12px; font-size: 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.answer-box { border-radius: 8px; padding: 8px 12px; margin-top: 12px; }
+.answer-box.ok { background: var(--ok-bg); } .answer-box.bad { background: var(--bad-bg); }
+.big { font-size: 20px; font-weight: 700; } .back { display: inline-block; margin: 10px 0; color: var(--run); }
+pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; }
+table.hist { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); font-size: 13px; }
+.hist th { text-align: left; color: var(--dim); padding: 7px 10px; border-bottom: 1px solid var(--line); background: var(--mute-bg); }
+.hist td { padding: 5px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.logline { font-size: 12.5px; padding: 3px 0; } .more { font-weight: 400; font-size: 12px; color: var(--run); }
+.board { display: grid; grid-template-columns: repeat(4, minmax(240px, 1fr)); gap: 16px; align-items: start; margin-top: 12px; }
+.bcol { background: var(--mute-bg); border-radius: 10px; padding: 4px 10px 10px; min-height: 60vh; }
+.bcol h2 { display: flex; justify-content: space-between; } .count { color: var(--dim); font-weight: 400; }
+.bcard { display: block; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; margin-bottom: 8px; }
+.bcard.st-held, .bcard.st-approved { border-left: 4px solid var(--held); } .bcard.st-running { border-left: 4px solid var(--run); }
+.bcard.st-stopped { border-left: 4px solid var(--bad); }
+.bcard-head { display: flex; justify-content: space-between; gap: 6px; align-items: center; } .why2 { font-size: 12.5px; margin: 4px 0; }
+.mini { display: flex; gap: 4px; margin: 6px 0; }
+.dot { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 5px; font-size: 11.5px; font-weight: 700; background: var(--mute-bg); }
+.c-held h2 { color: var(--held); }
+"""
+
+STATIC = {"/": ("text/html; charset=utf-8", INDEX), "/index.html": ("text/html; charset=utf-8", INDEX),
+          "/app.js": ("text/javascript; charset=utf-8", APP), "/style.css": ("text/css; charset=utf-8", CSS)}
+
+
+def main():
+    c = conf(os.environ)
+    srv = make_server(c)
+    print(f"jobx-page: listening on {c['listen'][0]}:{c['listen'][1]}, the gate: {srv.gate_argv[0]}", file=sys.stderr)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

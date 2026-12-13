@@ -31,6 +31,11 @@ read-only; this repo follows its own rules.
   `Model: none` is script jobs only (its `Allowed:` lines). `jobx gate` is what an approval page may do and nothing else: one JSON request on its
   input, one JSON answer (`list`, `show`, `approve`, `cancel` for the addresses in `gate_clients`, only what waits
   for the owner now and only by the id `list` gave; `token`, one-time, for a notification's button)
+- **`web/jobx-page`** is the owner's approval page in front of `jobx gate` (one Python file, standard library and
+  the `ssh` client; the board, a chain's steps with the gate's sizes and words, a job's text, the approvals log): it
+  serves only the proxy in front, takes the client from `X-Forwarded-For`'s right-most entry that is not a proxy,
+  passes it to the gate as `from`, and words no release itself. Its settings are environment variables (its head);
+  its tests `tests/jobx_page_test.py` (a fake gate), run by `tests/jobx_page_test.sh`
 - **`bin/docsx`** reads a repo's docs by their parts (`map`, `section`, `head`; a header of five fields in YAML
   frontmatter, read by a parser of its own; a repo's facts in `.docsx.toml`) and checks them (`check`: `header`,
   `links`, `refs`, `gen`, a failure in `.docsx-known` passing; `gen` writes the generated block): one Python file,
