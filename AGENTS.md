@@ -28,7 +28,9 @@ read-only; this repo follows its own rules.
   An approval has a size (`jobx approve <chain> --through <n> | --next`, `lanex-chain approve --through <n>`),
   every approve and cancel is a line in the approvals log (`approvals_log`, `jobx history --approvals`), `jobx
   queue` shows a chain as one block with the commands that answer it (`--flat`: a line a job), and a task of
-  `Model: none` is script jobs only (its `Allowed:` lines)
+  `Model: none` is script jobs only (its `Allowed:` lines). `jobx gate` is what an approval page may do and nothing else: one JSON request on its
+  input, one JSON answer (`list`, `show`, `approve`, `cancel` for the addresses in `gate_clients`, only what waits
+  for the owner now and only by the id `list` gave; `token`, one-time, for a notification's button)
 - **`bin/docsx`** reads a repo's docs by their parts (`map`, `section`, `head`; a header of five fields in YAML
   frontmatter, read by a parser of its own; a repo's facts in `.docsx.toml`) and checks them (`check`: `header`,
   `links`, `refs`, `gen`, a failure in `.docsx-known` passing; `gen` writes the generated block): one Python file,

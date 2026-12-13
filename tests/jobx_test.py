@@ -2372,5 +2372,413 @@ class Jobx(unittest.TestCase):
         self.assertIn("main", r.stderr)
 
 
+    # == jobx gate (approvals plan Task 7): one JSON request in, one JSON answer out =============================
+    CLIENT = "10.0.0.11"
+
+    def gate_conf(self, **kw):
+        self.set_conf(gate_clients=[self.CLIENT, "10.0.0.12"], gate_user="pagegate",
+                      tokens_dir=str(self.tmp / "tokens"), **kw)
+        (self.tmp / "tokens" / "used").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "approvals.log").touch()               # the role makes it
+
+    def gate(self, req, user="pagegate", job=None, raw=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SLURM_", "ANTHROPIC_", "SUDO_"))}
+        env.update(PATH=f"{self.fakes}:{env['PATH']}", JOBX_CONF=str(self.conf), FAKE_RULES=str(self.rules_path),
+                   STUB_REC=str(self.rec))
+        if user:
+            env["SUDO_USER"] = user
+        if job is not None:
+            env["SLURM_JOB_ID"] = str(job)
+        data = raw if raw is not None else json.dumps(req)
+        r = subprocess.run([sys.executable, str(TOOL), "gate"], env=env, capture_output=True, timeout=60,
+                           input=data if isinstance(data, bytes) else data.encode())
+        r = subprocess.CompletedProcess(r.args, r.returncode, r.stdout.decode(), r.stderr.decode())
+        try:
+            ans = json.loads(r.stdout)
+        except ValueError:
+            self.fail(f"not one JSON answer: {r.stdout!r} {r.stderr!r}")
+        self.assertEqual(r.returncode, ans["code"], ans)
+        return ans
+
+    def gate_held(self):
+        """The demo chain submitted unapproved, its four jobs held; the gate's settings."""
+        self.gate_conf()
+        self.chain_held(1001, 1002, 1003, 1004)
+
+    def listed(self, **kw):
+        ans = self.gate({"verb": "list", "from": self.CLIENT})
+        self.assertTrue(ans["ok"], ans)
+        return ans
+
+    def the_chain(self):
+        return next(x for x in self.listed()["chains"] if x["chain"] == "demo")
+
+    def test_gate_from_not_a_client(self):
+        self.gate_held()
+        self.clear_rec()
+        for frm in ("10.0.0.99", "", None):
+            req = {"verb": "list"} if frm is None else {"verb": "list", "from": frm}
+            ans = self.gate(req)
+            self.assertFalse(ans["ok"], ans)
+            self.assertIn(ans["code"], (1, 2), ans)
+        self.assertEqual(self.calls("squeue"), [])          # refused before anything is read
+
+    def test_gate_list_a_held_chain(self):
+        self.gate_held()
+        ch = self.the_chain()
+        self.assertEqual((ch["lane"], ch["plan"], ch["print"], ch["state"]), (LANE, "docs/plan.md", "0123456789ab",
+                                                                             "held"))
+        self.assertRegex(ch["id"], r"^[0-9a-f]{16}$")
+        self.assertEqual(ch["actions"], ["approve", "cancel"])
+        self.assertEqual([t["n"] for t in ch["tasks"]], ["1", "2", "3"])
+        t1, t3 = ch["tasks"][0], ch["tasks"][2]
+        self.assertEqual(t1["title"], "write a file")
+        self.assertEqual((t1["model"], t1["needs"], t1["limit"]), ("sonnet", "nothing", "10m"))
+        self.assertEqual(t1["lines"]["Run"], ["`touch out/*`", "make all"])
+        self.assertEqual(t1["lines"]["Expect"], ["`test -f out/a` exit 0"])
+        self.assertEqual(t3["lines"]["Allowed"], ["`rm -r out`"])
+        self.assertEqual(t3["lines"]["Ask"], ["remove out/ now?"])
+        self.assertEqual([j["job"] for j in t3["jobs"]], [1003, 1004])
+        self.assertEqual(t3["jobs"][1]["command"], "rm -r out")
+        self.assertTrue(all(j["held"] for t in ch["tasks"] for j in t["jobs"]))
+        self.assertTrue(ch["submitted"])
+        sizes = {s["size"]: s for s in ch["sizes"]}
+        self.assertEqual(set(sizes), {"all", "next", "through 1", "through 2", "through 3"})
+        self.assertEqual(sizes["through 2"]["jobs"], [1001, 1002])
+        self.assertEqual(sizes["next"]["tasks"], ["1"])
+        self.assertIn("Tasks 1-2 of demo", sizes["through 2"]["text"])
+
+    def test_gate_list_a_held_job_and_the_rest(self):
+        self.gate_conf()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.rule("squeue", "%i|%j", f"1001|{LANE}:script|PENDING|JobHeldAdmin|\n")
+        ans = self.listed()
+        self.assertEqual(ans["chains"], [])
+        j = ans["jobs"][0]
+        self.assertEqual((j["job"], j["kind"], j["held"], j["actions"]), (1001, "script", True, ["approve", "cancel"]))
+        self.assertRegex(j["id"], r"^[0-9a-f]{16}$")
+
+    def test_gate_list_a_stopped_chain_has_no_buttons(self):
+        self.gate_conf()
+        self.chain_submitted()
+        self.sq((1003, 3, "PENDING", "DependencyNeverSatisfied"), (1004, 3, "PENDING", "Dependency"))
+        ch = self.the_chain()
+        self.assertEqual((ch["state"], ch["actions"], ch.get("id")), ("stopped", [], None))
+        self.assertIn("jobx answer", ch["answer"])
+
+    def test_gate_approve_all(self):
+        self.gate_held()
+        cid = self.the_chain()["id"]
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "chain": "demo", "lane": LANE, "id": cid,
+                         "size": "all", "words": "yes, all of it"})
+        self.assertTrue(ans["ok"], ans)
+        self.assertEqual(sorted(self.releases()), ["1001", "1002", "1003", "1004"])
+        e = self.log_lines()[-1]
+        self.assertEqual((e["via"], e["from"], e["words"], e["action"]), ("screen", self.CLIENT, "yes, all of it",
+                                                                          "approve"))
+        self.assertIn("released", ans["said"])
+
+    def test_gate_approve_through(self):
+        self.gate_held()
+        cid = self.the_chain()["id"]
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "chain": "demo", "lane": LANE, "id": cid,
+                         "size": "through 2"})
+        self.assertTrue(ans["ok"], ans)
+        self.assertEqual(sorted(self.releases()), ["1001", "1002"])
+        self.assertEqual(self.lc_approves()[-1][-2:], ["--through", "2"])
+        e = self.log_lines()[-1]
+        self.assertEqual(e["tasks"], ["1", "2"])
+        self.assertTrue(e["words"])                         # no words given: the gate says what was pressed
+
+    def test_gate_approve_a_stale_id(self):
+        self.gate_held()
+        cid = self.the_chain()["id"]
+        self.rules["squeue"] = []
+        self.held_in_squeue(1003, 1004)                     # approved through 2 meanwhile, from a shell
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "chain": "demo", "lane": LANE, "id": cid,
+                         "size": "all"})
+        self.assertFalse(ans["ok"], ans)
+        self.assertIn("changed", ans["said"])
+        self.assertEqual(self.releases(), [])
+        self.assertEqual(self.lc_approves(), [])
+
+    def test_gate_approve_a_size_not_offered(self):
+        self.gate_held()
+        cid = self.the_chain()["id"]
+        for size in ("through 7", "through 0"):
+            ans = self.gate({"verb": "approve", "from": self.CLIENT, "chain": "demo", "lane": LANE, "id": cid,
+                             "size": size})
+            self.assertFalse(ans["ok"], ans)
+        self.assertEqual(self.releases(), [])
+
+    def test_gate_approve_a_job(self):
+        self.gate_conf()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.clear_rec()
+        self.held_in_squeue(1001)
+        jid = self.listed()["jobs"][0]["id"]
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "job": 1001, "id": jid})
+        self.assertTrue(ans["ok"], ans)
+        self.assertEqual(self.releases(), ["1001"])
+        self.assertEqual((self.log_lines()[-1]["from"], self.log_lines()[-1]["via"]), (self.CLIENT, "screen"))
+
+    def test_gate_approve_a_job_not_held(self):
+        self.gate_conf()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.clear_rec()
+        self.held_in_squeue(1001)
+        jid = self.listed()["jobs"][0]["id"]
+        self.rules["squeue"] = []
+        self.rule("squeue", "%i|%j", f"1001|{LANE}:script|RUNNING|None|\n")
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "job": 1001, "id": jid})
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(self.releases(), [])
+
+    def test_gate_approve_a_job_of_a_held_chain_by_number(self):
+        # a bare job number that is a chain's is not a held job of its own: the chain is approved as a chain
+        self.gate_held()
+        ch = self.the_chain()
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "job": 1002, "id": ch["id"]})
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(self.releases(), [])
+
+    def test_gate_approve_a_job_jobx_does_not_know(self):
+        self.gate_conf()
+        self.held_in_squeue(4242)
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "job": 4242, "id": "0" * 16})
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(self.releases(), [])
+
+    def test_gate_cancel_a_chain(self):
+        self.gate_held()
+        cid = self.the_chain()["id"]
+        ans = self.gate({"verb": "cancel", "from": self.CLIENT, "chain": "demo", "lane": LANE, "id": cid,
+                         "words": "not tonight"})
+        self.assertTrue(ans["ok"], ans)
+        self.assertEqual(sorted(c[-1] for c in self.calls("scancel")), ["1001", "1002", "1003", "1004"])
+        e = self.log_lines()[-1]
+        self.assertEqual((e["action"], e["via"], e["from"], e["words"]), ("cancel", "screen", self.CLIENT,
+                                                                          "not tonight"))
+
+    def test_gate_cancel_a_running_chain_is_refused(self):
+        self.gate_conf()
+        self.chain_submitted()
+        self.sq((1001, 1, "RUNNING", "None"), (1002, 2, "PENDING", "Dependency"))
+        ans = self.gate({"verb": "cancel", "from": self.CLIENT, "chain": "demo", "lane": LANE, "id": "0" * 16})
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(self.calls("scancel"), [])
+
+    def test_gate_rate(self):
+        self.gate_held()
+        cid = self.the_chain()["id"]
+        now = datetime.datetime.now(datetime.UTC)
+        stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        (self.tmp / "approvals.log").write_text(json.dumps({"at": stamp, "via": "screen", "from": self.CLIENT,
+                                                            "action": "approve"}) + "\n")
+        req = {"verb": "approve", "from": self.CLIENT, "chain": "demo", "lane": LANE, "id": cid, "size": "all"}
+        ans = self.gate(req)
+        self.assertFalse(ans["ok"], ans)
+        self.assertIn("seconds", ans["said"])
+        # a shell's approval (no from) does not count; 30 of the gate's today do
+        day = now.strftime("%Y-%m-%d")
+        lines = [{"at": f"{day}T00:00:{i:02d}Z", "via": "screen", "from": self.CLIENT, "action": "approve"}
+                 for i in range(30)] + [{"at": stamp, "via": "shell", "from": None, "action": "approve"}]
+        (self.tmp / "approvals.log").write_text("".join(json.dumps(x) + "\n" for x in lines))
+        if now.hour == 0 and now.minute == 0:
+            self.skipTest("the first minute of the UTC day")
+        ans = self.gate(req)
+        self.assertFalse(ans["ok"], ans)
+        self.assertIn("30", ans["said"])
+        self.assertEqual(self.releases(), [])
+
+    def test_gate_show(self):
+        self.gate_held()
+        ans = self.gate({"verb": "show", "from": self.CLIENT, "job": 1001})
+        self.assertTrue(ans["ok"], ans)
+        self.assertIn("write a file", ans["text"])
+        ans = self.gate({"verb": "show", "from": self.CLIENT, "job": 99})
+        self.assertFalse(ans["ok"], ans)
+
+    def test_gate_refuses_inside_a_job(self):
+        self.gate_held()
+        ans = self.gate({"verb": "list", "from": self.CLIENT}, job=77)
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(ans["code"], 1)
+
+    def test_gate_bad_requests(self):
+        self.gate_conf()
+        for raw in ("not json", "[]", json.dumps({"verb": "answer", "from": self.CLIENT}),
+                    json.dumps({"verb": "list", "from": self.CLIENT, "extra": 1}),
+                    json.dumps({"verb": "list", "from": self.CLIENT, "pad": "x" * 70000})):
+            ans = self.gate(None, raw=raw)
+            self.assertEqual((ans["ok"], ans["code"]), (False, 2), (raw[:40], ans))
+
+    def test_gate_shell_characters_in_every_field(self):
+        self.gate_held()
+        cid = self.the_chain()["id"]
+        good = {"verb": "approve", "from": self.CLIENT, "chain": "demo", "lane": LANE, "id": cid, "size": "all"}
+        bad = {"verb": "list; id", "from": self.CLIENT + "; id", "chain": "demo;touch x", "lane": "$(id)",
+               "id": "`id`" + cid[5:], "size": "all && id", "job": "1001 || id", "token": "a$(id)b" * 5}
+        for k, v in bad.items():
+            req = {**good, k: v}
+            if k == "job":
+                req = {"verb": "approve", "from": self.CLIENT, "job": v, "id": cid}
+            ans = self.gate(req)
+            self.assertEqual((ans["ok"], ans["code"]), (False, 2), (k, ans))
+        self.assertEqual(self.releases(), [])
+        # the words are text: kept word for word, never run
+        words = "ok $(touch {0}/pwned) `touch {0}/pwned2`; rm -rf /".format(self.tmp)
+        ans = self.gate({**good, "words": words})
+        self.assertTrue(ans["ok"], ans)
+        self.assertEqual(self.lc_approves()[-1][4], words)
+        self.assertEqual(self.log_lines()[-1]["words"], words)
+        self.assertFalse((self.tmp / "pwned").exists() or (self.tmp / "pwned2").exists())
+        # a control character in the words is refused (one line a log entry, one line a comment)
+        ans = self.gate({**good, "words": "a\nb"})
+        self.assertEqual(ans["code"], 2, ans)
+
+    # -- tokens (the notification's buttons, later) ------------------------------------------------------------
+    def token(self, size="all", action="approve", user=None):
+        return self.gate({"verb": "token", "chain": "demo", "lane": LANE, "size": size, "action": action}, user=user)
+
+    def test_gate_token_only_off_the_page(self):
+        self.gate_held()
+        ans = self.token(user="pagegate")
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(list((self.tmp / "tokens").glob("*.json")), [])
+        ans = self.token()
+        self.assertTrue(ans["ok"], ans)
+        self.assertRegex(ans["token"], r"^[A-Za-z0-9_-]{20,64}$")
+        files = list((self.tmp / "tokens").glob("*.json"))
+        self.assertEqual(len(files), 1)
+        self.assertNotIn(ans["token"], files[0].read_text() + files[0].name)   # only its hash is kept
+        self.assertTrue(any("install" in c for c in self.calls("sudo")))       # written as root's
+
+    def test_gate_token_approves_once(self):
+        self.gate_held()
+        tok = self.token(size="through 2")["token"]
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "token": tok})
+        self.assertTrue(ans["ok"], ans)
+        self.assertEqual(sorted(self.releases()), ["1001", "1002"])
+        e = self.log_lines()[-1]
+        self.assertEqual((e["via"], e["from"]), ("button", self.CLIENT))
+        self.rules["squeue"] = []
+        self.held_in_squeue(1003, 1004)
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "token": tok})
+        self.assertFalse(ans["ok"], ans)
+        self.assertIn("used", ans["said"])
+        self.assertEqual(sorted(self.releases()), ["1001", "1002"])
+
+    def test_gate_token_needs_a_client_too(self):
+        self.gate_held()
+        tok = self.token()["token"]
+        ans = self.gate({"verb": "approve", "from": "10.0.0.99", "token": tok})
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(self.releases(), [])
+
+    def test_gate_token_expired(self):
+        self.gate_held()
+        tok = self.token()["token"]
+        f = next((self.tmp / "tokens").glob("*.json"))
+        d = json.loads(f.read_text())
+        d["expires"] = "2020-01-01T00:00:00Z"
+        f.write_text(json.dumps(d))
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "token": tok})
+        self.assertFalse(ans["ok"], ans)
+        self.assertIn("expired", ans["said"])
+        self.assertEqual(self.releases(), [])
+
+    def test_gate_token_for_another_chain(self):
+        self.gate_held()
+        tok = self.token()["token"]
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "token": tok, "chain": "other", "lane": LANE})
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(self.releases(), [])
+        ans = self.gate({"verb": "cancel", "from": self.CLIENT, "token": tok})     # an approve token cancels nothing
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(self.calls("scancel"), [])
+
+    def test_gate_token_unknown(self):
+        self.gate_held()
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "token": "A" * 32})
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(self.releases(), [])
+
+    def test_gate_token_of_a_chain_that_changed(self):
+        self.gate_held()
+        tok = self.token()["token"]
+        self.rules["squeue"] = []
+        self.held_in_squeue(1003, 1004)
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "token": tok})
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(self.releases(), [])
+
+    # -- the reviewer's findings (fable, 2026-12-13) ----------------------------------------------------------
+    def test_gate_rate_refuses_an_unreadable_log(self):
+        self.gate_held()
+        cid = self.the_chain()["id"]
+        (self.tmp / "approvals.log").unlink()
+        ans = self.gate({"verb": "approve", "from": self.CLIENT, "chain": "demo", "lane": LANE, "id": cid,
+                         "size": "all"})
+        self.assertFalse(ans["ok"], ans)
+        self.assertIn("approvals log", ans["said"])
+        self.assertEqual(self.releases(), [])
+
+    def test_gate_rate_holds_against_parallel_requests(self):
+        self.gate_held()
+        cid = self.the_chain()["id"]
+        req = json.dumps({"verb": "cancel", "from": self.CLIENT, "chain": "demo", "lane": LANE, "id": cid})
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SLURM_", "ANTHROPIC_", "SUDO_"))}
+        env.update(PATH=f"{self.fakes}:{env['PATH']}", JOBX_CONF=str(self.conf), FAKE_RULES=str(self.rules_path),
+                   STUB_REC=str(self.rec), SUDO_USER="pagegate")
+        procs = [subprocess.Popen([sys.executable, str(TOOL), "gate"], env=env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True) for _ in range(4)]
+        answers = [json.loads(p.communicate(req, timeout=60)[0]) for p in procs]
+        self.assertEqual(sum(a["ok"] for a in answers), 1, answers)
+        self.assertEqual(len(self.log_lines()), 1)
+
+    def test_gate_a_chain_name_of_digits_is_refused(self):
+        self.gate_held()
+        ans = self.gate({"verb": "cancel", "from": self.CLIENT, "chain": "1001", "lane": LANE, "id": "0" * 16})
+        self.assertEqual(ans["code"], 2, ans)
+        self.assertEqual(self.calls("scancel"), [])
+
+    def test_gate_two_submissions_held_have_no_buttons(self):
+        self.gate_conf()
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.rules["lanex-chain"] = [r for r in self.rules["lanex-chain"] if r["match"] != "show"]
+        self.rule("lanex-chain", "show", SHOW.replace("0123456789ab", "fedcba987654"))
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.held_in_squeue(1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008)
+        chains = [x for x in self.listed()["chains"] if x["chain"] == "demo"]
+        self.assertTrue(chains and all(x["actions"] == [] for x in chains), chains)
+
+    def test_gate_a_job_held_by_its_user_only_has_no_buttons(self):
+        self.gate_conf()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.rule("squeue", "%i|%j", f"1001|{LANE}:script|PENDING|JobHeldUser|\n")
+        j = self.listed()["jobs"][0]
+        self.assertEqual((j["actions"], j["id"]), ([], None))
+
+    def test_gate_token_refused_under_any_other_sudo_user(self):
+        self.gate_held()
+        ans = self.token(user="someone")
+        self.assertFalse(ans["ok"], ans)
+        self.assertEqual(list((self.tmp / "tokens").glob("*.json")), [])
+
+    def test_gate_odd_input_is_a_json_refusal(self):
+        self.gate_held()
+        for raw in (b"\xff\xfe{", b"[" * 16000, json.dumps({"verb": "list", "from": self.CLIENT,
+                                                             "words": "x"}).encode()):
+            ans = self.gate(None, raw=raw)
+            self.assertEqual((ans["ok"], ans["code"]), (False, 2), (raw[:20], ans))
+        cid = self.the_chain()["id"]
+        ans = self.gate(None, raw='{"verb":"approve","from":"%s","chain":"demo","lane":"%s","id":"%s","words":"\\ud800"}'
+                        % (self.CLIENT, LANE, cid))
+        self.assertEqual(ans["code"], 2, ans)
+        self.assertEqual(self.releases(), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -25,6 +25,8 @@ verdicts), `lanex` stays the truth for claims.
   jobx history --approvals       the approvals log: when, how, what, which tasks, the fingerprint, the words
   jobx pause --words "<the owner's words>" [--until <time>]   the plan's claude jobs wait (to the next UTC midnight)
   jobx resume --words "<the owner's words>"                   the pause ended
+  jobx gate < request.json       one JSON request in, one JSON answer out: what an approval page (and a
+                                 notification's button) may do, and nothing else (below, "The gate")
 
 Every command that changes something prints the Slurm command it ran ("$ sbatch ..."), so the real one is learnt
 beside it.
@@ -83,7 +85,7 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   (`verdict: pass` or `verdict: fail`; none is a fail), since a run that did not finish still exits 0.
 - `run` makes the session id before the run and writes it down: a run killed at its limit prints nothing, and is
   booked in the ledger at its budget, its cost unknown. A job is booked once.
-- The owner's side (approve, answer, cancel, submit) refuses inside a job: SLURM_JOB_ID set, or the process in a
+- The owner's side (approve, answer, cancel, submit, gate) refuses inside a job: SLURM_JOB_ID set, or the process in a
   Slurm job's cgroup (`/job_<n>/` in /proc/self/cgroup; unsetting a variable does not leave it). A fence, not a
   lock: jobs run as the user who may approve (the design's "What this is and is not").
 - `approve` of a chain checks the chain's fingerprint (`lanex-chain show`) against the one seen at submit: the
@@ -106,6 +108,27 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   midnight or `--until`) and `resume`, both refused inside a job, their words in the ledger. A usage limit in a run's result is a stop
   (the reset's time in the note and in the stop); later claude jobs defer themselves to the reset (unknown: an
   hour). Both only move the job's start: nothing is run again by itself.
+- The gate (`jobx gate`, the approvals design's part 5): a page reaches the board only through it, as its own user
+  whose one sudo rule runs `jobx gate` as the admin user (a forced command on its key). One JSON object on the
+  input, at most 16 KiB, of known keys only, each value of its own form (a chain's or lane's name, a 16-hex id, a
+  size `all|next|through <n>`, a job's number, an address; `words` one line of at most 300 characters, text that
+  reaches no shell); anything else is exit 2. Verbs: `list` (the chains in the queue with their tasks' lines and
+  jobs, the sizes an approval may have now and each one's words, the jobs of no chain, the approvals log's last
+  lines), `show {job}` (`jobx show`'s text), `approve {chain, lane, id, size, words} | {job, id, words}`, `cancel
+  {chain, lane, id, words} | {job, id, words}`, and `token`. Every verb but `token` needs `from`, the client's
+  address, one of `gate_clients`: the gate refuses whatever the page says otherwise. `approve` and `cancel` act
+  only on what `list` shows waiting for the owner now (a chain with a held job, a held job of no chain), only
+  with the `id` `list` gave (a hash of the chain, its fingerprint and the jobs held now: anything changed since the
+  page was drawn is refused, nothing done), then run `jobx approve` / `jobx cancel` themselves (`via` `screen`,
+  or `button` for a token; `from` in the approvals log). At most one in `gate_rate.seconds` (5) and
+  `gate_rate.per_day` (30) a UTC day, counted from the approvals log's lines with a `from`, under a lock
+  (`gate.lock` in the state folder) from the check to the log's line; a log it cannot read is a refusal. Only
+  jobx's own hold (Slurm's JobHeldAdmin) gets a button; a chain with held jobs of another submission under the same
+  name gets none (a shell settles it). A chain's name of digits only is refused (it would be read as a job). `token {chain, lane |
+  job, action, size}` makes a one-time token for a notification's button: refused through the page (`SUDO_USER`
+  is set: the hook runs as the admin user itself), kept root's in `tokens_dir` as its hash (bound to the action, the chain or job, the id, the
+  size, `token_minutes`); `approve|cancel {token, from}` takes it (moved to `used/`, so a second use finds
+  nothing). Not there: `answer`, `submit`, `standing`, any job that is not held, any text passed to a shell.
 - Hooks: each executable file in `hooks_dir` gets one line on its input when a job is held (`held <job> ...`),
   when a run ends as anything but a pass (`stop <job> ...`), when a chain is done (`chain-end <job> ...`) and when
   a standing-yes script passed (`done <job> ...`).
@@ -118,7 +141,9 @@ too), base_allow, deny, sudo (the prefix, a
 list), rules_owner and rules_group (root), slurm_user, retry_minutes, seconds_per_minute (60; the tests' seam for a
 limit's length), day_cap_usd (none: no cap), hooks_dir, cgroup_file (/proc/self/cgroup; the tests' seam), limit_retry_minutes,
 standing_scripts (the owner's standing yes: a list of {file, sha256, args, words}; none: every script is held),
-approvals_log (/var/log/jobx/approvals.log), credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
+approvals_log (/var/log/jobx/approvals.log), gate_clients (the addresses the gate serves; none: it serves nobody),
+gate_rate ({seconds: 5, per_day: 30}), gate_user (jobgate: the page's user, who may not make tokens), tokens_dir
+(/etc/jobx/tokens, root's, with used/), token_minutes (30), credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
 models; try_all; timeout_seconds, 15; refusal_words; key_refusal_words. None: no job is on the credit). The state
 folder also holds pause, cap-asked and credit-unsettled.
 
@@ -190,6 +215,11 @@ def conf():
     c.setdefault("standing_scripts", [])
     c.setdefault("display_tz", "America/New_York")
     c.setdefault("approvals_log", "/var/log/jobx/approvals.log")
+    c.setdefault("gate_clients", [])
+    c.setdefault("gate_rate", {"seconds": 5, "per_day": 30})
+    c.setdefault("gate_user", "jobgate")
+    c.setdefault("tokens_dir", "/etc/jobx/tokens")
+    c.setdefault("token_minutes", 30)
     return c
 
 
@@ -538,8 +568,8 @@ def refuse_inside(c, what):
                          "side starts or releases jobs")
 
 
-def put_root(c, name, data):
-    """A file of the rules folder, root's, written through sudo (the run reads it, cannot change it)."""
+def put_root(c, name, data, folder=None):
+    """A file of the rules folder (or `folder`), root's, written through sudo (the run reads it, cannot change it)."""
     with tempfile.NamedTemporaryFile("w", delete=False, suffix=".tmp") as f:
         if isinstance(data, str):
             f.write(data)
@@ -547,7 +577,7 @@ def put_root(c, name, data):
             json.dump(data, f, indent=2)
         tmp = f.name
     os.chmod(tmp, 0o644)
-    dest = pathlib.Path(c["rules_dir"]) / name
+    dest = pathlib.Path(folder or c["rules_dir"]) / name
     r = run([*c["sudo"], "install", "-o", c["rules_owner"], "-g", c["rules_group"], "-m", "0644", tmp, str(dest)])
     os.unlink(tmp)
     if r.returncode != 0:
@@ -656,7 +686,8 @@ class Submitter:
                                   "lane": self.lane, "name": name, "asks": asks if held else "", "held": held,
                                   "hold": hold if held else "", "plan": self.plan, "chain": spec.get("chain"),
                                   "task": spec.get("task"), "print": self.fingerprint,
-                                  "standing": spec.get("standing")})
+                                  "standing": spec.get("standing"),
+                                  "submitted": utcnow().isoformat(timespec="seconds")})
         print(f"job {jid}: {name} ({spec['kind']}{' ' + spec['model'] if spec.get('model') else ''})"
               f"{', held: ' + asks if held else ''}{', ' + note if note and not held else ''}")
         if held:
@@ -1928,7 +1959,8 @@ def spec_of(c, idx):
         return {}
 
 
-def cmd_approve(c, args):
+def cmd_approve(c, args, src=None):
+    """src: the client's address, when the gate calls it (never from the command line)."""
     refuse_inside(c, "approve")
     target, words, opts = owner_args(args, ("--next",), ("--words", "--lane", "--repo", "--through", "--via"))
     via = opts["via"]
@@ -1945,7 +1977,7 @@ def cmd_approve(c, args):
                              f"--lane {idx.get('lane')} --words \"...\"")
         release(c, target, words, via)
         approval_line(c, {"via": via, "action": "approve", "lane": idx.get("lane"), "chain": None, "print": None,
-                          "tasks": [], "jobs": [int(target)], "words": words})
+                          "tasks": [], "jobs": [int(target)], "words": words, "from": src})
         return 0
     if opts.get("through") and opts.get("next"):
         raise Refused(2, "--through or --next, not both")
@@ -2010,7 +2042,7 @@ def cmd_approve(c, args):
         if gone:
             approval_line(c, {"via": via, "action": "approve", "lane": lane, "chain": target, "print": seen[:12],
                               "tasks": sorted({task_of(c, j) for j in gone}, key=lambda n: place.get(n, 0)),
-                              "jobs": [int(j["job"]) for j in gone], "words": words})
+                              "jobs": [int(j["job"]) for j in gone], "words": words, "from": src})
     if rest:
         print(f"chain {target}: Tasks {tasks[0]}-{tasks[-1]} released; Task {rest[0]} waits:")
         for line in ready_lines(target, lane, rest):
@@ -2105,7 +2137,7 @@ def cmd_answer(c, args):
     return 0
 
 
-def cmd_cancel(c, args):
+def cmd_cancel(c, args, src=None):
     refuse_inside(c, "cancel")
     target, words, opts = owner_args(args, (), ("--words", "--lane", "--repo", "--via"))
     if target.isdigit():
@@ -2129,7 +2161,7 @@ def cmd_cancel(c, args):
                                                           if i and spec_of(c, i).get("print")), None),
              "tasks": [] if target.isdigit() else sorted({task_of(c, i) for i in idxs if i} - {""},
                                                          key=lambda n: int(n) if n.isdigit() else 0),
-             "jobs": [int(j) for j in jobs], "words": words}
+             "jobs": [int(j) for j in jobs], "words": words, "from": src}
     if target.isdigit():
         print(f"job {target}: cancelled; the jobs after it stay pending (jobx cancel <chain> ends them all)")
         approval_line(c, entry)
@@ -2259,9 +2291,450 @@ def cmd_resume(c, args):
     return 0
 
 
+# -- the gate: what the page (and a notification's button) may do, and nothing else ------------------------------
+GATE_MAX = 16384                                         # bytes of a request
+GATE_FIELDS = {
+    "verb": re.compile(r"^(list|show|approve|cancel|token)$"),
+    "chain": re.compile(r"^(?![0-9]+$)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"),   # all digits would be a job
+    "lane": re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$"),
+    "id": re.compile(r"^[0-9a-f]{16}$"),
+    "size": re.compile(r"^(all|next|through [0-9]{1,3})$"),
+    "action": re.compile(r"^(approve|cancel)$"),
+    "token": re.compile(r"^[A-Za-z0-9_-]{20,64}$"),
+}
+GATE_VERBS = {                                           # what each verb takes (verb itself always)
+    "list": {"from"}, "show": {"from", "job"},
+    "approve": {"from", "chain", "lane", "job", "id", "size", "words", "token"},
+    "cancel": {"from", "chain", "lane", "job", "id", "words", "token"},
+    "token": {"chain", "lane", "job", "size", "action"},
+}
+HEAD_KEYS = ("Model", "Needs", "Limit", "Credit")
+LINE_KEYS = ("Run", "Allowed", "Start", "Expect", "Judge", "Ask")
+
+
+def gate_request(raw):
+    """The request, checked field by field before anything is read or run: a JSON object of known keys, each
+    value of its own form (no text of it ever reaches a shell; a form keeps it from reaching an argument it should
+    not either). Exit 2 for anything else."""
+    if len(raw if isinstance(raw, bytes) else raw.encode()) > GATE_MAX:
+        raise Refused(2, f"the request is longer than {GATE_MAX} bytes")
+    try:
+        req = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except (ValueError, RecursionError):
+        raise Refused(2, "the request is not JSON (UTF-8, one object)")
+    if not isinstance(req, dict) or not isinstance(req.get("verb"), str) or \
+            not GATE_FIELDS["verb"].fullmatch(req["verb"]):
+        raise Refused(2, "the request needs a verb: list, show, approve, cancel or token")
+    extra = set(req) - GATE_VERBS[req["verb"]] - {"verb"}
+    if extra:
+        raise Refused(2, f"{req['verb']} takes no {', '.join(sorted(extra))}")
+    for k, v in req.items():
+        if k in GATE_FIELDS:
+            if not isinstance(v, str) or not GATE_FIELDS[k].fullmatch(v):
+                raise Refused(2, f"{k}: not of its form")
+        elif k == "job":
+            if isinstance(v, bool) or not (isinstance(v, int) and 0 < v < 10 ** 9 or
+                                           isinstance(v, str) and re.fullmatch(r"[1-9][0-9]{0,8}", v)):
+                raise Refused(2, "job: a job's number")
+            req[k] = int(v)
+        elif k == "words":
+            if not isinstance(v, str) or len(v) > 300 or re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", v):
+                raise Refused(2, "words: one line of text, at most 300 characters")
+            req[k] = v.strip()
+        elif k == "from":
+            req[k] = gate_address(v)
+            if req[k] is None:
+                raise Refused(2, "from: an address")
+    return req
+
+
+def gate_address(v):
+    import ipaddress
+    try:
+        return str(ipaddress.ip_address(v)) if isinstance(v, str) else None
+    except ValueError:
+        return None
+
+
+def gate_client(c, req):
+    """The client's address (as the proxies saw it, passed on by the page) must be one of gate_clients."""
+    frm = req.get("from")
+    clients = {gate_address(x) for x in c.get("gate_clients") or []} - {None}
+    if not frm or frm not in clients:
+        raise Refused(1, f"from {req.get('from') or '(none)'}: not one of the gate's clients")
+    return frm
+
+
+def gate_rate(c):
+    """At most one of the gate's approvals or cancels in `seconds`, and `per_day` in a UTC day: counted from the
+    approvals log (root's), the lines with a `from` (the gate's)."""
+    rate = c.get("gate_rate") or {}
+    secs, per_day = int(rate.get("seconds", 5)), int(rate.get("per_day", 30))
+    try:
+        text = pathlib.Path(c["approvals_log"]).read_text()
+    except OSError as e:
+        raise Refused(1, f"the approvals log cannot be read ({e}): the gate cannot count, so it acts on nothing")
+    now, today, last = utcnow(), 0, None
+    for line in text.splitlines():
+        try:
+            e = json.loads(line)
+            if not e.get("from"):
+                continue
+            at = datetime.datetime.fromisoformat(e["at"].replace("Z", "+00:00"))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if at.date() == now.date():
+            today += 1
+        last = at if last is None or at > last else last
+    if last and (now - last).total_seconds() < secs:
+        raise Refused(1, f"one approval in {secs} seconds: wait and press again")
+    if today >= per_day:
+        raise Refused(1, f"{per_day} approvals today already through the gate: the rest from a shell")
+
+
+def gate_lock(c):
+    """One acting request at a time, from the rate's check to the approvals log's line: parallel requests would all
+    pass the check before any line is written. The lock file is in the state folder (the admin user's)."""
+    state = pathlib.Path(c["state_dir"])
+    state.mkdir(parents=True, exist_ok=True)
+    f = open(state / "gate.lock", "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def gate_id(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def task_lines(text):
+    """A task's head (Model, Needs, Limit, Credit) and its lines (Run, Allowed, Start, Expect, Judge, Ask), as the
+    plan holds them: the page parses no plan."""
+    head, lines = {}, {k: [] for k in LINE_KEYS}
+    for raw in (text or "").splitlines():
+        for part in raw.split(" · "):
+            m = re.match(r"^\s*(\w+):\s*(.*?)\s*$", part)
+            if not m:
+                continue
+            if m.group(1) in HEAD_KEYS and m.group(1) not in head:
+                head[m.group(1)] = m.group(2)
+            elif m.group(1) in LINE_KEYS and part is raw:
+                lines[m.group(1)].append(m.group(2))
+    return head, {k: v for k, v in lines.items() if v}
+
+
+def acct_rows(ids):
+    """sacct's state of jobs no longer in the queue: {job: (state, exit code)}."""
+    if not ids:
+        return {}
+    r = run(["sacct", "-n", "-X", "-P", "-j", ",".join(str(x) for x in ids), "-o", "JobID,State,ExitCode"])
+    out = {}
+    for line in r.stdout.splitlines():
+        f = line.split("|")
+        if len(f) >= 3 and f[0].isdigit():
+            out[int(f[0])] = (f[1].split()[0].lower() if f[1] else "", f[2])
+    return out
+
+
+def job_record(c, idx, spec, row, acct):
+    """One job as the page draws it: what it is, where it stands and why, and what its run left."""
+    jid = int(idx["job"])
+    held = bool(row) and row["reason"] == "JobHeldAdmin"       # jobx's hold (the administrator's), only
+    if row:
+        state, why = row["state"].lower(), REASONS.get(row["reason"], row["reason"])
+    else:
+        state, why = acct.get(jid, ("ended", ""))[0] or "ended", ""
+    try:
+        res = json.loads((pathlib.Path(c["state_dir"]) / str(jid) / "result.json").read_text())
+    except (OSError, ValueError):
+        res = {}
+    last = (str(res.get("result") or "").strip().splitlines() or [""])[-1][:300]
+    return {"job": jid, "name": idx.get("name"), "kind": spec.get("kind") or idx.get("kind"),
+            "model": spec.get("model") or "", "command": spec.get("command") or "", "state": state, "why": why,
+            "held": held, "asks": idx.get("asks") if held else "", "cost": res.get("total_cost_usd"),
+            "paid": paid_text(res), "verdict": res.get("verdict"),
+            "denials": len(res.get("permission_denials") or []), "last": last,
+            "approved": (idx.get("approved") or {}).get("words") if isinstance(idx.get("approved"), dict) else None,
+            "submitted": idx.get("submitted")}
+
+
+def gate_board(c):
+    """Everything the page draws, read now: the chains in the queue (held, approved part way, stopped, running)
+    with their tasks' lines and jobs, the sizes an approval may have and each one's words; the jobs of no chain;
+    the approvals log's last lines. An approval id is the hash of what an approval would release (the chain, its
+    fingerprint, the jobs held now and their rules): anything changed since the page was drawn changes it."""
+    rows = squeue(c)
+    by_job = {r["job"]: r for r in rows}
+    groups, order, singles = {}, [], []
+    for row in rows:
+        idx = index(c, row["job"])
+        spec = spec_of(c, idx) if idx else {}
+        if spec.get("chain"):
+            k = (spec.get("lane"), spec["chain"])
+            if k not in groups:
+                groups[k] = spec
+                order.append(k)
+        elif idx:
+            singles.append((row, idx, spec))
+    chains = []
+    for lane, name in order:
+        spec0 = groups[(lane, name)]
+        mine = [j for j in chain_jobs(c, lane, name) if spec_of(c, j).get("print") == spec0.get("print")
+                and spec_of(c, j).get("key") == j.get("key")]
+        acct = acct_rows([j["job"] for j in mine if str(j["job"]) not in by_job])
+        tasks, held_jobs = {}, []
+        for j in mine:
+            spec = spec_of(c, j)
+            n = str(spec.get("task"))
+            if n not in tasks:
+                head, lines = task_lines(spec.get("text"))
+                tasks[n] = {"n": n, "title": spec.get("title", ""), "model": head.get("Model", "").split(" ")[0],
+                            "needs": head.get("Needs", ""), "limit": head.get("Limit", spec.get("limit", "")),
+                            "credit": head.get("Credit"), "lines": lines, "jobs": []}
+            rec = job_record(c, j, spec, by_job.get(str(j["job"])), acct)
+            tasks[n]["jobs"].append(rec)
+            if rec["held"] and spec.get("hold") == "chain":
+                held_jobs.append((n, rec["job"], spec.get("key")))
+        tlist = sorted(tasks.values(), key=lambda t: int(t["n"]) if t["n"].isdigit() else 0)
+        names = [t["n"] for t in tlist]
+        held_tasks = [n for n in names if any(h[0] == n for h in held_jobs)]
+        stopped = [r for r in rows if r["job"] in {str(j["job"]) for j in mine}
+                   and r["reason"] == "DependencyNeverSatisfied"]
+        entry = {"lane": lane, "chain": name, "plan": spec0.get("plan"), "repo": spec0.get("repo"),
+                 "print": (spec0.get("print") or "")[:12], "tasks": tlist, "actions": [], "id": None,
+                 "submitted": min((j.get("submitted") for j in mine if j.get("submitted")), default=None)}
+        if stopped:
+            ids = sorted(int(j["job"]) for j in mine)
+            before = max((x for x in ids if x < int(stopped[0]["job"])), default=None)
+            entry.update(state="stopped", why=f"the job before {stopped[0]['job']} did not pass",
+                         answer=f"jobx answer {before} --words \"...\"" if before else "jobx history --day",
+                         cancel=f"jobx cancel {name} --lane {lane} --words \"...\"")
+        elif held_tasks:
+            first = held_tasks[0] == names[0]
+            entry.update(state="held" if first else "approved",
+                         why="not approved" if first else
+                         f"approved through Task {names[names.index(held_tasks[0]) - 1]}: Task {held_tasks[0]} waits",
+                         actions=["approve", "cancel"],
+                         id=gate_id("chain", lane, name, spec0.get("print"), sorted(held_jobs)))
+            entry["sizes"] = gate_sizes(name, tlist, held_tasks, held_jobs)
+        else:
+            entry.update(state="running", why="running")
+        held_ids = {h[1] for h in held_jobs}
+        others = [j for j in chain_jobs(c, lane, name) if by_job.get(str(j["job"]), {}).get("reason") == "JobHeldAdmin"
+                  and int(j["job"]) not in held_ids]
+        if others and entry["actions"]:
+            # held jobs of the same name outside what is shown (another submission): approve and cancel act on
+            # every job of the name, so the page offers neither; a shell settles it
+            entry.update(actions=[], id=None, sizes=[], why=entry["why"] + "; another submission of the chain is "
+                         f"held too (jobs {', '.join(str(j['job']) for j in others)}): cancel one from a shell")
+        chains.append(entry)
+    jobs = []
+    for row, idx, spec in singles:
+        rec = job_record(c, idx, spec, row, {})
+        rec.update(lane=idx.get("lane"), actions=[], id=None)
+        if rec["held"] and spec.get("hold") and spec.get("hold") != "chain":
+            rec.update(actions=["approve", "cancel"], id=gate_id("job", rec["job"], idx.get("key"), spec.get("hold")))
+        jobs.append(rec)
+    try:
+        log = pathlib.Path(c["approvals_log"]).read_text().splitlines()[-10:]
+    except OSError:
+        log = []
+    approvals = []
+    for line in log:
+        try:
+            approvals.append(json.loads(line))
+        except ValueError:
+            continue
+    return {"chains": chains, "jobs": jobs, "approvals": approvals, "at": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def gate_sizes(name, tlist, held_tasks, held_jobs):
+    """The sizes an approval of this chain may have now, each with its tasks, its jobs and the words that confirm
+    it: all, the next, through each task still held."""
+    kinds = {r["job"]: r["kind"] for t in tlist for r in t["jobs"]}
+
+    def one(size, upto):
+        tasks = held_tasks[:held_tasks.index(upto) + 1]
+        jobs = sorted(j for n, j, _ in held_jobs if n in tasks)
+        script = sum(kinds.get(j) == "script" for j in jobs)
+        span = f"Task {tasks[0]}" if len(tasks) == 1 else f"Tasks {tasks[0]}-{tasks[-1]}"
+        return {"size": size, "tasks": tasks, "jobs": jobs,
+                "text": f"Release {span} of {name}: {len(jobs)} job{'s' if len(jobs) != 1 else ''} "
+                        f"({len(jobs) - script} claude, {script} script)"}
+    out = [one("all", held_tasks[-1]), one("next", held_tasks[0])]
+    out += [one(f"through {n}", n) for n in held_tasks]
+    return out
+
+
+def gate_find(c, req, board):
+    """What the request names, as the board holds it now and only if a button may act on it: (kind, entry)."""
+    if req.get("chain") or req.get("lane"):
+        if req.get("job"):
+            raise Refused(2, "a chain or a job, not both")
+        hit = [x for x in board["chains"] if x["chain"] == req.get("chain") and x["lane"] == req.get("lane")]
+        if not hit or not hit[0]["actions"]:
+            raise Refused(1, f"the chain {req.get('chain')} of lane {req.get('lane')} is not waiting for the owner")
+        return "chain", hit[0]
+    if req.get("job"):
+        hit = [x for x in board["jobs"] if x["job"] == req["job"]]
+        if not hit or not hit[0]["actions"]:
+            raise Refused(1, f"job {req['job']} is not a held job of its own: nothing to approve or cancel")
+        return "job", hit[0]
+    raise Refused(2, "which chain (chain and lane) or job?")
+
+
+def gate_act(c, req, frm, via):
+    """approve or cancel: only what the board holds now, with the id it gave; then jobx's own approve or cancel,
+    its output word for word."""
+    board = gate_board(c)
+    kind, item = gate_find(c, req, board)
+    if req.get("id") != item["id"]:
+        raise Refused(1, "the chain or job changed since the page was drawn (its id differs): nothing done; "
+                         "look again")
+    verb = req["verb"]
+    words = req.get("words") or {"screen": f"{verb} on the screen", "button": f"{verb} by the button"}[via]
+    if verb == "approve" and kind == "chain":
+        size = req.get("size") or "all"
+        if size not in {s["size"] for s in item["sizes"]}:
+            raise Refused(1, f"size {size}: not one this chain may have now")
+        if size == "next":
+            extra = ["--next"]
+        elif size.startswith("through "):
+            n = size.split()[1]
+            extra = [] if n == item["sizes"][0]["tasks"][-1] else ["--through", n]
+        else:
+            extra = []
+    elif req.get("size"):
+        raise Refused(2, "size is for approving a chain")
+    else:
+        extra = []
+    if kind == "chain":
+        args = [item["chain"], "--lane", item["lane"], "--repo", item.get("repo") or c["default_repo"]]
+    else:
+        args = [str(item["job"])]
+    args += ["--words", words, "--via", via, *extra]
+    import contextlib
+    import io
+    out = io.StringIO()
+    code = 0
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        try:
+            code = (cmd_approve if verb == "approve" else cmd_cancel)(c, args, src=frm)
+        except Refused as e:
+            say(str(e))
+            code = e.code
+    return code, out.getvalue()
+
+
+def token_file(c, tok):
+    return hashlib.sha256(tok.encode()).hexdigest() + ".json"
+
+
+def gate_token(c, req):
+    """A one-time token for a notification's button (asked by the board's hook, as the admin user, never through
+    the page): bound to the chain or job, its id now, the action and the size, `token_minutes`; kept root's as the
+    hash of the token, the token itself only in the answer."""
+    import secrets
+    if os.environ.get("SUDO_USER"):
+        # the page comes through sudo (SUDO_USER is the gate's user); the hook runs as the admin user itself
+        raise Refused(1, "token: not through sudo or the page (it is the hook's, on the board)")
+    action = req.get("action") or "approve"
+    board = gate_board(c)
+    kind, item = gate_find(c, req, board)
+    size = req.get("size") or ("all" if kind == "chain" and action == "approve" else None)
+    if size and (kind != "chain" or action != "approve" or size not in {s["size"] for s in item["sizes"]}):
+        raise Refused(1, f"size {size}: not one this {kind} may have now")
+    tok = secrets.token_urlsafe(24)
+    expires = (utcnow() + datetime.timedelta(minutes=int(c["token_minutes"]))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    data = {"action": action, "kind": kind, "chain": item.get("chain"), "lane": item.get("lane"),
+            "job": item.get("job") if kind == "job" else None, "id": item["id"], "size": size, "expires": expires,
+            "made": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")}
+    put_root(c, token_file(c, tok), data, folder=c["tokens_dir"])
+    return {"token": tok, "expires": expires, "said": f"a token to {action} {kind} "
+            f"{item.get('chain') or item.get('job')}{' ' + size if size else ''}, until {expires}"}
+
+
+def gate_use_token(c, req):
+    """A token's request: the token's file read, checked (its action, not expired, the chain the request names),
+    then the rate, then taken (moved to used/, as root: a second use finds nothing). The request then becomes the token's."""
+    folder = pathlib.Path(c["tokens_dir"])
+    f = folder / token_file(c, req["token"])
+    try:
+        data = json.loads(f.read_text())
+    except (OSError, ValueError):
+        raise Refused(1, "the token is not known, or used already")
+    if data.get("action") != req["verb"]:
+        raise Refused(1, f"the token is for {data.get('action')}, not {req['verb']}")
+    for k in ("chain", "lane", "job"):
+        if req.get(k) is not None and req[k] != data.get(k):
+            raise Refused(1, f"the token is for another {k}")
+    try:
+        expired = datetime.datetime.fromisoformat(data["expires"].replace("Z", "+00:00")) <= utcnow()
+    except (KeyError, ValueError, AttributeError):
+        expired = True
+    if expired:
+        run([*c["sudo"], "rm", "-f", str(f)])
+        raise Refused(1, "the token has expired: open the page")
+    gate_rate(c)                                         # before the token is taken: a press too soon keeps it
+    r = run([*c["sudo"], "mv", "-n", "-T", str(f), str(folder / "used" / f.name)])
+    if r.returncode != 0 or f.exists():
+        raise Refused(1, "the token is used already")
+    out = {"verb": req["verb"], "from": req.get("from"), "id": data["id"]}
+    if data.get("kind") == "chain":
+        out.update(chain=data["chain"], lane=data["lane"])
+        if data.get("size"):
+            out["size"] = data["size"]
+    else:
+        out["job"] = data["job"]
+    if req.get("words"):
+        out["words"] = req["words"]
+    return out
+
+
+def cmd_gate(c, args):
+    """One JSON request on the input, one JSON answer on the output (`ok`, `code`, `said`, and the verb's own
+    fields); the exit code is `code`. The page's whole power: see the head, "The gate"."""
+    ans = {"ok": False, "code": 2, "said": ""}
+    try:
+        if args:
+            raise Refused(2, "usage: jobx gate < request.json")
+        refuse_inside(c, "gate")
+        req = gate_request(sys.stdin.buffer.read(GATE_MAX + 1))
+        verb = req["verb"]
+        if verb == "token":
+            ans.update(gate_token(c, req), ok=True, code=0)
+        else:
+            frm = gate_client(c, req)
+            if verb == "list":
+                ans.update(gate_board(c), ok=True, code=0)
+            elif verb == "show":
+                if not req.get("job") or not index(c, req["job"]):
+                    raise Refused(1, f"job {req.get('job')}: not one of jobx's")
+                import contextlib
+                import io
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    cmd_show(c, [str(req["job"])])
+                ans.update(ok=True, code=0, text=out.getvalue())
+            else:
+                via = "screen"
+                with gate_lock(c):
+                    if req.get("token"):
+                        req, via = gate_use_token(c, req), "button"
+                    else:
+                        gate_rate(c)
+                    code, said = gate_act(c, req, frm, via)
+                ans.update(ok=code == 0, code=code, said=said)
+    except Refused as e:
+        ans.update(ok=False, code=e.code, said=str(e))
+    except Exception as e:                     # noqa: BLE001 (one JSON answer always; nothing is retried)
+        ans.update(ok=False, code=3, said=f"the gate failed: {type(e).__name__}: {e}")
+    print(json.dumps(ans))
+    return ans["code"]
+
+
 COMMANDS = {"submit": cmd_submit, "run": cmd_run, "queue": cmd_queue, "show": cmd_show, "approve": cmd_approve,
             "answer": cmd_answer, "cancel": cmd_cancel, "history": cmd_history, "pause": cmd_pause,
-            "resume": cmd_resume}
+            "resume": cmd_resume, "gate": cmd_gate}
 
 
 def main(argv):
@@ -2271,7 +2744,7 @@ def main(argv):
     try:
         c = conf()
         if argv[0] in ("approve", "answer", "cancel", "submit", "pause", "resume"):
-            refuse_inside(c, argv[0])
+            refuse_inside(c, argv[0])           # gate refuses inside a job itself: its answer is JSON
         return COMMANDS[argv[0]](c, argv[1:])
     except Refused as e:
         say(str(e))
