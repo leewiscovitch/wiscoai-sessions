@@ -18,6 +18,7 @@ import tempfile
 import threading
 import unittest
 
+sys.dont_write_bytecode = True       # the page is loaded from its file: no __pycache__ beside it
 HERE = pathlib.Path(__file__).resolve().parent
 PAGE = HERE.parent / "web" / "jobx-page"
 
