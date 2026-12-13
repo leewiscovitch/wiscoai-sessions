@@ -1,6 +1,7 @@
 # 2026-12-13 · lane jobx-place · job 141's change reviewed; the push deletes the stale branch instead of `merge -s ours`
 
 Model: opus, the merging session on the owner's admin host. Plan `2026-12-13-jobx-place` Task 1 (job 141 wrote it).
+The owner's yes on the changed case 5: "Approve as is" (2026-12-13, about 17:00 UTC, to the coordinator, relayed).
 
 ## Done
 
