@@ -65,8 +65,9 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
 - A run's place: the lane's worktree, clean, fast-forwarded to `origin/<lane>` (else refused). When `origin/<lane>`
   is all on main by content (`git cherry origin/main` shows no `+`: lanex merge rebased it) the run starts from
   `origin/main` instead, unless the worktree holds a commit not on main (refused: never lose work); a run that then
-  commits gets `git merge -s ours` of the stale `origin/<lane>` at its end, on the lane branch only, so the push
-  is a fast-forward (never forced) and lanex merge's rebase drops it. Plan 2026-12-13-jobx-place (jobs 129, 130).
+  commits deletes the stale `origin/<lane>` (still that head, by lease; as lanex close does) and pushes its head as
+  a new branch: never forced, and the stale commits never reach lanex merge's rebase (a `merge -s ours` would, and
+  conflicts once main changes their lines). Plan 2026-12-13-jobx-place (jobs 129, 130).
 - A chain is submitted only when the lane's worktree holds main's plan (its jobs' rules come from main, its
   fingerprint from the worktree).
 - Profiles: a model in `fixed_models` runs `dontAsk` with the base list and the task's `Run:` lines; any other runs
@@ -1076,7 +1077,7 @@ class Runner:
         worktree at main by then or behind it): the run starts from origin/main's head. Only when the worktree
         holds nothing that is not on main by content (never lose work: a local commit is refused, as before), and
         by `git reset --keep` (a clean worktree, checked above: nothing of the worktree's own is touched). The
-        stale origin/<lane> is kept for push() (a merge -s ours at the end, so its push is a fast-forward)."""
+        stale origin/<lane> is kept for push() (deleted, by lease, before the run's head is pushed as a new branch)."""
         if not self.all_on_main("HEAD"):
             raise Refused(1, f"the worktree holds commits not on main (nor on origin/{self.lane}, which is all "
                              "on main by content): nothing begun, nothing moved")
@@ -1541,21 +1542,33 @@ class Runner:
 
     def push(self):
         """The run's commits to origin/<lane> (HEAD:<lane>, never forced). After a start from main (from_main) the
-        stale origin/<lane> is not HEAD's ancestor: when the run made commits, `git merge -s ours` of it, on the
-        lane branch only and at the end of the run, makes the push a fast-forward and keeps history; its tree is
-        the run's own, and lanex merge (a plain rebase onto origin/main) drops that merge and the stale commits,
-        already on main by patch, so main never sees them. No commit of the run: nothing pushed, as before."""
+        stale origin/<lane> is not HEAD's ancestor. When the run made commits, the stale branch is deleted first,
+        as lanex close does with a branch all on main: only while origin/<lane> is still that head
+        (--force-with-lease on the delete: a lease, nothing overwritten) and still all on main by content; then
+        HEAD:<lane> is pushed as a new branch. Not a `merge -s ours` of the stale head: that keeps its commits
+        reachable from the lane, and lanex merge's rebase replays them, a conflict once main has changed their
+        lines since (the approvals lane, 2026-12-13; tests/jobx_test.py's case 5). No commit of the run: nothing
+        pushed and nothing deleted, as before. A delete refused: nothing pushed, the commits stay in the worktree."""
         if self.stale_lane:
             ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=self.wt)
             if ahead.returncode != 0 or ahead.stdout.strip() in ("", "0"):
                 return
             if run(["git", "merge-base", "--is-ancestor", self.stale_lane, "HEAD"], cwd=self.wt).returncode != 0:
-                m = run(["git", "merge", "-q", "-s", "ours", "--no-edit", "-m",
-                         f"jobx: origin/{self.lane} was all on main by content; this run started from main",
-                         self.stale_lane], cwd=self.wt)
-                self.note(f"merge -s ours of the stale origin/{self.lane}: exit {m.returncode}")
-                if m.returncode != 0:
-                    return
+                run(["git", "fetch", "-q", "origin"], cwd=self.wt)
+                now = run(["git", "rev-parse", "-q", "--verify", f"refs/remotes/origin/{self.lane}"], cwd=self.wt)
+                if now.returncode == 0:
+                    if now.stdout.strip() != self.stale_lane or not self.all_on_main(self.stale_lane):
+                        self.note(f"origin/{self.lane} moved during the run: nothing pushed, the run's commits are "
+                                  f"in {self.wt}")
+                        return
+                    d = run(["git", "push", "-q", f"--force-with-lease=refs/heads/{self.lane}:{self.stale_lane}",
+                             "origin", f":refs/heads/{self.lane}"], cwd=self.wt)
+                    self.note(f"deleted the stale origin/{self.lane} (all on main by content): exit {d.returncode}")
+                    if d.returncode != 0:
+                        return
+                r = run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{self.lane}"], cwd=self.wt)
+                self.note(f"pushed {ahead.stdout.strip()} commit(s) as a new origin/{self.lane}: exit {r.returncode}")
+                return
         ahead = run(["git", "rev-list", "--count", f"origin/{self.lane}..HEAD"], cwd=self.wt)
         if ahead.returncode != 0:
             ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=self.wt)

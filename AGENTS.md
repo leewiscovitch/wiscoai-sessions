@@ -19,8 +19,9 @@ read-only; this repo follows its own rules.
   engine 5: tasks, chains and scripts as Slurm jobs; Python, standard library, its head the rules it carries) came
   from the owner's lab repo, where its plan made it; its tests are `tests/jobx_test.py`, run by `tests/jobx_test.sh`
   (not inside a Slurm job: it refuses there by design). A run's place is the lane's worktree at `origin/<lane>`,
-  or at `origin/main` when `origin/<lane>` is all on main by content (a rebase-merge; its push then a fast-forward
-  by a `merge -s ours` of the stale lane head at the run's end, dropped by `lanex merge`'s rebase). The older names `--needs-lee`, `Needs: lee` and the setting
+  or at `origin/main` when `origin/<lane>` is all on main by content (a rebase-merge; a run that commits then
+  deletes that stale branch, by lease, as `lanex close` does, and pushes its head as a new one: no `merge -s ours`,
+  whose stale commits `lanex merge`'s rebase would replay). The older names `--needs-lee`, `Needs: lee` and the setting
   `lee_licence` are still read, so a host's settings need no change; new text says the owner. A task's head line
   `Credit: yes|no` and `jobx submit --credit|--plan` say whether a job wants the API credit; the settings' `credit`
   block (its `key_helper`) makes `submit` write a second rules file, `<key>.credit.json`; with no block nothing

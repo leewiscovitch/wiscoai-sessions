@@ -43,3 +43,11 @@ nothing but your lane's branch (jobx does that), and you never force anything or
   check, in the commit message's body. The last line of your last message is `verdict: pass` or `verdict: fail`.
 
 Expect: `bash tests/jobx_test.sh` passes.
+
+**Status (2026-12-13, the merging session in lane `jobx-place`):** Task 1 done. Job 141 wrote it (its `fail` was
+only the Expect line: the tests refuse inside a Slurm job by design; they pass outside one). Changed at review: the
+push's `merge -s ours` of the stale head (case 5) kept the stale commits reachable from the lane, and `lanex merge`'s
+rebase (`git rebase -q origin/main`) replays them, a conflict once main has changed their lines since (shown in a
+scratch repo; last night's approvals merge). Now the stale `origin/<lane>` is deleted, by lease and only while still
+all on main, as `lanex close` does, and the run's head pushed as a new branch; `origin/<lane>` moved during the run:
+nothing pushed. Case 5's test makes main change the stale line before the stand-in rebase.

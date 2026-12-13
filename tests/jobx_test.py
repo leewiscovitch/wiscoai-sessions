@@ -825,40 +825,65 @@ class Jobx(unittest.TestCase):
         self.assertEqual(self.head("HEAD", wt), before)                 # never lose work
         self.assertEqual(self.calls("claude"), [])
 
-    def test_push_after_lane_all_on_main_merges_ours_at_the_end_so_lanex_merge_rebases_clean(self):
-        """Choice: at the end of the run, on the lane branch only, `git merge -s ours origin/<lane>` makes the
-        run's head a descendant of the stale origin/<lane> (its tree the run's own), so the push is a fast-forward
-        and nothing is forced; lanex merge rebases (plain `git rebase origin/main`) and drops that merge and the
-        stale commits (already on main by patch), so main never sees them."""
-        wt = self.lane_rebase_merged("lane")
-        stale = self.head(f"origin/{LANE}", wt)
-        key = self.submit_and_key("1")
+    def run_that_commits(self, extra=""):
         self.rules.setdefault("claude", []).append(
             {"match": "", "out": json.dumps(RESULT), "rc": 0,
-             "sh": "echo run > run.txt && git add run.txt && git commit -qm 'the run'"})
+             "sh": extra + "echo run > run.txt && git add run.txt && git commit -qm 'the run'"})
         self.write_rules()
+
+    def test_push_after_lane_all_on_main_deletes_the_stale_branch_so_lanex_merge_rebases_clean(self):
+        """Choice: the stale origin/<lane> (all on main by content) is deleted, by lease, and the run's head pushed
+        as a new branch; never forced. Not a `merge -s ours` of the stale head: its commits would stay reachable
+        from the lane, and lanex merge's rebase replays them, a conflict once main changed their lines (the
+        approvals lane, 2026-12-13). Here main changes the stale commit's line after the run, before the merge."""
+        wt = self.lane_rebase_merged("lane")
+        stale = self.head(f"origin/{LANE}", wt)
+        main_at_start = self.head("origin/main", wt)
+        key = self.submit_and_key("1")
+        self.run_that_commits()
         r = self.jobx("run", key, job=1001)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("pushed", r.stdout)
-        self.assertIn("exit 0", [s for s in r.stdout.splitlines() if "pushed" in s][0])
+        self.assertIn(f"deleted the stale origin/{LANE} (all on main by content): exit 0", r.stdout)
+        self.assertIn(f"pushed 1 commit(s) as a new origin/{LANE}: exit 0", r.stdout)
         git("fetch", "-q", "origin", cwd=wt)
         lane = self.head(f"origin/{LANE}", wt)
         self.assertEqual(lane, self.head("HEAD", wt))
+        self.assertEqual(self.head(f"{lane}^", wt), main_at_start)          # the run's commit on main, alone
         anc = subprocess.run(["git", "merge-base", "--is-ancestor", stale, lane], cwd=wt)
-        self.assertEqual(anc.returncode, 0)                             # a fast-forward of the old lane head
-        self.assertEqual(self.head(f"{lane}^{{tree}}", wt), self.head(f"{lane}^1^{{tree}}", wt))   # ours
-        self.assertEqual((wt / "run.txt").read_text(), "run\n")
-        # lanex merge's rebase (rebase_in: git rebase -q origin/main) stood in: no conflict, only the run's commit
+        self.assertNotEqual(anc.returncode, 0)                              # the stale commits are gone from it
+        # main changes the stale commit's line, then lanex merge's rebase (rebase_in: git rebase -q origin/main)
+        seed = self.tmp / "seed"
+        git("checkout", "-q", "main", cwd=seed)
+        git("pull", "-q", "--ff-only", "origin", "main", cwd=seed)
+        (seed / "lane.txt").write_text("the lane's work, changed on main\n")
+        git("commit", "-qam", "main changes the lane's line", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
         m = self.tmp / "merger"
         git("clone", "-q", "-b", LANE, str(self.tmp / "origin.git"), str(m), cwd=self.tmp)
         git("config", "user.email", "t@example.org", cwd=m)
         git("config", "user.name", "t", cwd=m)
         git("rebase", "-q", "origin/main", cwd=m)
         log = subprocess.run(["git", "log", "--format=%s", "origin/main..HEAD"], cwd=m, capture_output=True,
-                             text=True, check=True).stdout.split()
-        self.assertEqual(log, ["the", "run"])
-        self.assertEqual(sorted(p.name for p in m.iterdir() if p.name != ".git"),
-                         ["docs", "lane.txt", "other.txt", "run.txt", "tools"])
+                             text=True, check=True).stdout.splitlines()
+        self.assertEqual(log, ["the run"])
+        self.assertEqual((m / "lane.txt").read_text(), "the lane's work, changed on main\n")
+        self.assertEqual((m / "run.txt").read_text(), "run\n")
+
+    def test_push_after_lane_all_on_main_but_origin_lane_moved_during_the_run_pushes_nothing(self):
+        wt = self.lane_rebase_merged("lane")
+        seed = self.tmp / "seed"
+        key = self.submit_and_key("1")
+        self.run_that_commits(
+            f"git -C {seed} checkout -q lane-work && echo more > {seed}/more.txt && git -C {seed} add more.txt && "
+            f"git -C {seed} commit -qm more && git -C {seed} push -q origin HEAD:refs/heads/{LANE} && ")
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"origin/{LANE} moved during the run: nothing pushed", r.stdout)
+        self.assertNotIn("deleted the stale", r.stdout)
+        moved = self.head(f"refs/heads/lane-work", seed)
+        git("fetch", "-q", "origin", cwd=wt)
+        self.assertEqual(self.head(f"origin/{LANE}", wt), moved)              # untouched
+        self.assertEqual((wt / "run.txt").read_text(), "run\n")             # the run's commit kept in the worktree
 
     def with_requirements(self, text="collections:\n  - name: community.general\n"):
         """main gets ansible/requirements.yml and an ignored ansible/collections/, as this repo has."""
