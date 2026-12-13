@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Offline tests of bin/docsx: reading a doc (the header's subset, headings, fences), the config, and the commands
-`map`, `section`, `head`, `--version`; the checks (`check`: `header`, `links`, `refs`, `gen`; the known list), and
-`gen`. The fixture repos are tests/fixtures/docsx/repo/ (six small docs, one of each kind, for reading) and
+`map`, `section`, `head`, `--version`; the checks (`check`: `header`, `links`, `refs`, `gen`; the known list),
+`gen`, and `propose` (a fixture git repo of three commits, one a mass edit, made in a temporary folder). The
+fixture repos are tests/fixtures/docsx/repo/ (six small docs, one of each kind, for reading) and
 tests/fixtures/docsx/check/ (every check passes, one failure known; each failing case is a copy of it in a temporary
 folder with one change); files that are not clean text (CRLF, a BOM, bytes that are not UTF-8, an empty file, a symlink) are made in
 a temporary folder, so the fixture stays plain text.
@@ -222,7 +223,7 @@ class ConfigTest(unittest.TestCase):
 
 class CommandTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(run("--version"), (0, "2\n", ""))
+        self.assertEqual(run("--version"), (0, "3\n", ""))
 
     def test_usage(self):
         rc, out, err = run()
@@ -437,10 +438,10 @@ class CheckFixtureTest(CheckRepo):
         self.assertEqual(f.line, "links docs/a.md: x.md: no such file")
 
     def test_old_needs(self):
-        self.edit(".docsx.toml", "needs = 2", "needs = 3")
+        self.edit(".docsx.toml", "needs = 2", "needs = 4")
         rc, out, err = self.check()
         self.assertEqual(rc, 2)
-        self.assertIn("needs docsx 3", err)
+        self.assertIn("needs docsx 4", err)
 
 
 class HeaderCheckTest(CheckRepo):
@@ -725,6 +726,251 @@ class DefaultsCheckTest(unittest.TestCase):
             self.assertIn("header README.md: no header", out)
             self.assertIn("links README.md: gone.md: no such file", out)
             self.assertTrue(out.endswith("docsx check: failed: 4 new (0 known)\n"), out)
+
+
+PROPOSED = "---\nsummary: New\nstatus: current\nchecked: 2026-01-01 # proposed\ncovers: []\n---\n\n# New\n"
+
+
+class ProposedCheckTest(CheckRepo):
+    def test_proposed_passes_a_merge(self):
+        self.write("docs/new.md", PROPOSED)
+        self.passes()
+
+    def test_proposed_fails_the_full_check(self):
+        self.write("docs/new.md", PROPOSED)
+        rc, out, err = self.check("--full", "--only", NOT_GEN)
+        self.assertEqual(rc, 1)
+        self.assertIn("header docs/new.md: " + dx.PROPOSED_WHAT + "\n", out)
+        self.assertTrue(out.endswith("docsx check: failed: 1 new (1 known)\n"), out)
+
+    def test_a_known_proposed_line_is_not_fixed_without_full(self):
+        self.write("docs/new.md", PROPOSED)
+        self.write(".docsx-known", self.read(".docsx-known") + "header docs/new.md: " + dx.PROPOSED_WHAT + "\n")
+        out = self.passes()
+        self.assertEqual(out, LAST_OK + "\n")
+
+
+def git(root, *args, date=None):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.org", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@example.org", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    if date:
+        env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = f"{date}T12:00:00+00:00"
+    subprocess.run(["git", *args], cwd=root, env=env, check=True, capture_output=True)
+
+
+NET = """# Net
+
+The network: gateways, DNS and the
+firewall. More text after it.
+
+Hosts r1 and dns hold it; `r9` is no host.
+
+It runs `roles/net/` (see roles/net/tasks/main.yml), `roles/net` again, [the role](roles/net/), `tools/netx`.
+Also `built/out.txt` `built/out.txt` `built/`, `tools/netx`, `lib/c.py`, `lib/a.py`, lib/b.py, roles/dns/,
+`missing/path`, [other](other.md), `/etc/net`.
+
+```sh
+tools/netx up
+```
+"""
+
+
+class ProposeTest(unittest.TestCase):
+    """A git repo of three commits: the first adds everything, the second edits docs/net.md, the third is a mass
+    edit (more than 20 files, docs/net.md and docs/gone.md among them)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = self.root = pathlib.Path(self.tmp.name) / "repo"
+        files = {
+            ".docsx.toml": 'needs = 3\nrecords = ["docs/log/"]\nno_header = ["AGENTS.md"]\n'
+                           '[names]\nhosts = "cat inventory.json"\n',
+            "inventory.json": '{"_meta": {}, "routers": {"hosts": ["r1", "r2"]}, "dns": {}}\n',
+            "AGENTS.md": "# A\n\n## Where things are\n\n"
+                         "- `docs/other.md`: other things, as `docs/net.md` says\n"
+                         "- `docs/net.md`: the lab network (`x`): routers, DNS; more\n"
+                         "- `docs/wrap.md` (one file per entry; older: `docs/x.md`): the wrapped\n"
+                         "  line, cut here. And more\n"
+                         "- [the long one](docs/long.md), " + "word " * 60 + "\n\n## Other\n\n"
+                         "- `docs/plain.md`: not this one\n",
+            "docs/net.md": NET,
+            "docs/other.md": "# Other\n",
+            "docs/plain.md": "Some intro\n\n# Plain\n\n<!-- a note -->\n| a | b |\n\n"
+                             "**The** [plain](net.md) page: it says *what*. The rest.\n",
+            "docs/wrap.md": "# Wrap\n\nText.\n",
+            "docs/long.md": "# Long\n\nText.\n",
+            "docs/old.md": "# Old\n\n> Kept as the record since 2025-03-04: the old setup.\n\nHow it ran.\n",
+            "docs/gone.md": "# Gone\n\n**Removed;** what it was.\n",
+            "docs/kept.md": "# Kept\n\nAll of it stays: nothing of it is removed. The files are the record.\n",
+            "docs/has.md": "---\nsummary: Has\nstatus: current\nchecked: 2026-01-01\ncovers: []\n---\n# Has\n",
+            "docs/log/a.md": "# A log entry\n",
+            "roles/net/tasks/main.yml": "x\n", ".gitignore": "built/\n", "built/out.txt": "x\n",
+            "roles/dns/main.yml": "x\n", "tools/netx": "x\n",
+            "lib/a.py": "x\n", "lib/b.py": "x\n", "lib/c.py": "x\n",
+        }
+        for i in range(20):
+            files[f"mass/f{i:02}.txt"] = "x\n"
+        for rel, text in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+        git(root, "init", "-q", "-b", "main")
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "one", date="2026-01-05")
+        (root / "docs/net.md").write_text(NET + "\nA second edit.\n")
+        git(root, "commit", "-qam", "two", date="2026-02-10")
+        for rel in [f"mass/f{i:02}.txt" for i in range(20)] + ["docs/net.md", "docs/gone.md"]:
+            p = root / rel
+            p.write_text(p.read_text() + "y\n")
+        git(root, "commit", "-qam", "mass", date="2026-03-15")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def propose(self, *args):
+        p = subprocess.run([sys.executable, str(TOOL), "propose", *args], cwd=self.root, capture_output=True,
+                           text=True)
+        self.assertNotIn("Traceback", p.stderr)
+        return p.returncode, p.stdout, p.stderr
+
+    def header(self, rel, *args):
+        """The header `propose --write` gives the doc, as text, and the doc read back."""
+        rc, out, err = self.propose("--write", *args, rel)
+        self.assertEqual(rc, 0, out + err)
+        text = (self.root / rel).read_text()
+        self.assertTrue(text.startswith("---\n"), text)
+        d = dx.load_doc(self.root, rel)
+        self.assertIsNone(d.header_error, text)
+        return text[:text.index("\n---\n") + 5], d
+
+    def test_current_page_from_the_index(self):
+        text, d = self.header("docs/net.md", "--index", "AGENTS.md", "Where things are")
+        self.assertEqual(text, "---\n"
+                               "summary: The lab network (`x`)\n"
+                               "status: current\n"
+                               "checked: 2026-02-10 # proposed\n"
+                               "covers:\n"
+                               "  - roles/net/\n"
+                               "  - tools/netx\n"
+                               "  - lib/a.py\n"
+                               "  - lib/b.py\n"
+                               "  - lib/c.py\n"
+                               "hosts: [r1, dns]\n"
+                               "---\n")
+        self.assertTrue((self.root / "docs/net.md").read_text().endswith(NET + "\nA second edit.\ny\n"))
+        self.assertIn("\n---\n\n# Net\n", (self.root / "docs/net.md").read_text())
+
+    def test_the_diff_without_write(self):
+        before = (self.root / "docs/net.md").read_text()
+        rc, out, err = self.propose("docs/net.md")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual((self.root / "docs/net.md").read_text(), before)
+        self.assertTrue(out.startswith("--- a/docs/net.md\n+++ b/docs/net.md\n@@ "), out)
+        self.assertIn("+status: current\n", out)
+        self.assertIn("+checked: 2026-02-10 # proposed\n", out)
+
+    def test_first_sentence_without_an_index(self):
+        text, d = self.header("docs/net.md")
+        self.assertEqual(d.header["summary"], "The network: gateways, DNS and the firewall")
+        self.assertIn('summary: "The network: gateways, DNS and the firewall"\n', text)
+
+    def test_first_sentence_skips_what_is_no_prose(self):
+        text, d = self.header("docs/plain.md")
+        self.assertEqual(d.header["summary"], "The plain page: it says *what*")
+
+    def test_index_line_wrapped_after_a_group(self):
+        text, d = self.header("docs/wrap.md", "--index", "AGENTS.md", "Where things are")
+        self.assertEqual(d.header["summary"], "The wrapped line, cut here")
+
+    def test_index_cut_at_summary_max(self):
+        text, d = self.header("docs/long.md", "--index", "AGENTS.md", "Where things are")
+        s = d.header["summary"]
+        self.assertLessEqual(len(s), 200)
+        self.assertGreater(len(s), 180)
+        self.assertTrue(s.startswith("Word word"), s)
+        self.assertTrue(s.endswith("word"), s)
+
+    def test_named_only_inside_another_item_falls_back(self):
+        self.edit_index("- `docs/plain.md`: not this one\n",
+                        "- `docs/other.md`: see `docs/plain.md` (the plain one)\n")
+        text, d = self.header("docs/plain.md", "--index", "AGENTS.md", "Other")
+        self.assertEqual(d.header["summary"], "The plain page: it says *what*")
+
+    def edit_index(self, old, new):
+        p = self.root / "AGENTS.md"
+        t = p.read_text()
+        self.assertIn(old, t)
+        p.write_text(t.replace(old, new))
+
+    def test_not_in_the_index_falls_back(self):
+        text, d = self.header("docs/plain.md", "--index", "AGENTS.md", "Where things are")
+        self.assertEqual(d.header["summary"], "The plain page: it says *what*")
+
+    def test_record_with_a_date_in_its_line(self):
+        text, d = self.header("docs/old.md")
+        self.assertEqual(text, "---\nsummary: How it ran\nstatus: record\nsince: 2025-03-04\n---\n")
+
+    def test_the_words_in_plain_prose_are_no_record(self):
+        text, d = self.header("docs/kept.md")
+        self.assertEqual(d.header["status"], "current")
+
+    def test_record_dated_by_its_last_commit(self):
+        text, d = self.header("docs/gone.md")
+        self.assertEqual(d.header["status"], "record")
+        self.assertEqual(d.header["since"], datetime.date(2026, 3, 15))
+
+    def test_only_mass_edits_and_untracked(self):
+        (self.root / "docs/new.md").write_text("# New\n\nA new page.\n")
+        text, d = self.header("docs/new.md")
+        self.assertEqual(d.header["checked"], datetime.date.today())
+        self.assertIn("covers: []\n", text)
+        self.assertNotIn("hosts", text)
+
+    def test_left_as_they_are(self):
+        before = {r: (self.root / r).read_text() for r in ("docs/has.md", "docs/log/a.md", "AGENTS.md")}
+        rc, out, err = self.propose("--write", "docs/has.md", "docs/log/a.md", "AGENTS.md")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+        for r, t in before.items():
+            self.assertEqual((self.root / r).read_text(), t)
+        self.assertIn("docs/has.md: has a header", err)
+        self.assertIn("docs/log/a.md: a record by its folder", err)
+        self.assertIn("AGENTS.md: needs no header", err)
+
+    def test_the_proposed_header_passes_the_merge_check(self):
+        self.header("docs/net.md", "--index", "AGENTS.md", "Where things are")
+        p = subprocess.run([sys.executable, str(TOOL), "check", "--only", "header"], cwd=self.root,
+                           capture_output=True, text=True)
+        self.assertNotIn("docs/net.md", p.stdout)
+
+    def test_missing(self):
+        self.assertEqual(self.propose("docs/nope.md")[0], 3)
+        rc, out, err = self.propose("--index", "AGENTS.md", "No such", "docs/net.md")
+        self.assertEqual(rc, 3)
+        self.assertIn("No such", err)
+        self.assertEqual(self.propose("--index", "nope.md", "Where things are", "docs/net.md")[0], 3)
+
+    def test_a_bad_file_is_one_line_and_the_rest_goes_on(self):
+        (self.root / "docs/bad.md").write_bytes(b"\xff\n")
+        rc, out, err = self.propose("--write", "docs/bad.md", "docs/wrap.md")
+        self.assertEqual(rc, 1)
+        self.assertIn("docs/bad.md: bytes that are not UTF-8", err)
+        self.assertTrue((self.root / "docs/wrap.md").read_text().startswith("---\n"))
+
+    def test_no_doc_is_usage(self):
+        self.assertEqual(self.propose()[0], 2)
+
+
+class ScalarTest(unittest.TestCase):
+    def test_plain_or_quoted(self):
+        self.assertEqual(dx.yaml_scalar("The net (`x`)"), "The net (`x`)")
+        for s in ("a: b", "`x` first", "ends:", "a #b", "'q", '"q', "[a", "{a", "*a", "&a", "!a", "|a", ">a",
+                  "%a", "@a", "- a", "? a", "#a"):
+            q = dx.yaml_scalar(s)
+            self.assertTrue(q.startswith('"'), (s, q))
+            d = parse(f"---\nsummary: {q}\nstatus: stale\nwhy: w\n---\n")
+            self.assertEqual(d.header["summary"], s)
+        self.assertEqual(dx.yaml_scalar('say "x": \\'), '"say \\"x\\": \\\\"')
 
 
 if __name__ == "__main__":

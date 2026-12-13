@@ -13,8 +13,9 @@ read-only; this repo follows its own rules.
   file, not imported (a closing session that can start sessions reads it): at most 560 words, counted apart;
   `rules/coordinator.md` an eighth, not imported (the coordinator session reads it): at most 860, apart;
   `rules/chains.md` a ninth, not imported (a session that writes, approves or runs a chain reads it, and the
-  coordinator): at most 500, apart. `bin/lanex-chain` (beside `bin/lanex-watch`, which gains `OVER` for it) checks a
-  chain: `show`, `approve`, `begin`, `end`, `stop`, `answer`, `cancel`, `status`; its tests are
+  coordinator): at most 500, apart. `rules/docs.md` is imported by a project that uses `docsx` (the seventh
+  imported file): at most 200 words, counted apart, so the six stay at 1625. `bin/lanex-chain` (beside
+  `bin/lanex-watch`, which gains `OVER` for it) checks a chain: `show`, `approve`, `begin`, `end`, `stop`, `answer`, `cancel`, `status`; its tests are
   `tests/lanex_chain_test.sh`, plan `docs/superpowers/plans/2026-12-10-chains.md`. `bin/jobx` (the chains design's
   engine 5: tasks, chains and scripts as Slurm jobs; Python, standard library, its head the rules it carries) came
   from the owner's lab repo, where its plan made it; its tests are `tests/jobx_test.py`, run by `tests/jobx_test.sh`
@@ -41,10 +42,12 @@ read-only; this repo follows its own rules.
   its tests `tests/jobx_page_test.py` (a fake gate), run by `tests/jobx_page_test.sh`
 - **`bin/docsx`** reads a repo's docs by their parts (`map`, `section`, `head`; a header of five fields in YAML
   frontmatter, read by a parser of its own; a repo's facts in `.docsx.toml`) and checks them (`check`: `header`,
-  `links`, `refs`, `gen`, a failure in `.docsx-known` passing; `gen` writes the generated block): one Python file,
+  `links`, `refs`, `gen`, a failure in `.docsx-known` passing; `gen` writes the generated block; `propose` a header
+  for a doc that has none, its `checked` marked `# proposed`, which only `check --full` fails): one Python file,
   standard library, Python 3.11 or newer, its head the rules it carries, no value of any lab. Its tests are
   `tests/docsx_test.py` (fixtures `tests/fixtures/docsx/repo/` and `check/`), run by `tests/docsx_test.sh`. Its
-  plan is in the owner's lab repo (Part 1 of the docs plan); Task 3 adds `propose`
+  contract is `docs/docsx/commands.md` (each command, exit codes, `.docsx.toml`, `.docsx-known`, references). Its
+  plan is in the owner's lab repo (Part 1 of the docs plan, Tasks 1 to 3 done)
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before

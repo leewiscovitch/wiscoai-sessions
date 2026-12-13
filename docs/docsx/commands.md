@@ -1,0 +1,147 @@
+# `docsx`: the commands
+
+The contract of `bin/docsx` (version 3): each command, what it prints, its exit codes, the repo's settings
+(`.docsx.toml`), the known list (`.docsx-known`) and how a section reference is read. The script's head carries
+the same rules in short; its tests are `tests/docsx_test.py`. The rule for sessions is `rules/docs.md`.
+
+`docsx` is one Python file, standard library only, Python 3.11 or newer. It runs from anywhere inside a repo: the
+repo's root is the nearest folder up with `.docsx.toml` or `.git`, a `<doc>` is a path from the current folder,
+and every path it prints is from the root.
+
+## The header
+
+YAML frontmatter at the top of a doc, read by a parser of `docsx`'s own for the subset the header uses (plain and
+quoted scalars, `[a, b]`, a block list of scalars, `# comments`):
+
+```yaml
+---
+summary: "The web tier: proxies, ports and the cache"
+status: current
+checked: 2026-01-02
+covers:
+  - roles/web/
+  - tools/deploy
+hosts: [web1, web2]
+---
+```
+
+| Field | When | What it is |
+|---|---|---|
+| `summary` | always | one line, at most `summary_max` (200) characters: what a session would look for; the doc's line in the generated block |
+| `status` | always | `current` (what runs now), `record` (as it was on a date, never brought up to date), `stale` (known to be behind) |
+| `checked` | `current` | the date the page was last held against its systems or code (not its last edit) |
+| `covers` | `current` | the paths it describes, a folder ending in `/`; `[]` when it describes no code, said on purpose |
+| `hosts` | optional | names the repo's `[names] hosts` command prints |
+| `since` | `record` | the date from which it is a record |
+| `why` | `stale` | one line: what is known to be wrong |
+
+Anything else (another field, a tab, a nested map, a missing closing `---`, a bad date) is a malformed header. A
+first line `---` followed by prose is a horizontal rule, not a header.
+
+## The commands
+
+| Command | Prints | Exit |
+|---|---|---|
+| `docsx map <doc>` | one line per heading, indented two spaces a level: `<from>-<to>  <text>` (the file's own line numbers, so `sed -n '<from>,<to>p'` gives the section) | 0; 1 the file cannot be read; 3 no such file |
+| `docsx section <doc> "<Heading>"` | the section's lines, its heading to the line before the next heading of the same or a higher level; `'"Parent" > "Heading"'` picks one of several | 0; 3 no such heading, or several (each listed on stderr with its lines and parent) |
+| `docsx head [<doc>...]` | a markdown table `path \| status \| checked \| summary`; no argument: every doc with a header | 0; 1 a file cannot be read or a header is malformed (said on stderr, the rest printed) |
+| `docsx check [--full] [--list] [--only <c>[,<c>]] [--write-known]` | one line per failure, `<check> <path>: <what>`, only those not in `.docsx-known`; a fixed known line as `known <path>: fixed, take it out: <check> <what>`; last `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)` | 0 nothing new; 1 a new failure or a fixed known line (`--full`: any failure) |
+| `docsx gen [--check]` | nothing; the block of `[gen] file` written between its markers. `--check`: a unified diff when it differs | 0; 1 it differs (`--check`); 2 no `[gen] file` or no markers |
+| `docsx propose [--write] [--index <file> "<Heading>"] <doc>...` | for each doc with no header, a unified diff (`--- a/<path>`, `+++ b/<path>`) adding it; `--write`: written, one line `<path>: header written` each. A doc left as it is is a line on stderr | 0; 1 a doc cannot be read (the others still done); 3 a doc, the index file or its heading not there (nothing done) |
+| `docsx --version` | a whole number (`3`) | 0 |
+
+Every command: 2 for a command line it cannot do, a `.docsx.toml` it cannot read or one that `needs` a newer
+`docsx`, or a `[names] hosts` command that fails. A file that is not clean text (CRLF line ends, a BOM, bytes that
+are not UTF-8, an empty file, a symlink) is one line naming it, never a traceback.
+
+### `check`
+
+| Check | Fails on |
+|---|---|
+| `header` | a doc (not a record by folder, not `no_header`) with no header or a malformed one; no `summary` or `status`, a status not one of the three; `checked` and `covers` missing on a current page, `since` on a record, `why` on a stale one; a date in the future; a summary over `summary_max` or of more than one line; a `covers` path not there, a folder without its `/`, a file with one; a `hosts` name the `[names] hosts` command does not print; a file that cannot be read. **With `--full` only:** a `checked` still marked `# proposed` |
+| `links` | a relative link (`[x](path#anchor)`, `![x](path)`, a `[x]: path` definition) to a file or an anchor that is not there, or that leaves the repo. Any `scheme:` and `#` alone are skipped; a link in a fence or in inline code is none; an anchor is compared lower-cased and %-decoded with GitHub's anchors |
+| `refs` | a quoted section reference (below) whose heading is not in that file, or whose file is not there |
+| `gen` | the generated block differs from what the headers give |
+
+In a record (a file of a `records` folder, or `status: record`) `refs` is not checked and `links` checks the file
+only. `--list` prints the checks that would run, one a line with what each fails on. `--only` runs the named
+checks and leaves the other checks' known lines alone. `--write-known` writes today's failures into the list
+(those of the checks run; the other lines kept).
+
+The `# proposed` mark: `propose` writes `checked: <date> # proposed`. A merge's check never fails on it; the
+nightly's `--full` counts each as `header <path>: checked: still as proposed ...`, so the pages nobody has held
+against their systems are listed. A known line of that kind is not "fixed" in a check without `--full`.
+
+### `propose`
+
+A header for each doc that has none (the migration). A doc with a header (a malformed one too), a record by its
+folder and a `no_header` doc are left, each said on stderr, so it can be run over every doc. It is a proposal: a
+session reviews each (is the summary what a session would look for, is the status right, does `covers` name the
+code and not every path mentioned).
+
+| Field | Proposed from |
+|---|---|
+| `summary` | the doc's line in the `--index` section, the first list item that opens with its path (a page named only inside another item's text is not taken); the text after the path to the end of the item (its wrapped lines too), a leading `(...)` group before a `:` dropped, cut at its first clause (`: `, `; `, `. `, ` — `, ` – ` outside brackets and code). Else the first sentence of the first paragraph under the title (headings, fences, tables, HTML comments and quotes skipped). Else the title. Links become their words, `**` is dropped, the first letter upper case, cut at a word to `summary_max` |
+| `status` | `record` when one of the first ten lines holds "the record", "removed" or "kept as the record" (case ignored) **in a notice**: a quote line (`> ...`) or a bold span. The same words in plain prose ("nothing of it is removed", "the files are the record") are no notice. Else `current` |
+| `since` | a record's: a date in its notice's line, else the doc's last commit's (author date), else today |
+| `checked` | a current page's: the author date of its last commit that touched at most 20 files (a mass edit says nothing about the page), else today; always followed by `# proposed` |
+| `covers` | a current page's: the paths it names anywhere outside its header (fences too) that git has (tracked or untracked, not ignored) and that are no doc, from the root or the doc's folder; the five most named, ties by bytes; a folder with `/`; `[]` when none |
+| `hosts` | the `[names]` names found as words in the first ten lines, in their order; the field left out when none |
+
+A value YAML would read otherwise (one starting with an indicator, or holding `: ` or ` #`, or ending in `:`) is
+double-quoted, `"` and `\` escaped. The header is followed by one blank line, then the doc as it was.
+
+## `.docsx.toml`
+
+At the repo's root; without it, every `*.md` is a doc and nothing else is set. An unknown key is refused (exit 2):
+a typo would otherwise do nothing.
+
+| Key | Value | Default |
+|---|---|---|
+| `needs` | the least `docsx` version the repo needs, a whole number; a newer need is refused rather than half-checked | `0` |
+| `docs` | globs of the docs (`*` and `?` within a folder, `**` across, a trailing `/` everything under) | `["**/*.md"]` |
+| `records` | folders or globs whose files are records: no header, links checked for the file only | `[]` |
+| `skip` | never read (fixtures, vendored collections) | `[]` |
+| `no_header` | docs checked without a header (an instruction file loaded into sessions as it is) | `[]` |
+| `big` | the pages read by their parts only (for later checks and the site) | `[]` |
+| `summary_max` | the longest `summary` | `200` |
+| `[gen] file` | the file that holds the generated block | none: `gen` exits 2, `check` skips `gen` |
+| `[gen] marker` | the block lies between `<!-- <marker> -->` and `<!-- /<marker> -->` | `docsx:where` |
+| `[gen] extra` | hand-written lines, `[{ path = "...", line = "..." }]`, each sorted in by its `path`, the line as written | `[]` |
+| `[names] hosts` | a command (run by the shell, once per run) printing JSON: every key but those starting with `_`, and every member of a `hosts` list, is a name | none: `hosts` not checked |
+| `[names] cwd` | the folder the command runs in, from the root | the root |
+| `[[facts]]`, `[commands]`, `[site]` | read by later versions (facts from code, the by-hand commands, the site) | |
+
+## `.docsx-known`
+
+At the root: today's failures, one line each, exactly as `check` prints them (`<check> <path>: <what>`, e.g.
+`refs docs/a.md: docs/b.md "The address plan"`), sorted by bytes, no line numbers (an edit above a failure does
+not change its line). Identical failures in one file are one line. A failure in the list passes; one that is not
+fails; a line that no longer fails is itself a failure until it is taken out, so the list only shrinks. A file
+renamed: its old lines are "fixed", its new ones "new".
+
+## The generated block
+
+Between the markers in `[gen] file`: one line per doc with a header, ``- `<path>`: <summary>``; `STALE: ` before
+a stale page's summary, `(record since <date>) ` before a record's; and the `[gen] extra` lines. Sorted by the
+bytes of the path (no locale), so two branches that each add a page change different lines and git's merge is
+what `gen` writes. The summary comes through unchanged; `gen` run twice changes nothing.
+
+## Section references
+
+A reference is a path ending in `.md`, then on the same line or the next a name in double quotes:
+
+- the path in backticks (`` `docs/a.md` "Name" ``), as a link's target (`[x](a.md) "Name"`), or bare
+  (`docs/a.md "Name"`; not after `name:`, which is another repo's form, left to a cross-repo check);
+- more names joined by `,` or `and` are each checked in the same file; `>` makes a parent
+  (`"Parent" > "Name"`: the second under the first);
+- inline code holding a `"` is no reference (a page that shows the form), nor anything in a fence;
+- the path resolves from the root, then from the quoting file's folder (a link: its folder first).
+
+A name stands for a heading when it is the heading as written (backticks count, spaces collapsed), or without a
+trailing ` (...)` group, or with the dates taken out of that group (`## The checks (`x`, 2026-01-02)` quoted as
+"The checks (`x`)"), or the heading's title before a subtitle (the heading goes on with `:`, ` (`, a dash or `,`:
+"Two links" for "Two links: the second"). A **bold lead** (`**Name**` opening a paragraph or a list item) is
+quoted like a heading, its parent the heading it sits under. A name that fits several headings passes. Why the
+subtitle, date and bold-lead rules: on a real repo of about 500 docs, the plain rule left 515 failures, these
+readings 258, and outside the records 14, which were real.

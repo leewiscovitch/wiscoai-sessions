@@ -10,11 +10,13 @@ start=rules/handover-start.md   # not imported: read only by a closing session t
 coord=rules/coordinator.md      # not imported: read by the coordinator session; counted apart
 chains=rules/chains.md          # not imported: read by a session that writes, approves or runs a chain, and by the
                                 # coordinator; counted apart
+docs=rules/docs.md              # imported (every session writes docs), the seventh imported file; counted apart so
+                                # the six stay at their limit
 fail=0
 miss() { echo "MISS: $*"; fail=1; }
 
 # 1. The files exist
-for f in "${rules[@]}" "$start" "$coord" "$chains" "${template[@]}" README.md LICENSE; do
+for f in "${rules[@]}" "$start" "$coord" "$chains" "$docs" "${template[@]}" README.md LICENSE; do
   [ -f "$f" ] || miss "$f does not exist"
 done
 [ ! -f template/.lanex/check ] || [ -x template/.lanex/check ] || miss "template/.lanex/check is not executable"
@@ -23,7 +25,7 @@ done
 #    text.
 words='Lee|wiscolabx|wisco[a-z0-9]+|tofu|[Aa]nsible|Proxmox|admin'
 texts='10\.42\.|192\.168\.'
-for f in "${rules[@]}" "$start" "$coord" "$chains" "${template[@]}" hooks/*; do
+for f in "${rules[@]}" "$start" "$coord" "$chains" "$docs" "${template[@]}" hooks/*; do
   [ -f "$f" ] || continue
   grep -nwE "$words" "$f" | sed "s|^|MISS: $f names something lab-specific: |" | grep . && fail=1
   grep -nE "$texts" "$f" | sed "s|^|MISS: $f names a lab address: |" | grep . && fail=1
@@ -31,7 +33,7 @@ done
 
 # 3. At most 1625 words, the six files together (1200 for the first five, raised by what lanes.md and the lanes'
 #    lines in the others added, then by the hand-over start's bullet). handover-start.md: at most 560, apart;
-#    coordinator.md: at most 860, apart (its two commands and the board's routine, 692 when written; the watch's
+#    docs.md: at most 200, apart; coordinator.md: at most 860, apart (its two commands and the board's routine, 692 when written; the watch's
 #    lines, the attach check, the reuse of an idle session and the state refresh on a re-sent task, about 850)
 present=()
 for f in "${rules[@]}"; do [ -f "$f" ] && present+=("$f"); done
@@ -52,6 +54,10 @@ fi
 if [ -f "$chains" ]; then
   h=$(wc -w < "$chains")
   [ "$h" -le 500 ] || miss "$chains holds $h words (at most 500)"
+fi
+if [ -f "$docs" ]; then
+  d=$(wc -w < "$docs")
+  [ "$d" -le 200 ] || miss "$docs holds $d words (at most 200)"
 fi
 
 # 4. Each rule is still in its file
@@ -77,6 +83,10 @@ check "$chains" 'clear path' 'Expect:' 'Judge:' 'Allowed:' 'never changes a chec
   'never run again by itself' 'OVER' \
   'jobx submit --chain' 'jobx queue --needs-owner' 'never inside a job' 'Jobs never merge' \
   'runs no file its task writes'
+# shellcheck disable=SC2016 # backticks are the text looked for, not a command
+check "$docs" 'carries the header' '`summary`' '`status`' '`checked`' '`covers`' '`hosts`' '`current`' '`record`' \
+  '`stale`' 'docsx map' 'docsx section' 'never whole' 'seen wrong' '`why` at once' '`path.md` "Heading"' \
+  'written where it is made' '(<owner>, <date>[, <how>]: "<the words>")' 'never retold' 'host=<place>'
 check rules/working.md 'Automate, and explain' 'comes with its commands' 'The CLI comes first' 'drift' \
   'secrets in plain text' 'Never let a command hang' 'Kill by name or pattern'
 check rules/lanes.md 'A lane is a stream of work' 'One writer per worktree' 'Claim before you touch' 'never taken' \

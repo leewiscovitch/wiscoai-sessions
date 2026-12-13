@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """docsx: a repo's docs read by their parts and checked: a doc's headings with their line ranges, one section,
 the headers as a table; the checks (headers, links, section references, the generated block) against a list of
-known failures that may only shrink; the generated "Where things are" block.
+known failures that may only shrink; the generated "Where things are" block; a header proposed for a doc that has
+none (the migration).
 
   docsx map <doc>                       one line per heading, indented by level: `<from>-<to>  <text>`
   docsx section <doc> "<Heading>"       that section's lines (its heading to the line before the next heading of
@@ -17,6 +18,10 @@ known failures that may only shrink; the generated "Where things are" block.
                                         checks that would run; --write-known: today's failures into the list
   docsx gen [--check]                   write the generated block of `[gen] file` between its markers; --check:
                                         exit 1 with a diff when it differs
+  docsx propose [--write] [--index <file> "<Heading>"] <doc>...
+                                        a header for each doc that has none, as a diff (`--- a/<path>`); --write:
+                                        written into the doc, one line `<path>: header written` each; --index:
+                                        the section whose list gives each doc's summary
   docsx --version                       a whole number (a repo's `needs` is compared with it)
 
 A <doc> is a path from the current folder; the repo's root is the nearest folder up with `.docsx.toml` or `.git`,
@@ -25,7 +30,8 @@ and paths are printed from there.
 Exit codes: 0 done; 1 a check failed, the generated block differs (`gen --check`), a file that cannot be read as
 a doc, or a malformed header (`head`); 2 usage, a `.docsx.toml` that cannot be read or asks for a newer docsx, the
 `[names] hosts` command failing, no `[gen] file` or no markers in it; 3 a file or a section that is not there (an
-ambiguous heading too: each is listed with its lines and its parent).
+ambiguous heading too: each is listed with its lines and its parent). `propose`: 1 when a doc cannot be read (the
+others are still done); 3 a doc, the index file or its heading not there (nothing is done).
 
 What it carries and why:
 - The header is YAML frontmatter, but read by a parser of its own for the subset the header uses (plain and
@@ -78,6 +84,25 @@ What it carries and why:
   summary, `(record since <date>) ` before a record's; and each `[gen] extra` line (`{ path, line }`, the line as
   written) sorted in by its `path`. Sorted by the bytes of the path, so two branches that each add a page change
   different lines and git's merge is what `gen` writes. The summary comes through unchanged.
+- `check --full` (the nightly's) also fails a `checked` still marked `# proposed`: the nightly counts the pages
+  nobody has held against their systems yet, and a merge never waits for them. A known line of that kind is left
+  alone without `--full`.
+- `propose` writes a header only where there is none (a header, even a malformed one, a record by its folder and a
+  `no_header` doc are left, each said on stderr), so it can be run over every doc. `summary`: the doc's line in the
+  `--index` section (the first list item that opens with its path; the text after it to the end
+  of the item, a leading `(...)` group before a `:` dropped, cut at its first clause: `: `, `; `, `. ` or a dash
+  outside brackets and code), else the first sentence of the first paragraph under the title (headings, fences,
+  tables, comments and quotes skipped), else the title; links to their words, `**` dropped, the first letter upper
+  case, cut at a word to `summary_max`. `status: record` when one of the first ten lines holds "the record",
+  "removed" or "kept as the record" (case ignored) in a notice, a quote line (`>`) or a bold span: the same words
+  in plain prose ("nothing of it is removed") are no notice; `since` a date in that line, else the doc's last
+  commit's (author date), else today. Otherwise `current`: `checked` the date of the doc's last commit that
+  touched at most 20 files (a mass edit says nothing of the page), else today, always with `# proposed`; `covers`
+  the paths the page names (anywhere outside the header, fences too) that git has and that are no doc, from the
+  root or the doc's folder, the five most named (ties by bytes), folders with `/`, `[]` when none; `hosts` the
+  `[names]` names in the first ten lines, in their order, left out when none. A value YAML would read otherwise is
+  double-quoted. It is a proposal: a session reviews each (the summary is what a session would look for, the
+  status is right, `covers` names the code and not every path).
 - The files of a git repo are git's (tracked and untracked, not ignored), so a build folder or a venv is never
   read; elsewhere the folder is walked. Docs are sorted by the bytes of their path (no locale).
 """
@@ -93,7 +118,7 @@ import subprocess
 import sys
 import tomllib
 
-VERSION = 2
+VERSION = 3
 
 FIELDS = ("summary", "status", "checked", "covers", "hosts", "since", "why")
 LIST_FIELDS = ("covers", "hosts")
@@ -167,6 +192,7 @@ class Config:
     facts: list = dataclasses.field(default_factory=list)
     commands: dict = dataclasses.field(default_factory=dict)
     site: dict = dataclasses.field(default_factory=dict)
+    full: bool = False  # set by `check --full`, never by the file
 
 
 # ---- the header ----------------------------------------------------------------------------------------------
@@ -580,6 +606,9 @@ NEEDED = {"current": (("checked", "a current page needs it"),
           "record": (("since", "a record needs it"),),
           "stale": (("why", "a stale page needs it"),)}
 KNOWN = ".docsx-known"
+PROPOSED_WHAT = ("checked: still as proposed (`# proposed`): hold the page against what it describes, then drop "
+                 "the comment")
+PROPOSED_RE = re.compile(r"checked:.*\s#\s*proposed\s*$")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -666,6 +695,10 @@ def check_header(config, docs_):
             for field, why in NEEDED[status]:
                 if field not in h:
                     fail(f"no {field} ({why})")
+        if config.full and "checked" in h:
+            _, _, end = parse_header(d.lines)
+            if any(PROPOSED_RE.match(ln) for ln in d.lines[1:end - 1]):
+                fail(PROPOSED_WHAT)
         for field in DATE_FIELDS:
             if field in h and h[field] > today:
                 fail(f"{field}: {h[field]} lies in the future")
@@ -1016,6 +1049,7 @@ def cmd_check(root, args):
         for c in run_:
             print(f"{c:<8} {CHECK_INFO.get(c, '')}")
         return 0
+    config.full = args.full
     errors = []
     docs_ = docs(config, errors=errors)
     found = set()
@@ -1026,7 +1060,7 @@ def cmd_check(root, args):
     for c in run_:
         found.update(f.line for f in CHECKS[c](config, docs_))
     known = read_known(root)
-    mine = {k for k in known if k.split(" ", 1)[0] in run_}
+    mine = {k for k in known if k.split(" ", 1)[0] in run_ and (args.full or not k.endswith(": " + PROPOSED_WHAT))}
     if args.write_known:
         lines = sorted((known - mine) | found, key=_bytes)
         (pathlib.Path(root) / KNOWN).write_text("".join(ln + "\n" for ln in lines), encoding="utf-8")
@@ -1066,6 +1100,276 @@ def cmd_gen(root, args):
     new = lines[:start] + block + lines[end:]
     (config.root / gfile).write_text("\n".join(new), encoding="utf-8")
     return 0
+
+
+# ---- propose: a header for a doc that has none (the migration) ------------------------------------------------
+
+RECORD_WORDS = re.compile(r"the record|\bremoved\b|kept as the record", re.I)
+PATH_TOKEN = re.compile(r"(?<![\w./~:@-])(?:[\w.-]+/)+[\w.-]*|(?<![\w./~:@-])[\w-]+\.[A-Za-z0-9]+(?![\w/])")
+YAML_FIRST = set("'\"`[]{}*&!|>%@#,?-:")
+CLAUSE_END = (": ", "; ", ". ", " — ", " – ")
+LINK_TEXT = re.compile(r"!?\[([^\]\n]*)\]\([^)\n]*\)")
+
+
+def yaml_scalar(s):
+    """The value as a YAML scalar: plain when YAML reads it back as written, else double-quoted (`"` and `\\`
+    escaped). A plain value may not start with an indicator, hold `: ` or ` #`, or end with `:`."""
+    plain = (s and s == s.strip() and s[0] not in YAML_FIRST and ": " not in s and " #" not in s
+             and not s.endswith(":") and "\\" not in s and '"' not in s)
+    if plain:
+        return s
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _outside(text, ends):
+    """The index of the first of `ends` outside parentheses and code spans, or None."""
+    depth = 0
+    tick = False
+    for i, c in enumerate(text):
+        if c == "`":
+            tick = not tick
+        elif tick:
+            continue
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and any(text.startswith(e, i) for e in ends):
+            return i
+    return None
+
+
+def _tidy(text, limit):
+    """A summary from text: links to their words, `**` dropped, spaces collapsed, a trailing `.` dropped, the first
+    letter upper case, cut at a word to at most `limit` characters."""
+    text = _norm(LINK_TEXT.sub(r"\1", text).replace("**", ""))
+    text = text.rstrip(" .")
+    if text[:1].islower():
+        text = text[0].upper() + text[1:]
+    if len(text) > limit:
+        cut = text.rfind(" ", 0, limit + 1)
+        text = text[:cut if cut > 0 else limit].rstrip(" ,;:—–-")
+    return text
+
+
+def _from_index(config, index, path):
+    """The doc's line in the index section (the text after the path's first mention, to the end of its list item
+    or paragraph), cut at its first clause; None when no list item of the section opens with the path (a page
+    named only inside another item's text would get that item's words)."""
+    idoc, heading = index
+    lines = idoc.lines[heading.line_from:heading.line_to]
+    names = {path}
+    rel = os.path.relpath(config.root / path, (config.root / idoc.path).parent)
+    names.add(pathlib.Path(rel).as_posix())
+    pat = re.compile(r"(?<![\w./-])(?:" + "|".join(re.escape(n) for n in sorted(names)) + r")(?![\w/-])")
+    item_start = re.compile(r"\s*(?:[-*+]|\d+[.)])\s|\s*#")
+    opens = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+(?:\*\*)?(?:`|\[|\[[^\]]*\]\(<?)?$")
+    hits = [(i, m) for i, ln in enumerate(lines) for m in [pat.search(ln)] if m and opens.match(ln[:m.start()])]
+    for i, m in hits[:1]:
+        ln = lines[i]
+        rest = [ln[m.end():]]
+        for nxt in lines[i + 1:]:
+            if not nxt.strip() or item_start.match(nxt):
+                break
+            rest.append(nxt.strip())
+        text = " ".join(rest)
+        text = re.sub(r"^[`>)\]]*", "", text)
+        if text.lstrip().startswith("("):
+            depth = 0
+            t = text.lstrip()
+            for j, c in enumerate(t):
+                depth += (c == "(") - (c == ")")
+                if depth == 0:
+                    if t[j + 1:].lstrip().startswith(":"):
+                        text = t[j + 1:]
+                    break
+        text = text.lstrip(" :,;—–-")
+        cut = _outside(text, CLAUSE_END)
+        if cut is not None:
+            text = text[:cut]
+        text = _tidy(text, config.summary_max)
+        return text or None
+    return None
+
+
+def _first_sentence(config, doc):
+    """The first sentence of the first paragraph under the title (the first `#` heading; with none, from the top),
+    skipping headings, fences, tables, HTML comments and quotes."""
+    start = 0
+    for h in doc.headings:
+        if h.level == 1:
+            start = h.line_from
+            break
+    else:
+        _, _, start = parse_header(doc.lines)
+    para = []
+    for i in range(start, len(doc.lines)):
+        ln = doc.lines[i]
+        skip = (doc.in_fence(i + 1) or HEADING_RE.fullmatch(ln) and ln.lstrip().startswith("#")
+                or ln.lstrip().startswith(("|", "<!--", ">")))
+        if not ln.strip() or skip:
+            if para:
+                break
+            continue
+        para.append(ln.strip())
+    text = " ".join(para)
+    cut = _outside(text, (". ",))
+    if cut is not None:
+        text = text[:cut]
+    return _tidy(text, config.summary_max) or None
+
+
+def _git_dates(config, path):
+    """(the author date of the doc's last commit, that of its last commit touching at most 20 files): each None
+    outside git or for a file git does not have."""
+    if not (config.root / ".git").exists():
+        return None, None
+    try:
+        p = subprocess.run(["git", "log", "--no-merges", "--full-diff", "--name-only", "--format=@%as", "--", path],
+                           cwd=config.root, capture_output=True, text=True)
+    except OSError:
+        return None, None
+    if p.returncode != 0:
+        return None, None
+    commits = []
+    for ln in p.stdout.splitlines():
+        if ln.startswith("@"):
+            commits.append([ln[1:], 0])
+        elif ln.strip() and commits:
+            commits[-1][1] += 1
+    last = commits[0][0] if commits else None
+    small = next((c[0] for c in commits if c[1] <= 20), None)
+    return last, small
+
+
+def _covers(config, doc):
+    """The paths the page names that exist and are no doc: the five most-named (then by bytes), folders with `/`."""
+    root = config.root
+    if not hasattr(config, "_tree"):  # once per run: the repo's files, their folders and its docs
+        config._docset = set(doc_paths(config))
+        files = set(_files(root))
+        config._tree = files | {str(pathlib.PurePosixPath(f).parents[i]) for f in files
+                                for i in range(len(pathlib.PurePosixPath(f).parents) - 1)}
+    count = {}
+    _, _, start = parse_header(doc.lines)
+    for ln in doc.lines[start:]:
+        for m in PATH_TOKEN.finditer(ln):
+            tok = m.group(0).rstrip(".,;:")
+            if tok.startswith("./"):
+                tok = tok[2:]
+            for base in (root, (root / doc.path).parent):
+                p = pathlib.Path(os.path.normpath(base / tok))
+                if not _inside(root, p) or not p.exists() or p.is_symlink():
+                    continue
+                rel = p.relative_to(root).as_posix()
+                if rel == "." or rel in config._docset or rel == doc.path or rel not in config._tree:
+                    break
+                rel += "/" if p.is_dir() else ""
+                count[rel] = count.get(rel, 0) + 1
+                break
+    ranked = sorted(count, key=lambda r: (-count[r], _bytes(r)))
+    return ranked[:5]
+
+
+def _hosts(config, doc):
+    known = names(config)
+    if not known:
+        return []
+    head = "\n".join(doc.lines[:10])
+    found = []
+    for n in known:
+        m = re.search(r"(?<![\w-])" + re.escape(n) + r"(?![\w-])", head)
+        if m:
+            found.append((m.start(), n))
+    return [n for _, n in sorted(found)]
+
+
+def _notice(line):
+    """True when the line is the page's notice that it is a record: one of the words in a quote line (`>`) or in a
+    bold span. The words in plain prose ("nothing of it is removed", "the files are the record") are no notice."""
+    if line.lstrip().startswith(">") and RECORD_WORDS.search(line):
+        return True
+    return any(RECORD_WORDS.search(b) for b in re.findall(r"\*\*(.+?)\*\*", line))
+
+
+def propose(config, doc, index=None):
+    """The header proposed for a doc that has none, as its lines (`---` to `---`)."""
+    summary = (_from_index(config, index, doc.path) if index else None) or _first_sentence(config, doc)
+    if not summary:
+        summary = _tidy(doc.headings[0].text if doc.headings else pathlib.Path(doc.path).stem, config.summary_max)
+    last, small = _git_dates(config, doc.path)
+    today = datetime.date.today().isoformat()
+    out = ["---", f"summary: {yaml_scalar(summary)}"]
+    record = next((ln for ln in doc.lines[:10] if _notice(ln)), None)
+    if record is not None:
+        m = DATE_RE.search(record)
+        out += ["status: record", f"since: {m.group(0) if m else last or today}"]
+    else:
+        out += ["status: current", f"checked: {small or today} # proposed"]
+        covers = _covers(config, doc)
+        out += ["covers:", *[f"  - {yaml_scalar(c)}" for c in covers]] if covers else ["covers: []"]
+        hosts = _hosts(config, doc)
+        if hosts:
+            out.append(f"hosts: [{', '.join(yaml_scalar(h) for h in hosts)}]")
+    out.append("---")
+    return out
+
+
+def _find_heading(doc, want):
+    """The heading `want` names (`Heading` or `"Parent" > "Heading"`); MissingError when none or several."""
+    want = want.strip()
+    m = re.fullmatch(r'"(.*)"\s*>\s*"(.*)"', want)
+    if m:
+        parent, name = m.group(1), m.group(2)
+    else:
+        parent, name = None, (want[1:-1] if len(want) > 1 and want[0] == want[-1] == '"' else want)
+    found = [h for h in doc.headings
+             if h.text == name and (parent is None or (h.parent is not None and h.parent.text == parent))]
+    if not found:
+        raise MissingError(f"{doc.path}: no heading {want}")
+    if len(found) > 1:
+        raise MissingError(f"{doc.path}: {len(found)} headings {want} (lines "
+                           f"{', '.join(str(h.line_from) for h in found)}); name one as '\"Parent\" > \"Heading\"'")
+    return found[0]
+
+
+def cmd_propose(root, args):
+    config = load_config(root)
+    index = None
+    if args.index:
+        idoc = load_doc(root, _rel(root, args.index[0]))
+        index = (idoc, _find_heading(idoc, args.index[1]))
+    rels = [_rel(root, a) for a in args.docs]
+    for rel in rels:
+        if not (root / rel).exists():
+            raise MissingError(f"{rel}: no such file")
+    rc = 0
+    for rel in rels:
+        try:
+            d = load_doc(root, rel)
+        except DocError as e:
+            _say(str(e))
+            rc = 1
+            continue
+        d.config = config
+        if d.header is not None or d.header_error:
+            _say(f"{rel}: has a header, left as it is" + (f" (malformed: {d.header_error})" if d.header_error else ""))
+            continue
+        k = kind(d)
+        if k == "record":
+            _say(f"{rel}: a record by its folder: no header, left as it is")
+            continue
+        if k == "no_header":
+            _say(f"{rel}: needs no header (no_header), left as it is")
+            continue
+        new = propose(config, d, index) + [""] + d.lines
+        if args.write:
+            (root / rel).write_text("\n".join(new) + "\n", encoding="utf-8")
+            print(f"{rel}: header written")
+        else:
+            sys.stdout.writelines(difflib.unified_diff([ln + "\n" for ln in d.lines], [ln + "\n" for ln in new],
+                                                       f"a/{rel}", f"b/{rel}", n=1))
+    return rc
 
 
 # ---- the commands --------------------------------------------------------------------------------------------
@@ -1179,6 +1483,10 @@ def main(argv=None):
     p.add_argument("--write-known", action="store_true", help="write today's failures into .docsx-known")
     p = sub.add_parser("gen", help="write the generated block")
     p.add_argument("--check", action="store_true", help="exit 1 with a diff when the block differs")
+    p = sub.add_parser("propose", help="a header proposed for each doc that has none")
+    p.add_argument("--write", action="store_true", help="write it into the doc instead of printing the diff")
+    p.add_argument("--index", nargs=2, metavar=("FILE", "HEADING"), help="the section whose lines give summaries")
+    p.add_argument("docs", nargs="+")
     args = ap.parse_args(argv)
     if args.cmd is None:
         ap.print_usage(sys.stderr)
@@ -1187,7 +1495,7 @@ def main(argv=None):
         root = find_root(pathlib.Path.cwd())
         load_config(root)  # a repo that needs a newer docsx is refused by every command
         return {"map": cmd_map, "section": cmd_section, "head": cmd_head, "check": cmd_check,
-                "gen": cmd_gen}[args.cmd](root, args)
+                "gen": cmd_gen, "propose": cmd_propose}[args.cmd](root, args)
     except (ConfigError, UsageError) as e:
         _say(str(e))
         return 2

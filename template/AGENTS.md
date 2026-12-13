@@ -14,6 +14,9 @@ two differ. The owner they speak of is <name>.
 - `./test`: every check, exit 0 when all pass; run before every commit
 - `.lanex/check`: what `lanex merge` runs in a lane's worktree before the lane reaches `main` (here: `./test`)
 - <the code, the docs, the plans: one line each>
+- <if the docs carry the header: `.docsx.toml` (the repo's settings for `docsx`), `.docsx-known` (the known
+  failures, a list that only shrinks); a doc that describes what runs carries the header (`rules/docs.md`);
+  `docsx check` runs in `./test`>
 
 ## Lanes
 
