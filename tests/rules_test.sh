@@ -75,7 +75,8 @@ check rules/models.md 'A model per task' 'Model: sonnet|opus|fable' 'Needs:' 'On
   'chains.md'
 check "$chains" 'clear path' 'Expect:' 'Judge:' 'Allowed:' 'never changes a check' 'approve / edit / cancel' \
   'never run again by itself' 'OVER' \
-  'jobx submit --chain' 'jobx queue --needs-owner' 'never inside a job' 'Jobs never merge'
+  'jobx submit --chain' 'jobx queue --needs-owner' 'never inside a job' 'Jobs never merge' \
+  'runs no file its task writes'
 check rules/working.md 'Automate, and explain' 'comes with its commands' 'The CLI comes first' 'drift' \
   'secrets in plain text' 'Never let a command hang' 'Kill by name or pattern'
 check rules/lanes.md 'A lane is a stream of work' 'One writer per worktree' 'Claim before you touch' 'never taken' \

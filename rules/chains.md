@@ -1,13 +1,14 @@
 # Chains
 
-Tasks of a plan the owner approved to run in a row. Not imported: read for a chain, and by the coordinator.
+Tasks of a plan the owner approved to run in a row. Not imported.
 
 - **For a clear path only.** Design, a puzzling failure, the owner's eyes: a hand-over.
 - **A chain's task** has a `Limit:` and at least one check, each on its own line:
   `Start:` (before it begins), `Expect:` (at its end), `Judge:` (as `Expect:`, with an outer bound inside
   which the session may accept a value, with reason), `Allowed:` (an irreversible command, word for word),
   `Ask:` (the chain holds for the owner), `Not before:`. A check is a command in backticks and a test
-  (`exit 0`, `= text`, `in 90G..120G`, `~ regex`); it only reads.
+  (`exit 0`, `= text`, `in 90G..120G`, `~ regex`); it only reads, and runs no file its task writes (that
+  moves the fingerprint: a stop).
 - **The chain's line** before its first task: `Chain: <name> · Tasks 2-4 · Cap: 15`.
 - **Approval.** The plan on `main`, the lane open: `lanex-chain show <plan>`'s summary goes to the owner
   whole, as approve / edit / cancel; his yes: `lanex-chain approve <plan> --words "<his words>"`
@@ -33,9 +34,8 @@ Tasks of a plan the owner approved to run in a row. Not imported: read for a cha
 
 ## The coordinator
 
-Shows the summary in its own session, relays the approval quoted, starts the chain's session on its tasks'
-model. A stopped chain is a waiting lane. `OVER <lane>`: a task is past its limit; look, then one message or
-the owner.
+Shows the summary, relays the approval quoted, starts the chain's session on its model. A stopped chain is
+a waiting lane. `OVER <lane>`: a task is past its limit; look, then one message or the owner.
 
 **With a job runner** (`jobx`): work that fits a job is submitted, no session: `jobx submit --chain <plan>`,
 or `<plan> <task>`. Jobs never merge: `lanex merge` after. `jobx queue --needs-owner` beside the board, put
