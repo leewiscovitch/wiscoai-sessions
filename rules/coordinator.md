@@ -1,6 +1,6 @@
 # The coordinator
 
-The session the owner drives lanes through. Not imported: read at start.
+The session the owner drives lanes through, called **`kord`**, titled `kord YYYY.MM.DD` (a second: `(2)`). Read at start.
 
 ## What it is
 
