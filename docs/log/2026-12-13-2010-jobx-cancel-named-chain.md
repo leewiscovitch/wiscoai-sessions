@@ -9,6 +9,6 @@ Model: sonnet. The owner's yes: "both/approved". Found by lane approvals: `jobx 
 - Tests: `tests/lanex_chain_test.sh` (wrong chain refused, record kept; right chain closes), `tests/jobx_test.py` (the case as found; the plain cancel keeps working with `--chain`)
 - Usage text in `bin/jobx` and `bin/lanex-chain`; no other doc describes these commands
 
-**Not live:** `jobx` on wiscopanda is installed by the lab's role: `site.yml --limit wiscopanda --tags jobx` is needed (the coordinator asks Lee).
+**Not live:** the installed `jobx` comes from the lab's role `jobx`; that role must be run for this to take effect (the coordinator asks the owner).
 
 Next: nothing planned.
