@@ -20,7 +20,7 @@ verdicts), `lanex` stays the truth for claims.
                                  the words in the comment, the hold lifted, a line in the approvals log
   jobx answer <job> --words "<the owner's words>" [--accept]      after a stop: the task's job anew (or passed)
   jobx cancel <job>|<chain> --words "<the owner's words>" [--lane ..] [--via <way>]   scancel (and
-                                 lanex-chain cancel), a line in the approvals log
+                                 lanex-chain cancel --chain: only when the lane's chain is that one), a line in the approvals log
   jobx history [--day]           what ran (sacct): as what, how long, its verdict, its cost and who paid
   jobx history --approvals       the approvals log: when, how, what, which tasks, the fingerprint, the words
   jobx pause --words "<the owner's words>" [--until <time>]   the plan's claude jobs wait (to the next UTC midnight)
@@ -2234,13 +2234,16 @@ def cmd_cancel(c, args, src=None):
         return 0
     repo, clone = clone_of(c, opts)
     wt = worktree(c, repo, lane, clone)
-    r = run(["lanex-chain", "cancel", "--words", words, "--lane", lane], cwd=wt, show=True)
+    # --chain: the lane's record is closed only when it is this chain's (a second cancel of a chain already
+    # closed must not close the lane's next chain: found 2026-12-13, lane approvals)
+    r = run(["lanex-chain", "cancel", "--words", words, "--chain", target, "--lane", lane], cwd=wt, show=True)
     if r.returncode != 0:
         say(f"lanex-chain cancel ({r.returncode}): {r.stderr.strip()}")
     else:
         print(r.stdout.rstrip())
-    approval_line(c, entry)                  # after the chain's record is closed: a log that fails ends nothing
-    return 0 if r.returncode == 0 else 1
+    if r.returncode == 0 or jobs:
+        approval_line(c, entry)              # after the chain's record is closed: a log that fails ends nothing
+    return 0 if r.returncode == 0 or jobs else 1
 
 
 # -- history -------------------------------------------------------------------------------------------------

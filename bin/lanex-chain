@@ -23,8 +23,11 @@
 #                                        the owner's answer to a stop or an Ask:: the segment may `end` (or
 #                                        `begin`) again, its limit counting anew; --accept passes it as his (after a
 #                                        Start: miss: the Start: checks are taken as given). Exit 1: nothing stopped
-#   lanex-chain cancel --words "<the owner's words>"
-#                                        ends the chain; the record moves to chains/closed/, the lane is set stopped
+#   lanex-chain cancel --words "<the owner's words>" [--chain <name>]
+#                                        ends the chain; the record moves to chains/closed/, the lane is set stopped.
+#                                        With --chain: only when the lane's chain is that one, else exit 1 and
+#                                        nothing is closed (jobx always passes it: a second cancel of a chain
+#                                        already gone must not close the lane's next one)
 #   lanex-chain status [--markdown]      where the chain stands (a second line `approved through Task <n> of
 #                                        <last>` when the approval does not reach the end), then the history
 # `approve` on a running chain only moves `through` forward (the same fingerprint; nothing else of the record
@@ -494,7 +497,7 @@ LANEX_HOME=${LANEX_HOME:-$HOME/.local/state/lanex}
 CHAINS_DIR=$LANEX_HOME/chains
 declare -A REC
 LANE='' WORKTREE=''
-OPT_LANE='' OPT_WORDS='' OPT_MARKDOWN=0 OPT_ACCEPT=0 OPT_THROUGH=''
+OPT_LANE='' OPT_CHAIN='' OPT_WORDS='' OPT_MARKDOWN=0 OPT_ACCEPT=0 OPT_THROUGH=''
 POS=()
 JUDGED_NAMES=()
 declare -A JUDGED
@@ -516,6 +519,7 @@ parse_args() {
   while [ $# -gt 0 ]; do
     case $1 in
       --lane) [ $# -ge 2 ] || die 2 "--lane needs a lane"; OPT_LANE=$2; shift 2 ;;
+      --chain) [ $# -ge 2 ] || die 2 "--chain needs a chain name"; OPT_CHAIN=$2; shift 2 ;;
       --words) [ $# -ge 2 ] || die 2 "--words needs the owner's words"; OPT_WORDS=$2; shift 2 ;;
       --through)
         [ $# -ge 2 ] && [[ $2 =~ ^[0-9]+$ ]] || die 2 "--through needs a task number"
@@ -1115,6 +1119,9 @@ cmd_cancel() {
   find_lane
   rec_exists || die 1 "no chain in lane $LANE"
   rec_load
+  if [ -n "$OPT_CHAIN" ] && [ "${REC[chain]}" != "$OPT_CHAIN" ]; then
+    die 1 "the lane's chain is ${REC[chain]}, not $OPT_CHAIN: nothing cancelled"
+  fi
   REC[state]=cancelled
   rec_save
   hist - cancel "" "" "$OPT_WORDS"

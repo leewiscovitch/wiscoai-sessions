@@ -597,6 +597,14 @@ c cancel --words "we do the rest by hand"
 [ -e "$LANEX_HOME/chains/closed/2026-12-10-chains-archive" ] && [ ! -e "$rec_file" ] || miss "cancel: files"
 [ "$(lastcall)" = 'state|chains|stopped|chain archive cancelled' ] || miss "cancel lane call: '$(lastcall)'"
 
+# cancel --chain: only the named chain (found 2026-12-13: a second `jobx cancel A` closed the lane's chain B)
+approved
+c cancel --words "wrong one" --chain not-this-chain
+[ "$rc" = 1 ] || miss "cancel --chain of another chain: exit $rc, wanted 1"
+[ -e "$rec_file" ] || miss "cancel --chain of another chain: the record was closed"
+c cancel --words "the right one" --chain archive
+[ "$rc" = 0 ] && [ ! -e "$rec_file" ] || miss "cancel --chain of the lane's chain: exit $rc ($err)"
+
 # ---------------------------------------------------------------------------------------------------------
 # chains Task 6: the reviewer's findings, each pinned
 # a check line that is not at the line's start, or bulleted, is refused, never dropped; a named Start: is a check

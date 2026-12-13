@@ -1472,7 +1472,7 @@ class Jobx(unittest.TestCase):
         self.rule("sudo", "tee", "", 1, err="Permission denied")
         r = self.jobx("cancel", "demo", "--words", "drop it")
         self.assertEqual(r.returncode, 3, r.stderr)
-        self.assertIn(["cancel", "--words", "drop it", "--lane", LANE], self.calls("lanex-chain"))
+        self.assertIn(["cancel", "--words", "drop it", "--chain", "demo", "--lane", LANE], self.calls("lanex-chain"))
 
     def test_via_with_a_newline_refused(self):
         self.chain_held(1001, 1002, 1003, 1004)
@@ -1594,7 +1594,19 @@ class Jobx(unittest.TestCase):
         r = self.jobx("cancel", "demo", "--words", "drop it")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sorted(c[0] for c in self.calls("scancel")), ["1002", "1003", "1004"])
-        self.assertIn(["cancel", "--words", "drop it", "--lane", LANE], self.calls("lanex-chain"))
+        self.assertIn(["cancel", "--words", "drop it", "--chain", "demo", "--lane", LANE], self.calls("lanex-chain"))
+
+    def test_cancel_of_a_chain_the_lane_no_longer_holds_cancels_nothing(self):
+        # found 2026-12-13: `jobx cancel proof` a second time closed the lane's running `proof-broken`
+        self.chain_submitted()
+        self.rule("squeue", "%i|%j", "")                       # nothing of the chain is queued any more
+        self.rule("lanex-chain", "cancel", "", 1, err="lanex-chain: the lane's chain is other, not demo: nothing cancelled")
+        r = self.jobx("cancel", "demo", "--words", "again")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(self.calls("scancel"), [])
+        self.assertIn("the lane's chain is other", r.stdout + r.stderr)
+        self.assertEqual(self.log_lines(), [])                 # nothing was cancelled: no approvals line
+        self.assertIn(["cancel", "--words", "again", "--chain", "demo", "--lane", LANE], self.calls("lanex-chain"))
 
     # -- history ---------------------------------------------------------------------------------------------
     def test_history(self):
