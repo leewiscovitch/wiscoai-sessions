@@ -120,7 +120,7 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   input, at most 16 KiB, of known keys only, each value of its own form (a chain's or lane's name, a 16-hex id, a
   size `all|next|through <n>`, a job's number, an address; `words` one line of at most 300 characters, text that
   reaches no shell); anything else is exit 2. Verbs: `list` (the chains in the queue with their tasks' lines and
-  jobs, the sizes an approval may have now and each one's words, the jobs of no chain, the approvals log's last
+  jobs, and a chain stopped in lanex-chain with no job left in the queue, with its cancel line; the sizes an approval may have now and each one's words, the jobs of no chain, the approvals log's last
   lines), `show {job}` (`jobx show`'s text), `approve {chain, lane, id, size, words} | {job, id, words}`, `cancel
   {chain, lane, id, words} | {job, id, words}`, and `token`. Every verb but `token` needs `from`, the client's
   address, one of `gate_clients`: the gate refuses whatever the page says otherwise. `approve` and `cancel` act
@@ -2635,6 +2635,7 @@ def gate_board(c):
             entry.update(actions=[], id=None, sizes=[], why=entry["why"] + "; another submission of the chain is "
                          f"held too (jobs {', '.join(str(j['job']) for j in others)}): cancel one from a shell")
         chains.append(entry)
+    chains += stopped_unqueued(c, {k for k in order})
     jobs = []
     for row, idx, spec in singles:
         rec = job_record(c, idx, spec, row, {})
@@ -2653,6 +2654,55 @@ def gate_board(c):
         except ValueError:
             continue
     return {"chains": chains, "jobs": jobs, "approvals": approvals, "at": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def stopped_unqueued(c, shown):
+    """The chains stopped in lanex-chain with no job left in the queue (their lanes from the index, one status
+    each): the board shows them under Stopped with the cancel line, which closes the record. Found 2026-12-13
+    (lane approvals): the chain `proof` stopped, nothing queued, nothing on the page, so nothing to cancel."""
+    lanes = {}
+    for p in (pathlib.Path(c["state_dir"]) / "jobs").glob("*.json"):
+        try:
+            d = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if d.get("lane") and d.get("chain"):
+            lanes.setdefault(d["lane"], d.get("repo"))
+    out = []
+    for lane in sorted(lanes):
+        st = run(["lanex-chain", "status", "--lane", lane], timeout=60)
+        lines = st.stdout.splitlines()
+        m = re.match(r"^chain (\S+) \((.*)\): stopped$", lines[0]) if st.returncode == 0 and lines else None
+        if not m or (lane, m.group(1)) in shown:
+            continue
+        name = m.group(1)
+        hist = [x for x in lines[lines.index("") + 1:] if x.strip()] if "" in lines else []
+        jobs = chain_jobs(c, lane, name)
+        if jobs and jobs[-1].get("submission"):                  # the last submission's jobs only
+            jobs = [j for j in jobs if j.get("submission") == jobs[-1]["submission"]]
+        spec0 = spec_of(c, jobs[-1]) if jobs else {}
+        repo = lanes[lane] or spec0.get("repo") or c["default_repo"]
+        acct = acct_rows([j["job"] for j in jobs]) if jobs else {}
+        tasks = {}
+        for j in jobs:
+            spec = spec_of(c, j)
+            n = str(spec.get("task"))
+            if n not in tasks:
+                head, tl = task_lines(spec.get("text"))
+                tasks[n] = {"n": n, "title": spec.get("title", ""), "model": head.get("Model", "").split(" ")[0],
+                            "needs": head.get("Needs", ""), "limit": head.get("Limit", spec.get("limit", "")),
+                            "credit": head.get("Credit"), "lines": tl, "jobs": []}
+            tasks[n]["jobs"].append(job_record(c, j, spec, None, acct))
+        out.append({"lane": lane, "chain": name, "plan": m.group(2), "repo": repo,
+                    "print": (spec0.get("print") or "")[:12],
+                    "tasks": sorted(tasks.values(), key=lambda t: int(t["n"]) if t["n"].isdigit() else 0),
+                    "actions": [], "id": None,
+                    "submitted": min((j.get("submitted") for j in jobs if j.get("submitted")), default=None),
+                    "state": "stopped",
+                    "why": "stopped, no job left in the queue" + (f": {hist[-1].strip()}" if hist else ""),
+                    "answer": "jobx history --day",
+                    "cancel": f"jobx cancel {name} --lane {lane} --words \"...\""})
+    return out
 
 
 def gate_sizes(name, tlist, held_tasks, held_jobs):

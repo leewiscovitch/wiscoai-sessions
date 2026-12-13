@@ -2652,6 +2652,27 @@ class Jobx(unittest.TestCase):
         self.assertEqual((ch["state"], ch["actions"], ch.get("id")), ("stopped", [], None))
         self.assertIn("jobx answer", ch["answer"])
 
+    def test_gate_list_a_stopped_chain_with_no_job_left(self):
+        # lane approvals, 2026-12-13: `proof` stopped in lanex-chain, its jobs gone from the queue: the page showed
+        # nothing to cancel. Listed under Stopped with its cancel line (no button: the page's power is unchanged)
+        self.gate_conf()
+        self.chain_submitted()
+        self.rules["lanex-chain"] = []
+        self.rule("lanex-chain", "status", "chain demo (docs/plan.md): stopped\nTask 1: pass\nTask 2: begun\n"
+                  "Task 3: open\n\n2026-12-13T19:50:00Z  2  stop  -  -  the plan was wider than its shape\n")
+        self.sq()
+        ch = self.the_chain()
+        self.assertEqual((ch["lane"], ch["state"], ch["actions"], ch["id"]), (LANE, "stopped", [], None))
+        self.assertIn(f"jobx cancel demo --lane {LANE}", ch["cancel"])
+        self.assertIn("wider than its shape", ch["why"])
+        self.assertEqual(ch["print"], "0123456789ab")
+        self.assertEqual([x["n"] for x in ch["tasks"]], ["1", "2", "3"])        # the page's dots link the jobs
+        self.assertEqual([j["job"] for j in ch["tasks"][2]["jobs"]], [1003, 1004])
+        # approved or running with nothing queued (done): not on the board
+        self.rules["lanex-chain"] = []
+        self.rule("lanex-chain", "status", "chain demo (docs/plan.md): approved\nTask 1: pass\n")
+        self.assertEqual(self.listed()["chains"], [])
+
     def test_gate_approve_all(self):
         self.gate_held()
         cid = self.the_chain()["id"]
