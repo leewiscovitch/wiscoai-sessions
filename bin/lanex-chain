@@ -5,9 +5,10 @@
 #
 # Usage:
 #   lanex-chain show <plan> [<chain>]    print the summary and the fingerprint; name what is wrong with the chain
-#   lanex-chain approve <plan> [<chain>] --words "<the owner's words>"
-#                                        record the owner's approval (exit 1: the lane has another chain, or
-#                                        the chain is begun or not freshly approved; 2 without --words)
+#   lanex-chain approve <plan> [<chain>] --words "<the owner's words>" [--through <n>]
+#                                        record the owner's approval, through Task <n> (default: the last task;
+#                                        exit 1: the lane has another chain, or the chain changed while it runs,
+#                                        or <n> is behind what is approved; 2 without --words or <n> not a task)
 #   lanex-chain begin <n>                the segment before passed, the fingerprint holds, every Start: check
 #                                        holds: record the begin, set the lane running (exit 1 refused or a miss)
 #   lanex-chain end <n>                  the fingerprint, the limit, every Expect:/Judge: check: record the
@@ -24,8 +25,11 @@
 #                                        Start: miss: the Start: checks are taken as given). Exit 1: nothing stopped
 #   lanex-chain cancel --words "<the owner's words>"
 #                                        ends the chain; the record moves to chains/closed/, the lane is set stopped
-#   lanex-chain status [--markdown]      where the chain stands, then the history (a table with --markdown)
-# `approve` on a stopped chain records a new approval: a passed segment whose own text and files did not change
+#   lanex-chain status [--markdown]      where the chain stands (a second line `approved through Task <n> of
+#                                        <last>` when the approval does not reach the end), then the history
+# `approve` on a running chain only moves `through` forward (the same fingerprint; nothing else of the record
+# changes): the owner's later "the next" or "the rest". A `begin` past `through` is a stop (exit 5) that the
+# owner's `answer` lifts for that one task. `approve` on a stopped chain records a new approval: a passed segment whose own text and files did not change
 # keeps its pass and its named values, a changed one is open again. A segment begun and not stopped refuses it.
 #
 # The lines of a segment and what each does (a line of its own; Model:, Needs:, Limit: may be joined by ` · `):
@@ -47,7 +51,8 @@
 #
 # The record, `$LANEX_HOME/chains/<lane>` (default $HOME/.local/state/lanex), key=value lines as
 # docs/lanex/format.md defines them, written through a temporary file and mv: plan (from the repo root), chain,
-# tasks, print and print.<n> (fingerprints), approved, by, words, state (approved, running, stopped), segment (the
+# tasks, print and print.<n> (fingerprints), approved, by, words, through (the last task the approval reaches;
+# absent in an older record: the last task), state (approved, running, stopped), segment (the
 # task begun and not ended), clock.<n> and until.<n> (the limit's clock), verdict.<n> (pass, miss, stop),
 # value.<n>.<name> (what a named check last saw). Beside it `<lane>.history`: one tab-separated line per event
 # (time, task or -, event, check, seen, reason). A chain that is done moves both to chains/closed/. $LANEX_NOW
@@ -489,7 +494,7 @@ LANEX_HOME=${LANEX_HOME:-$HOME/.local/state/lanex}
 CHAINS_DIR=$LANEX_HOME/chains
 declare -A REC
 LANE='' WORKTREE=''
-OPT_LANE='' OPT_WORDS='' OPT_MARKDOWN=0 OPT_ACCEPT=0
+OPT_LANE='' OPT_WORDS='' OPT_MARKDOWN=0 OPT_ACCEPT=0 OPT_THROUGH=''
 POS=()
 JUDGED_NAMES=()
 declare -A JUDGED
@@ -505,13 +510,18 @@ epoch() { date -u -d "$1" +%s 2> /dev/null || die 3 "cannot read the time '$1'";
 # oneline <text>: newlines, carriage returns and tabs turned into spaces (a record's values, a board's notes)
 oneline() { printf '%s' "$1" | tr '\n\r\t' '   '; }
 
-# parse_args <args>: --lane, --words, --markdown, --accept; the rest in POS
+# parse_args <args>: --lane, --words, --through, --markdown, --accept; the rest in POS
 parse_args() {
   POS=()
   while [ $# -gt 0 ]; do
     case $1 in
       --lane) [ $# -ge 2 ] || die 2 "--lane needs a lane"; OPT_LANE=$2; shift 2 ;;
       --words) [ $# -ge 2 ] || die 2 "--words needs the owner's words"; OPT_WORDS=$2; shift 2 ;;
+      --through)
+        [ $# -ge 2 ] && [[ $2 =~ ^[0-9]+$ ]] || die 2 "--through needs a task number"
+        OPT_THROUGH=$2
+        shift 2
+        ;;
       --judged)
         [ $# -ge 3 ] || die 2 "--judged needs a check name and a reason"
         [[ $3 =~ [^[:space:]] ]] || die 2 "--judged $2 needs a reason"
@@ -781,15 +791,31 @@ rel_plan() {
 
 cmd_approve() {
   parse_args "$@"
-  [ "${#POS[@]}" -ge 1 ] && [ "${#POS[@]}" -le 2 ] || die 2 "usage: lanex-chain approve <plan> [<chain>] --words \"<the owner's words>\""
+  [ "${#POS[@]}" -ge 1 ] && [ "${#POS[@]}" -le 2 ] || die 2 "usage: lanex-chain approve <plan> [<chain>] --words \"<the owner's words>\" [--through <n>]"
   [ -n "$OPT_WORDS" ] || die 2 "approve needs --words \"<the owner's words>\""
   read_chain "${POS[@]}"
   find_lane
-  local n k old=() keep=''
+  local n k old=() keep='' last through upto='' was
   declare -A OLD
+  last=${CH_TASKS[$((${#CH_TASKS[@]} - 1))]}
+  through=${OPT_THROUGH:-$last}
+  seg_index "$through" > /dev/null || die 2 "Task $through is not in chain $CH_NAME"
+  [ "$through" = "$last" ] || upto=" through Task $through"
   if rec_exists; then
     rec_load
     [ "${REC[chain]}" = "$CH_NAME" ] || die 1 "lane $LANE has the chain ${REC[chain]} (state ${REC[state]:-?}): it ends first"
+    # a running chain: a later approval only moves how far it reaches (approvals plan Task 1)
+    if [ "${REC[state]}" = running ]; then
+      [ "$CH_PRINT" = "${REC[print]}" ] || die 1 "the chain changed since it was approved: cancel it, or let it stop, then approve it anew"
+      was=${REC[through]:-$last}
+      [ "$(seg_index "$through")" -ge "$(seg_index "$was")" ] \
+        || die 1 "chain $CH_NAME is approved through Task $was already: an approval is not taken back (cancel ends the chain)"
+      REC[through]=$through
+      rec_save
+      hist - approve "" "through Task $through" "$OPT_WORDS"
+      echo "chain $CH_NAME approved through Task $through in lane $LANE: fingerprint ${CH_PRINT:0:12}"
+      return 0
+    fi
     case ${REC[state]} in
       approved | stopped) ;;
       *) die 1 "chain $CH_NAME is ${REC[state]}: a segment is begun or the chain runs; a new approval is for a stopped chain" ;;
@@ -816,9 +842,10 @@ cmd_approve() {
   REC[by]=$LANE
   REC[words]=$OPT_WORDS
   REC[state]=approved
+  REC[through]=$through
   rec_save
-  hist - approve "" "${CH_PRINT:0:12}${keep:+, kept the passes of: ${keep% }}" "$OPT_WORDS"
-  echo "chain $CH_NAME approved in lane $LANE: fingerprint ${CH_PRINT:0:12}"
+  hist - approve "" "${CH_PRINT:0:12}${keep:+, kept the passes of: ${keep% }}${upto:+,$upto}" "$OPT_WORDS"
+  echo "chain $CH_NAME approved$upto in lane $LANE: fingerprint ${CH_PRINT:0:12}"
 }
 
 # gate_not_before <n>: exit 4 (nothing recorded) while a `Not before:` line of the segment is in the future
@@ -855,7 +882,7 @@ set_clock() {
 cmd_begin() {
   parse_args "$@"
   [ "${#POS[@]}" = 1 ] || die 2 "usage: lanex-chain begin <n>"
-  local n=${POS[0]} idx prev line k
+  local n=${POS[0]} idx prev line k t ti
   [[ $n =~ ^[0-9]+$ ]] || die 2 "bad task number '$n'"
   find_lane
   rec_exists || die 1 "no chain is approved in lane $LANE"
@@ -881,6 +908,19 @@ cmd_begin() {
   if [ "$CH_PRINT" != "${REC[print]}" ]; then
     stop_chain "$n" miss "the chain changed since it was approved"
     die 1 "the chain changed since it was approved"
+  fi
+  # past how far the approval reaches: a stop, which the owner's answer lifts for this one task
+  t=${REC[through]:-${CH_TASKS[$((${#CH_TASKS[@]} - 1))]}}
+  ti=$(seg_index "$t") || die 3 "the record's through=$t is no task of chain ${REC[chain]}"
+  if [ "$idx" -gt "$ti" ]; then
+    if [ -z "${REC[answered.$n]:-}" ]; then
+      # the owner's answer lifts this stop and the task's Ask: together, so the stop shows the question
+      line=''
+      [ -z "${SEG_ASK[$n]}" ] || line="; it asks: ${SEG_ASK[$n]%%$'\n'*}"
+      stop_chain "$n" stop "past the approval (through Task $t)$line" " waits: "
+      die 5 "Task $n is past the approval (through Task $t)"
+    fi
+    REC[through]=$n
   fi
   if [ -n "${SEG_ASK[$n]}" ] && [ -z "${REC[answered.$n]:-}" ]; then
     line=${SEG_ASK[$n]%%$'\n'*}
@@ -1107,6 +1147,8 @@ cmd_status() {
   rec_load
   local n v t f
   echo "chain ${REC[chain]} (${REC[plan]}): ${REC[state]}"
+  t=${REC[tasks]##* }
+  [ -z "${REC[through]:-}" ] || [ "${REC[through]}" = "$t" ] || echo "approved through Task ${REC[through]} of $t"
   for n in ${REC[tasks]}; do
     v=${REC[verdict.$n]:-open}
     [ "${REC[segment]:-}" = "$n" ] && [ "$v" = open ] && v=begun

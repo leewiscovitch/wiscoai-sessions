@@ -2,8 +2,7 @@
 
 Tasks of a plan the owner approved to run in a row. Not imported: read for a chain, and by the coordinator.
 
-- **For a clear path only.** Design, a puzzling failure, anything needing the owner's eyes: a task with a
-  hand-over.
+- **For a clear path only.** Design, a puzzling failure, the owner's eyes: a hand-over.
 - **A chain's task** has a `Limit:` and at least one check, each on its own line:
   `Start:` (before it begins), `Expect:` (at its end), `Judge:` (as `Expect:`, with an outer bound inside
   which the session may accept a value, with reason), `Allowed:` (an irreversible command, word for word),
@@ -11,8 +10,8 @@ Tasks of a plan the owner approved to run in a row. Not imported: read for a cha
   (`exit 0`, `= text`, `in 90G..120G`, `~ regex`); it only reads.
 - **The chain's line** before its first task: `Chain: <name> · Tasks 2-4 · Cap: 15`.
 - **Approval.** The plan on `main`, the lane open: `lanex-chain show <plan>`'s summary goes to the owner
-  whole, as approve / edit / cancel; his yes: `lanex-chain approve <plan> --words "<his words>"`. An edit
-  after: a new approval.
+  whole, as approve / edit / cancel; his yes: `lanex-chain approve <plan> --words "<his words>"`
+  (`--through <n>`: that far). An edit after: a new approval.
 - **A session never changes a check,** a bound, a fingerprinted file or a later task's lines, and never
   records words the owner did not say.
 

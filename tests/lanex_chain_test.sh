@@ -252,6 +252,62 @@ sed -i 's/^chain=archive$/chain=other/; s/^state=approved$/state=running/' "$rec
 c approve "$plan" --words "x"
 [ "$rc" = 1 ] || miss "approve over another chain: exit $rc"
 
+# approve --through (approvals plan Task 1): how far the approval reaches
+fresh
+c approve "$plan" --words yes --through 3
+[ "$rc" = 0 ] && [ "$(rec through)" = 3 ] && has "$out" 'approved through Task 3' || miss "through is recorded: $rc '$(rec through)' '$out'"
+c status
+[ "$(printf '%s\n' "$out" | sed -n 2p)" = 'approved through Task 3 of 4' ] || miss "status says through: '$out'"
+c begin 2
+[ "$rc" = 0 ] || miss "begin inside the approval: $rc '$err'"
+approved
+[ "$(rec through)" = 4 ] && has "$out" 'chain archive approved in lane' || miss "no --through is the last task: '$(rec through)' '$out'"
+c status
+[ "$(printf '%s\n' "$out" | sed -n 2p)" = 'Task 2: open' ] || miss "status after a full approval: '$out'"
+fresh
+c approve "$plan" --words yes --through 9
+[ "$rc" = 2 ] && [ ! -e "$rec_file" ] || miss "through a task not in the chain: $rc"
+c approve "$plan" --words yes --through x
+[ "$rc" = 2 ] || miss "through not a number: $rc"
+# begin past it, then the owner's answer covers one task
+fresh; c approve "$plan" --words yes --through 3; passes
+c begin 2; c end 2; rm -f "$CHAIN_T/old"; c begin 3; c end 3
+[ "$rc" = 0 ] || miss "through 3: Task 3 end: $rc '$err'"
+c begin 4
+[ "$rc" = 5 ] && [ "$(rec verdict.4)" = stop ] && has "$err" 'past the approval (through Task 3)' || miss "begin past it: $rc '$(rec verdict.4)' '$err'"
+calls | tail -1 | grep -q '^state|chains|waiting|' || miss "begin past it: lane not waiting: '$(calls | tail -1)'"
+c answer 4 --words "go on"; c begin 4
+[ "$rc" = 0 ] && [ "$(rec through)" = 4 ] || miss "the owner's answer covers one task: $rc '$(rec through)' '$err'"
+# extend a running chain
+fresh; c approve "$plan" --words yes --through 3; passes; c begin 2; c end 2
+c approve "$plan" --words "the rest" --through 4
+[ "$rc" = 0 ] && [ "$(rec through)" = 4 ] && [ "$(rec verdict.2)" = pass ] && [ "$(rec state)" = running ] || miss "extend: $rc '$(rec through)' '$(rec verdict.2)' '$(rec state)' '$err'"
+tail -1 "$hist_file" | grep -qP '\tapprove\t.*through Task 4\tthe rest$' || miss "extend: history '$(tail -1 "$hist_file")'"
+c approve "$plan" --words back --through 3
+[ "$rc" = 1 ] && [ "$(rec through)" = 4 ] || miss "never taken back: $rc '$(rec through)'"
+# extend while a task is begun
+fresh; c approve "$plan" --words yes --through 3; passes; c begin 2; c end 2; rm -f "$CHAIN_T/old"; c begin 3
+c approve "$plan" --words "the rest" --through 4
+[ "$rc" = 0 ] && [ "$(rec through)" = 4 ] && [ "$(rec segment)" = 3 ] || miss "extend while begun: $rc '$(rec through)' '$err'"
+# extend refused on a changed chain
+fresh; c approve "$plan" --words yes --through 3; passes; c begin 2; c end 2
+mod 's/^- \[ \] \*\*Step 1:\*\* unmount\./- [ ] **Step 1:** unmount it./'
+c approve "$plan" --words "the rest" --through 4
+[ "$rc" = 1 ] && has "$err" 'changed' && [ "$(rec through)" = 3 ] || miss "extend on a changed chain: $rc '$err' '$(rec through)'"
+# the review's findings: a size stop on an Ask: task shows the question; a through that is no task fails closed
+fresh; c approve "$plan" --words yes --through 3; passes
+c begin 2; c end 2; rm -f "$CHAIN_T/old"; c begin 3; c end 3; c begin 4
+[ "$rc" = 5 ] && calls | tail -1 | grep -q 'remove the mount?' || miss "size stop on an Ask task hides the question: '$(calls | tail -1)'"
+fresh; c approve "$plan" --words yes --through 3; passes; sed -i 's/^through=3$/through=9/' "$rec_file"
+c begin 2
+[ "$rc" = 3 ] || miss "a through that is no task: begin 2 exit $rc, wanted 3"
+# an older record, with no through line
+approved; passes; sed -i '/^through=/d' "$rec_file"
+c begin 2; c end 2; rm -f "$CHAIN_T/old"; c begin 3; c end 3; c begin 4
+has "$err" 'past the approval' && miss "an older record: read as through a task: '$err'"
+c answer 4 --words y; c begin 4
+[ "$rc" = 0 ] || miss "an older record: begin 4: $rc '$err'"
+
 # begin
 approved
 c begin 3
@@ -527,9 +583,10 @@ c approve "$plan" --words "both changed"
 [ "$rc" = 0 ] && [ -z "$(rec verdict.2)" ] || miss "approve with Task 2 changed: $rc '$(rec verdict.2)'"
 c begin 3
 [ "$rc" = 1 ] || miss "begin 3 with Task 2 open: exit $rc"
+# a segment begun: an approval only moves how far it reaches (approvals plan Task 1); nothing else changes
 approved; c begin 2
 c approve "$plan" --words x
-[ "$rc" = 1 ] || miss "approve while a segment is begun: exit $rc"
+[ "$rc" = 0 ] && [ "$(rec segment)" = 2 ] && [ "$(rec words)" = "yes, run it" ] || miss "approve while a segment is begun: exit $rc '$(rec segment)' '$(rec words)'"
 
 # cancel
 approved
