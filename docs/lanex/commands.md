@@ -28,7 +28,8 @@ this document in the same commit. In the examples `$` is the prompt; names are n
 - **The environment,** read by every command: `LANEX_HOME` (the host's folder), `LANEX_LANE` (the calling
   lane), `LANEX_HOST` (the host's name), `LANEX_BOOT_ID` (the boot id), `LANEX_NOW` (the clock, RFC 3339),
   `LANEX_RELEASE_URL` (where the launcher fetches), `COLUMNS` (the width, when there is no terminal to ask); `LANEX_DISPLAY_TZ` (the zone of a time shown to a
-  person); `merge` sets `LANEX_CHECK_SINCE` for `.lanex/check` on a retry ("The retry" there); and
+  person); `merge` sets `LANEX_CHECK_SINCE` for `.lanex/check` on a retry and `LANEX_CHECK_FAILED` always ("The retry"
+  and "What failed" there); and
   two seams for tests only: `LANEX_SESSION_PID`, the session's process id that `hook start` records (in place of
   the search of `hooks.md`, "The session's process"); and `LANEX_BEFORE_PUSH`: a shell command a write runs once, after its commit and before
   its first push, without that variable in its environment (a test puts another host's write there, so the push
@@ -171,6 +172,12 @@ another host or clone), the lane is rebased again and, the rebase clean, `.lanex
 retries. `LANEX_CHECK_SINCE` is a hint: a project's check may run only what the commits since it touch; a check that
 ignores it simply runs again. The first check runs with it unset. A refusal while `origin/main` did not move is not
 retried.
+
+**What failed.** Every check runs with `LANEX_CHECK_FAILED=<LANEX_HOME>/checks/<lane>` in its environment: a file
+the check owns. A check that runs only part of itself writes there what failed (its own format) and reads it at its
+start, so the next `merge` runs that part again whatever else the paths select: a fix made after a failed check is
+checked by what failed, not only by what its own commit touched. `merge` removes the file once the lane is merged,
+`close` with the lane. A check that ignores it loses nothing. (The bash `lanex` only, so far.)
 
 **The fast-forward.** After the push the main checkout is fast-forwarded to the lane. When it cannot (a commit was
 made on `main` meanwhile, which no lock guards, or `origin/main` moved), `merge` fetches; when the lane is

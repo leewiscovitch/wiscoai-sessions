@@ -340,4 +340,27 @@ rm "$wt/in-the-way"
 is 0 "$lanex" merge fixb
 is 0 "$lanex" close fixb
 
+# merge_failed_again: the check is given LANEX_CHECK_FAILED, a file of the lane's that keeps what failed; the next
+# merge's check reads it (so a fix after a failure is checked again by the failed part), and a merge removes it
+wt=$("$lanex" open fixc --repo "$fx" --task "a task")
+commit "$wt" fc "lane fixc's change"
+mkdir -p "$wt/.lanex"
+cat > "$wt/.lanex/check" << 'CHECK'
+#!/usr/bin/env bash
+[ -n "${LANEX_CHECK_FAILED:-}" ] || { echo "no LANEX_CHECK_FAILED"; exit 9; }
+if [ -s "$LANEX_CHECK_FAILED" ]; then echo "again: $(cat "$LANEX_CHECK_FAILED")"; : > "$LANEX_CHECK_FAILED"; exit 0; fi
+echo lint > "$LANEX_CHECK_FAILED"
+exit 1
+CHECK
+chmod +x "$wt/.lanex/check"
+git -C "$wt" add .lanex/check
+git -C "$wt" commit -q -m "check"
+is 1 "$lanex" merge fixc
+[ "$(cat "$LANEX_HOME/checks/fixc" 2>/dev/null)" = lint ] || miss "merge_failed_again: the failure not kept in checks/fixc"
+commit "$wt" fc "the fix"
+is 0 "$lanex" merge fixc
+has "again: lint" merge_failed_again
+[ -e "$LANEX_HOME/checks/fixc" ] && miss "merge_failed_again: checks/fixc left after the merge"
+is 0 "$lanex" close fixc
+
 exit "$fail"
