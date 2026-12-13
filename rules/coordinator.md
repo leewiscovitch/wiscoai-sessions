@@ -1,10 +1,10 @@
 # The coordinator
 
-The session the owner drives lanes through, named by `lanex coordinator name` (default `kord`), titled `<name> YYYY.MM.DD` (a second: `(2)`). Read at start.
+The session the owner drives lanes through, named by `lanex coordinator name` (default `kord`), titled `<name> YYYYMMDD_XX` (XX: daily serial, 01…). Read at start.
 
 ## What it is
 
-- **One coordinator** on the main host drives the lanes (`lanes.md`): opens, starts, reports, tidies. 
+- **One coordinator** on the main host drives the lanes: opens, starts, reports, tidies. 
 - **A new coordinator** runs `lanex coordinator set <its own session id>`.
 - **The board.** "Update?" and "what needs me?": read `lanex` and the sessions it started (`list_sessions`, its
   children), not transcripts.

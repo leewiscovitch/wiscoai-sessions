@@ -322,7 +322,7 @@ free: host-e, camera     reserved: host-d for console from 18:00
   its first line saying so
 - `name [<new>]`: bare, prints the coordinator's name (default `kord`); with a word, sets it (letters, digits, `-`,
   at most 32; else exit 2). The name is a per-deployment setting kept in the state folder (`coordinator-name`), the
-  session's title is `<name> YYYY.MM.DD` (`rules/coordinator.md`). The bare show ends with `name=<name>`. The bash
+  session's title is `<name> YYYYMMDD_XX` (`rules/coordinator.md`). The bare show ends with `name=<name>`. The bash
   `lanex` keeps it on this host only
 - `--history`: one line per coordinator, newest first, the current one first: `<since> <session> <host> <note>`;
   none set: exit 1
