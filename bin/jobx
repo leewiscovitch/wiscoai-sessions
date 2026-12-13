@@ -653,6 +653,7 @@ class Submitter:
         self.c, self.lane, self.repo, self.clone, self.plan = c, lane, repo, clone, plan
         self.credit_flag = credit_flag                # "credit", "plan" or None: submit's --credit / --plan
         self.fingerprint = fingerprint
+        self.submission = uuid.uuid4().hex[:12]       # one submit's jobs (a chain run again is another), kept by answers
         self.state = pathlib.Path(c["state_dir"])
         self.rules = pathlib.Path(c["rules_dir"])
         self.ids = []
@@ -687,7 +688,8 @@ class Submitter:
                                   "hold": hold if held else "", "plan": self.plan, "chain": spec.get("chain"),
                                   "task": spec.get("task"), "print": self.fingerprint,
                                   "standing": spec.get("standing"),
-                                  "submitted": utcnow().isoformat(timespec="seconds")})
+                                  "submitted": utcnow().isoformat(timespec="seconds"),
+                                  "submission": self.submission})
         print(f"job {jid}: {name} ({spec['kind']}{' ' + spec['model'] if spec.get('model') else ''})"
               f"{', held: ' + asks if held else ''}{', ' + note if note and not held else ''}")
         if held:
@@ -2471,15 +2473,21 @@ def gate_board(c):
         if spec.get("chain"):
             k = (spec.get("lane"), spec["chain"])
             if k not in groups:
-                groups[k] = spec
+                groups[k] = {**spec, "submission": idx.get("submission")}
                 order.append(k)
         elif idx:
             singles.append((row, idx, spec))
     chains = []
     for lane, name in order:
         spec0 = groups[(lane, name)]
+        # this submission's jobs (the chain run before, or submitted twice, is another); an older index has no
+        # submission: then the jobs from the first one in the queue on
+        sub = spec0.get("submission")
+        first = min(int(r["job"]) for r in rows if (index(c, r["job"]) or {}).get("chain") == name
+                    and (index(c, r["job"]) or {}).get("lane") == lane)
         mine = [j for j in chain_jobs(c, lane, name) if spec_of(c, j).get("print") == spec0.get("print")
-                and spec_of(c, j).get("key") == j.get("key")]
+                and spec_of(c, j).get("key") == j.get("key")
+                and (j.get("submission") == sub if sub else int(j["job"]) >= first)]
         acct = acct_rows([j["job"] for j in mine if str(j["job"]) not in by_job])
         tasks, held_jobs = {}, []
         for j in mine:

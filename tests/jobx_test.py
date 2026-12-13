@@ -2779,6 +2779,22 @@ class Jobx(unittest.TestCase):
         self.assertEqual(ans["code"], 2, ans)
         self.assertEqual(self.releases(), [])
 
+    def test_gate_list_shows_only_the_submission_in_the_queue(self):
+        # the same chain run before (its jobs ended) and submitted again: a task's jobs are this submission's only
+        self.gate_conf()
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.held_in_squeue(1005, 1006, 1007, 1008)
+        ch = self.the_chain()
+        self.assertEqual(sorted(j["job"] for t in ch["tasks"] for j in t["jobs"]), [1005, 1006, 1007, 1008])
+        self.assertTrue(ch["actions"])
+        self.rules["squeue"] = []
+        self.held_in_squeue(1007, 1008)                   # Tasks 1 and 2 of the second passed
+        ch = self.the_chain()
+        self.assertEqual(sorted(j["job"] for t in ch["tasks"] for j in t["jobs"]), [1005, 1006, 1007, 1008])
+        self.assertEqual(ch["state"], "approved")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

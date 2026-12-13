@@ -25,3 +25,9 @@ on the board".
 - The destroy and standing-rule counts on a card need Tasks 5 and 6
 
 Next: the lab plan's Task 8 (the page), in the lab repo's lane approvals.
+
+## Afterwards (the board, 04:10 UTC)
+
+- Live, `list` showed the earlier runs of the same chain (121-126) beside the held one (130-132) in each task's
+  jobs: the index now keeps a `submission` per submit (an answer keeps it), and `list` shows that submission's
+  jobs only; an older index without it: the jobs from the first one in the queue on
