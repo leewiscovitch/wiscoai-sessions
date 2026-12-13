@@ -642,9 +642,11 @@ c begin 2
 BASH_ENV=$dir/env.sh c end 2
 [ "$rc" = 1 ] || miss "BASH_ENV faked a check: exit $rc ($err)"
 # a background child that holds the output ends with the check, by its limit
+# (wide margins, so a loaded host passes: lanex-chain's calls take seconds each at a load of 10 and more, and
+# the form makes three; a check the child held would take its 120 s. Idle it ends with the echo, as before)
 t0=$(date +%s)
-form 'Expect: `sleep 20 & echo ok` = ok, within 2s' 0
-[ $(($(date +%s) - t0)) -lt 10 ] || miss "a background child held the check past its limit"
+form 'Expect: `sleep 120 & echo ok` = ok, within 20s' 0
+[ $(($(date +%s) - t0)) -lt 90 ] || miss "a background child held the check past its limit"
 # a reason of spaces is no reason
 approved; passes; echo 140G > "$CHAIN_T/size"; c begin 2; c end 2
 c end 2 --judged size "   "
