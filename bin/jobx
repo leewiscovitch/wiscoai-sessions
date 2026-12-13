@@ -10,14 +10,19 @@ verdicts), `lanex` stays the truth for claims.
                                  joined by afterok
   jobx submit --script <file> [args ...] [--lane ..] [--repo ..] [--after <job>]  a script of the repo, as it is
                                  on main; held, unless the owner's standing yes names it (file, sha256, args)
-  jobx queue [--needs-owner]     the queue in plain words; --needs-owner (or --needs-lee): the held jobs only,
-                                 one line each
+  jobx queue [--needs-owner] [--flat]   the queue in plain words: each chain a block (its tasks, their jobs,
+                                 what holds it, the commands that answer it), then the other jobs a line each;
+                                 --needs-owner (or --needs-lee): only what waits for the owner; --flat: a line
+                                 a job, as before the blocks
   jobx show <job>                the task, its rights, its checks, its output so far, its cost
   jobx run <key>                 what the batch script calls, inside the job (never by hand)
-  jobx approve <job>|<chain> --words "<the owner's words>" [--lane ..]   the words in the comment, the hold lifted
+  jobx approve <job>|<chain> --words "<the owner's words>" [--lane ..] [--through <n> | --next] [--via <way>]
+                                 the words in the comment, the hold lifted, a line in the approvals log
   jobx answer <job> --words "<the owner's words>" [--accept]      after a stop: the task's job anew (or passed)
-  jobx cancel <job>|<chain> --words "<the owner's words>" [--lane ..]    scancel (and lanex-chain cancel)
+  jobx cancel <job>|<chain> --words "<the owner's words>" [--lane ..] [--via <way>]   scancel (and
+                                 lanex-chain cancel), a line in the approvals log
   jobx history [--day]           what ran (sacct): as what, how long, its verdict, its cost and who paid
+  jobx history --approvals       the approvals log: when, how, what, which tasks, the fingerprint, the words
   jobx pause --words "<the owner's words>" [--until <time>]   the plan's claude jobs wait (to the next UTC midnight)
   jobx resume --words "<the owner's words>"                   the pause ended
 
@@ -85,6 +90,16 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   owner approves what was submitted, so a plan changed since is refused and nothing is released. In an approved
   chain an `Ask:` task is not held: its gate (`lanex-chain begin`, exit 5) stops it and records the stop that
   `lanex-chain answer` needs; `jobx answer` then puts the job on the queue anew.
+- The approval's sizes: `approve <chain>` releases all of it; `--through <n>` the jobs of the tasks up to Task
+  <n>; `--next` the next task's (the task of the first job still held). The rest stays held by Slurm (the
+  administrator's hold), and `lanex-chain` records how far the approval reaches (`through`), so a job released
+  past it by hand stops at its gate. A later approval of a running chain only moves that point. A pass that ends
+  the range tells the owner (the hooks' `held ...`, the lane `waiting`). Each release's comment is `approved:
+  <words> [<chain> <a>-<b> of <k>, <fingerprint, 12>, <way>]` (a job's: `[<way>]`), and each approve or cancel is
+  one JSON line in the approvals log (`approvals_log`, root's: appended by `sudo tee -a`, after the releases).
+  `--via` says how the words came (`shell`, the default; `session:<name>`; a word, or word:name).
+- `Model: none` in a task's head: no claude job and no licence; its `Allowed:` lines are its only jobs (the first
+  opens the gate in a chain, the last closes it). With no `Allowed:` line, or with a `Run:` line: exit 2.
 - The day's cap (`day_cap_usd`, the ledger's `booked` of the plan's lines for the UTC day) only warns (the owner's
   edit of question 5): once a UTC day a hook line `cap <day> ...` and `cap-asked`, which `queue --needs-owner`
   shows as a question; the owner's answer is `pause` (the plan's claude jobs put back to its end, the next UTC
@@ -103,7 +118,7 @@ too), base_allow, deny, sudo (the prefix, a
 list), rules_owner and rules_group (root), slurm_user, retry_minutes, seconds_per_minute (60; the tests' seam for a
 limit's length), day_cap_usd (none: no cap), hooks_dir, cgroup_file (/proc/self/cgroup; the tests' seam), limit_retry_minutes,
 standing_scripts (the owner's standing yes: a list of {file, sha256, args, words}; none: every script is held),
-credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
+approvals_log (/var/log/jobx/approvals.log), credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
 models; try_all; timeout_seconds, 15; refusal_words; key_refusal_words. None: no job is on the credit). The state
 folder also holds pause, cap-asked and credit-unsettled.
 
@@ -174,6 +189,7 @@ def conf():
     c.setdefault("limit_retry_minutes", 60)
     c.setdefault("standing_scripts", [])
     c.setdefault("display_tz", "America/New_York")
+    c.setdefault("approvals_log", "/var/log/jobx/approvals.log")
     return c
 
 
@@ -655,6 +671,8 @@ class Submitter:
         if not mins:
             raise Refused(2, f"Task {n} has no Limit: line (a number and s, m or h)")
         model = t["Model"].split()[0]
+        if model == "none":
+            return self.script_task(n, t, mins, after, chain, approved)
         credit_word_ok(n, t)
         fixed = model in self.c["fixed_models"]
         runs = [bash_rule(unquote(x)) for x in t["Run"]]
@@ -701,6 +719,40 @@ class Submitter:
                            {"permissions": {"allow": []}}, f"{self.lane}:{n}", [], total, jid, bool(hold_a),
                            why_a, hold_a)
         return jid
+
+
+def model_none_ok(n, t):
+    """`Model: none`: a task of script jobs only, so it needs Allowed: lines and has no Run: lines (a claude job's)."""
+    if not t["Allowed"]:
+        raise Refused(2, f"Task {n} is Model: none and has no Allowed: line: nothing to run")
+    if t["Run"]:
+        raise Refused(2, f"Task {n} is Model: none: a Run: line is a claude job's; take it out or name a model")
+
+
+def _script_task(self, n, t, mins, after=None, chain=None, approved=False):
+    """`Model: none`: no claude job and no licence; a script job per Allowed: line, the first opening the gate (in
+    a chain), the last closing it. Held as an Allowed: job is: outside an approved chain. Returns the last id."""
+    model_none_ok(n, t)
+    allowed = [unquote(x) for x in t["Allowed"]]
+    needs = [x for x in needs_of(t.get("Needs")) if "licence" not in x]
+    base = {"plan": self.plan, "task": n, "title": t["title"], "text": t["text"], "checks": t["checks"],
+            "limit": t["Limit"], "chain": chain, "needs": needs}
+    total = mins + self.c["margin_minutes"]
+    jid = after
+    for i, cmd in enumerate(allowed):
+        if chain is not None and approved:
+            hold, why = "", ""
+        elif chain is not None:
+            hold, why = "chain", f"the chain {chain} is not approved; Allowed: {cmd}"
+        else:
+            hold, why = "allowed", f"Allowed: {cmd}"
+        jid = self.job({**base, "kind": "script", "command": cmd, "begin": chain is not None and i == 0,
+                        "end": chain is not None and i == len(allowed) - 1},
+                       {"permissions": {"allow": []}}, f"{self.lane}:{n}", [], total, jid, bool(hold), why, hold)
+    return jid
+
+
+Submitter.script_task = _script_task
 
 
 def cmd_submit(c, args):
@@ -775,8 +827,9 @@ def cmd_submit(c, args):
             Submitter(c, lane, repo, clone, plan).check(n, tasks[n])
         s = Submitter(c, lane, repo, clone, plan, fp.group(1) if fp else None, flag)
         last = None
-        for n in order:
-            last = s.task_jobs(n, tasks[n], last, chain=name, approved=approved)
+        upto = order.index(cur["through"]) if approved and cur.get("through") in order else len(order) - 1
+        for i, n in enumerate(order):
+            last = s.task_jobs(n, tasks[n], last, chain=name, approved=approved and i <= upto)
         if not approved:
             print(f"chain {name} is not approved: every job is held")
         return 0
@@ -809,15 +862,17 @@ def same_plan(wt, plan, main_text):
 
 
 def chain_state(lane, cwd):
-    """The lane's chain from `lanex-chain status`: {name, plan, approved, state, tasks}, or None."""
+    """The lane's chain from `lanex-chain status`: {name, plan, approved, state, tasks, through}, or None (through:
+    how far the approval reaches; None when the status has no `approved through` line: the whole chain)."""
     st = run(["lanex-chain", "status", "--lane", lane], cwd=cwd)
     lines = st.stdout.splitlines()
     m = re.match(r"^chain (\S+) \((.*)\): (\S+)$", lines[0]) if st.returncode == 0 and lines else None
     if not m:
         return None
     tasks = [x.group(1) for x in (re.match(r"^Task (\d+): ", ln) for ln in lines[1:]) if x]
+    t = re.search(r"^approved through Task (\d+) of ", st.stdout, re.M)
     return {"name": m.group(1), "plan": m.group(2), "approved": m.group(3) == "approved", "state": m.group(3),
-            "tasks": tasks}
+            "tasks": tasks, "through": t.group(1) if t else None}
 
 
 def repoint(old, new, skip=()):
@@ -869,6 +924,9 @@ def _check(self, n, t):
         raise Refused(2, f"Task {n} has no Model: line")
     if not minutes(t.get("Limit")):
         raise Refused(2, f"Task {n} has no Limit: line (a number and s, m or h)")
+    if t["Model"].split()[0] == "none":
+        model_none_ok(n, t)
+        return
     credit_word_ok(n, t)
     for r in [bash_rule(unquote(x)) for x in t["Run"]]:
         why = run_line_refused(r, self.c["deny"])
@@ -1446,6 +1504,31 @@ class Runner:
                 hook(self.c, f"done {self.job} {name}: exit 0 (standing yes)")
         return code
 
+    def range_end(self):
+        """A pass that ends the approved range (`through` is this task, not the chain's last): the next task's
+        first job waits for the owner's next approval. Its index says so, the hooks get `held ...`, the lane is
+        set waiting: nobody else tells the owner that the chain stands still."""
+        if not self.spec.get("chain") or "done" in self.chain_out.split("\n", 1)[0]:
+            return
+        st = chain_state(self.lane, self.wt)
+        if not st or st["through"] != str(self.task) or str(self.task) not in st["tasks"]:
+            return
+        i = st["tasks"].index(str(self.task))
+        if i + 1 >= len(st["tasks"]):
+            return
+        nxt, last, name = st["tasks"][i + 1], st["tasks"][-1], self.spec["chain"]
+        queued = {r["job"] for r in squeue(self.c)}
+        later = [j for j in chain_jobs(self.c, self.lane, name)
+                 if task_of(self.c, j) == nxt and str(j["job"]) in queued]      # an answer's job has a later id
+        it = later[0]["job"] if later else "-"
+        if later:
+            note_index(self.c, it, "asks", f"chain {name}: Tasks through {self.task} passed; Task {nxt} waits for "
+                                           "the next approval")
+        text = f"chain {name}: Tasks through {self.task} passed, Tasks {nxt}-{last} wait"
+        hook(self.c, f"held {it} {self.lane}:{nxt}: {text}")
+        r = run(["lanex", "state", self.lane, "waiting", f"{text}: jobx approve {name} --lane {self.lane} --next"])
+        self.note(f"the approved range ends here: {text} (lanex state: exit {r.returncode})")
+
     def steps(self):
         self.place()                                          # 1
         claude = self.spec["kind"] == "claude"
@@ -1506,6 +1589,7 @@ class Runner:
                 code = 1
             elif rc == 0:
                 code = 0
+                self.range_end()
             elif rc in (1, 4, 5):
                 code = rc
             else:
@@ -1608,16 +1692,94 @@ def describe(c, row):
 
 
 def cmd_queue(c, args):
+    """The queue: each chain as one block (its tasks, their jobs, what holds it, the commands that answer it), then
+    the jobs of no chain one line each; --flat: one line a job, as before the blocks."""
     needs_owner = "--needs-owner" in args or "--needs-lee" in args
     question = cap_question(c) if needs_owner else None
     if question:
         print(question)
-    for row in squeue(c):
+    rows = squeue(c)
+    used = set()
+    if "--flat" not in args:
+        blocks, used = chain_blocks(c, rows, needs_owner)
+        for text in blocks:
+            print(text)
+    for row in rows:
+        if row["job"] in used:
+            continue
         line, held = describe(c, row)
         if needs_owner and not held and row["reason"] != "DependencyNeverSatisfied":
             continue
         print(line)
     return 0
+
+
+def chain_blocks(c, rows, needs_owner=False):
+    """The chains of the jobs in Slurm's queue now, one text block each, and the ids of the jobs they show. A job
+    belongs to a chain by its spec (root's): its lane and chain. Only reads: no lanex-chain, no worktree."""
+    groups, order = {}, []
+    for row in rows:
+        idx = index(c, row["job"])
+        spec = spec_of(c, idx) if idx else {}
+        if not spec.get("chain"):
+            continue
+        k = (spec.get("lane"), spec["chain"])
+        if k not in groups:
+            groups[k] = []
+            order.append(k)
+        groups[k].append((row, idx, spec))
+    blocks, used = [], set()
+    for lane, name in order:
+        members = groups[(lane, name)]
+        spec0 = members[0][2]
+        fp = spec0.get("print") or ""
+        tasks = sorted({str(j.get("task")) for j in chain_jobs(c, lane, name)
+                        if spec_of(c, j).get("print") == spec0.get("print")} |
+                       {str(s.get("task")) for _, _, s in members}, key=lambda n: int(n) if n.isdigit() else 0)
+        held = [(r, i, s) for r, i, s in members if s.get("hold") == "chain" and not i.get("approved")]
+        held_tasks = [t for t in tasks if any(str(s.get("task")) == t for _, _, s in held)]
+        stopped = [r for r, _, _ in members if r["reason"] == "DependencyNeverSatisfied"]
+        if stopped:
+            state = f"stopped: the job before {stopped[0]['job']} did not pass"
+        elif held_tasks and held_tasks[0] == tasks[0]:
+            state = "held: not approved"
+        elif held_tasks:
+            before = tasks[tasks.index(held_tasks[0]) - 1]
+            waits = (f"Task {held_tasks[0]} waits" if len(held_tasks) == 1 else
+                     f"Tasks {held_tasks[0]}-{held_tasks[-1]} wait")
+            state = f"approved through Task {before}: {waits}"
+        else:
+            state = "running"
+        if needs_owner and not (stopped or held_tasks):
+            continue
+        out = [f"chain {name} · lane {lane} · {spec0.get('plan')} · {len(tasks)} tasks · {fp[:12]} · {state}"]
+        for t in tasks:
+            mine = [(r, i, s) for r, i, s in members if str(s.get("task")) == t]
+            if not mine:
+                out.append(f"  Task {t}: not in the queue (passed or ended: jobx history)")
+                continue
+            out.append(f"  Task {t}: {mine[0][2].get('title', '')}".rstrip())
+            for ask in re.findall(r"^Ask:\s*(.+)$", mine[0][2].get("text", ""), re.M):
+                out.append(f"      ASK: {ask.strip()}")
+            for r, i, s in mine:
+                line = describe(c, r)[0]
+                if i.get("asks") and line.endswith(": " + i["asks"]):
+                    line = line[:-len(": " + i["asks"])]      # the header says why it is held
+                out.append("    " + line)
+                if s.get("command"):
+                    out.append(f"            $ {s['command']}")
+                used.add(r["job"])
+        w = '--words "..."'
+        if stopped:
+            ids = sorted(int(j["job"]) for j in chain_jobs(c, lane, name))
+            before = max((x for x in ids if x < int(stopped[0]["job"])), default=None)
+            out.append("  look:    jobx history --day")
+            out.append(f"  answer:  jobx answer {before if before else '<the job that ended>'} {w}")
+            out.append(f"  cancel:  jobx cancel {name} --lane {lane} {w}")
+        elif held_tasks:
+            out += ready_lines(name, lane, held_tasks)
+        blocks.append("\n".join(out))
+    return blocks, used
 
 
 def cmd_show(c, args):
@@ -1677,12 +1839,16 @@ def cmd_show(c, args):
 
 
 # -- the owner's side: approve, answer, cancel ---------------------------------------------------------------
-def owner_args(args, flags=("--accept",)):
-    """<target> --words "..." [--lane l] [--repo r] [--accept]: (target, words, opts); no words: exit 2."""
+VIA = re.compile(r"^[a-z]+(:[A-Za-z0-9._-]+)?$")
+
+
+def owner_args(args, flags=("--accept",), values=("--words", "--lane", "--repo")):
+    """<target> --words "..." [--lane l] [--repo r] [flags] [values]: (target, words, opts); no words: exit 2.
+    --via (the way the owner's words came: shell, session:<name>, page ...) must match VIA, else exit 2."""
     opts, pos, rest = {}, [], list(args)
     while rest:
         a = rest.pop(0)
-        if a in ("--words", "--lane", "--repo"):
+        if a in values:
             if not rest:
                 raise Refused(2, f"{a} needs a value")
             opts[a[2:]] = rest.pop(0)
@@ -1694,7 +1860,26 @@ def owner_args(args, flags=("--accept",)):
         raise Refused(2, "which job or chain? one, by its id or its name")
     if not opts.get("words", "").strip():
         raise Refused(2, "the owner's words are needed: --words \"<what the owner said>\"")
+    opts.setdefault("via", "shell")
+    if not VIA.fullmatch(opts["via"]):
+        raise Refused(2, f"--via {opts['via']!r}: a word, or a word:name (shell, session:coordinator)")
     return pos[0], opts["words"].strip(), opts
+
+
+def approval_line(c, entry):
+    """One line of the approvals log (root's, appended through sudo tee -a): what the owner released or cancelled,
+    how the words came, and the words. Written after the releases: a release missing from the log is said aloud,
+    a line for a release that did not happen would be worse."""
+    line = json.dumps({"at": utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "via": entry.pop("via", "shell"),
+                       "from": None, **entry}) + "\n"
+    try:
+        r = subprocess.run([*c["sudo"], "tee", "-a", c["approvals_log"]], input=line, capture_output=True,
+                           text=True, timeout=CMD_TIMEOUT)
+        rc, err = r.returncode, r.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        rc, err = 1, str(e)
+    if rc != 0:
+        raise Refused(3, f"the approvals log could not be written ({err}): what was released stays released")
 
 
 def held_rows(c):
@@ -1709,9 +1894,11 @@ def note_index(c, jid, key, value):
         write_index(c, jid, idx)
 
 
-def release(c, jid, words):
-    """The words in the job's comment, then the administrator's hold lifted as the Slurm user (the sudo rule)."""
-    run(["scontrol", "update", f"JobId={jid}", "Comment=" + oneline(f"approved: {words}")[:250]], show=True)
+def release(c, jid, words, tag=""):
+    """The words in the job's comment (and the tag: the chain's range, its fingerprint, the way), then the
+    administrator's hold lifted as the Slurm user (the sudo rule)."""
+    text = f"approved: {words}" + (f" [{tag}]" if tag else "")
+    run(["scontrol", "update", f"JobId={jid}", "Comment=" + oneline(text)[:250]], show=True)
     r = run([*c["sudo"], "-u", c["slurm_user"], "scontrol", "release", str(jid)], show=True)
     if r.returncode != 0:
         raise Refused(3, f"the release of job {jid} failed: {r.stderr.strip()}")
@@ -1743,8 +1930,11 @@ def spec_of(c, idx):
 
 def cmd_approve(c, args):
     refuse_inside(c, "approve")
-    target, words, opts = owner_args(args, ())
+    target, words, opts = owner_args(args, ("--next",), ("--words", "--lane", "--repo", "--through", "--via"))
+    via = opts["via"]
     if target.isdigit():
+        if opts.get("through") or opts.get("next"):
+            raise Refused(2, "--through and --next are for a chain")
         idx = index(c, target)
         if not idx:
             raise Refused(2, f"job {target} is not one of jobx's")
@@ -1753,8 +1943,12 @@ def cmd_approve(c, args):
         if spec_of(c, idx).get("hold") == "chain":
             raise Refused(1, f"job {target} waits for its chain's approval: jobx approve {idx.get('chain')} "
                              f"--lane {idx.get('lane')} --words \"...\"")
-        release(c, target, words)
+        release(c, target, words, via)
+        approval_line(c, {"via": via, "action": "approve", "lane": idx.get("lane"), "chain": None, "print": None,
+                          "tasks": [], "jobs": [int(target)], "words": words})
         return 0
+    if opts.get("through") and opts.get("next"):
+        raise Refused(2, "--through or --next, not both")
     lane = lane_of(opts)
     jobs = chain_jobs(c, lane, target)
     if not jobs:
@@ -1776,18 +1970,67 @@ def cmd_approve(c, args):
     if not seen or fp.group(1) != seen:
         raise Refused(1, f"the chain {target} changed since it was submitted (fingerprint {fp.group(1)}, submitted "
                          f"{seen}): nothing released; cancel it and submit it again")
+    order = re.findall(r"^Task (\d+): ", show.stdout, re.M)
+    # how far: --through N, --next (the task of the first job still waiting), or all
+    if opts.get("through"):
+        wanted = opts["through"]
+        if wanted not in order:
+            raise Refused(2, f"Task {wanted} is not in the chain {target}")
+    elif opts.get("next"):
+        wanted = task_of(c, min(waiting, key=lambda j: int(j["job"])))
+    else:
+        wanted = order[-1]
+    place = {n: i for i, n in enumerate(order)}
+    go = [j for j in waiting if place.get(task_of(c, j), len(order)) <= place.get(wanted, -1)]
+    if not go:
+        raise Refused(1, f"every job through Task {wanted} is released already")
     cur = chain_state(lane, wt)
-    if cur and cur["name"] == target and cur["state"] in ("approved", "running"):
-        # approved already at this fingerprint (a release failed half-way): only the rest is released
+    if (cur and cur["name"] == target and cur["state"] in ("approved", "running")
+            and (cur["through"] is None or place.get(cur["through"], -1) >= place[wanted])):
+        # approved this far already at this fingerprint (a release failed half-way): only the rest is released
         print(f"chain {target} is {cur['state']} already: the jobs still held are released")
     else:
-        r = run(["lanex-chain", "approve", plan, target, "--words", words, "--lane", lane], cwd=wt, show=True)
+        cmd = ["lanex-chain", "approve", plan, target, "--words", words, "--lane", lane]
+        if wanted != order[-1]:
+            cmd += ["--through", wanted]
+        r = run(cmd, cwd=wt, show=True)
         if r.returncode != 0:
             raise Refused(1, f"lanex-chain approve refused ({r.returncode}): {r.stderr.strip()}; nothing released")
         print(r.stdout.rstrip())
-    for j in waiting:
-        release(c, j["job"], words)
+    tasks = sorted({task_of(c, j) for j in go}, key=lambda n: place.get(n, 0))
+    tag = f"{target} {tasks[0]}-{tasks[-1]} of {len(order)}, {seen[:12]}, {via}"
+    rest = sorted({task_of(c, j) for j in waiting if j not in go}, key=lambda n: place.get(n, 0))
+    gone = []
+    try:
+        for j in go:
+            release(c, j["job"], words, tag)
+            gone.append(j)
+    finally:
+        # 2: what was released is logged, also when a later release failed (the next approve releases the rest)
+        if gone:
+            approval_line(c, {"via": via, "action": "approve", "lane": lane, "chain": target, "print": seen[:12],
+                              "tasks": sorted({task_of(c, j) for j in gone}, key=lambda n: place.get(n, 0)),
+                              "jobs": [int(j["job"]) for j in gone], "words": words})
+    if rest:
+        print(f"chain {target}: Tasks {tasks[0]}-{tasks[-1]} released; Task {rest[0]} waits:")
+        for line in ready_lines(target, lane, rest):
+            print(line)
     return 0
+
+
+def task_of(c, idx):
+    """A job's task from its rules (root's), never from the index (the user's, which a job could rewrite)."""
+    spec = spec_of(c, idx)
+    return str(spec.get("task")) if spec.get("key") == idx.get("key") and spec.get("task") is not None else ""
+
+
+def ready_lines(name, lane, rest):
+    """The commands the owner may answer a held chain with: all, through one of the tasks still held, the next."""
+    w = '--words "..."'
+    return [f"  approve all:        jobx approve {name} --lane {lane} {w}",
+            f"  approve through N:  jobx approve {name} --lane {lane} --through <{'|'.join(rest)}> {w}",
+            f"  approve the next:   jobx approve {name} --lane {lane} --next {w}",
+            f"  cancel:             jobx cancel {name} --lane {lane} {w}"]
 
 
 def cmd_answer(c, args):
@@ -1864,7 +2107,7 @@ def cmd_answer(c, args):
 
 def cmd_cancel(c, args):
     refuse_inside(c, "cancel")
-    target, words, opts = owner_args(args, ())
+    target, words, opts = owner_args(args, (), ("--words", "--lane", "--repo", "--via"))
     if target.isdigit():
         jobs = [target]
     else:
@@ -1879,21 +2122,33 @@ def cmd_cancel(c, args):
         if r.returncode != 0:
             say(f"scancel {jid}: exit {r.returncode} {r.stderr.strip()}")
         note_index(c, jid, "cancelled", {"words": words, "at": utcnow().isoformat(timespec="seconds")})
+    idxs = [index(c, j) for j in jobs]
+    entry = {"via": opts["via"], "action": "cancel", "lane": idxs[0].get("lane") if target.isdigit() and idxs and
+             idxs[0] else (None if target.isdigit() else lane), "chain": None if target.isdigit() else target,
+             "print": None if target.isdigit() else next((str(spec_of(c, i).get("print"))[:12] for i in idxs
+                                                          if i and spec_of(c, i).get("print")), None),
+             "tasks": [] if target.isdigit() else sorted({task_of(c, i) for i in idxs if i} - {""},
+                                                         key=lambda n: int(n) if n.isdigit() else 0),
+             "jobs": [int(j) for j in jobs], "words": words}
     if target.isdigit():
         print(f"job {target}: cancelled; the jobs after it stay pending (jobx cancel <chain> ends them all)")
+        approval_line(c, entry)
         return 0
     repo, clone = clone_of(c, opts)
     wt = worktree(c, repo, lane, clone)
     r = run(["lanex-chain", "cancel", "--words", words, "--lane", lane], cwd=wt, show=True)
     if r.returncode != 0:
         say(f"lanex-chain cancel ({r.returncode}): {r.stderr.strip()}")
-        return 1
-    print(r.stdout.rstrip())
-    return 0
+    else:
+        print(r.stdout.rstrip())
+    approval_line(c, entry)                  # after the chain's record is closed: a log that fails ends nothing
+    return 0 if r.returncode == 0 else 1
 
 
 # -- history -------------------------------------------------------------------------------------------------
 def cmd_history(c, args):
+    if "--approvals" in args:
+        return history_approvals(c)
     start = "today" if "--day" in args else "now-7days"
     r = run(["sacct", "-n", "-X", "-P", "-S", start, "-o", "JobID,JobName,State,ExitCode,Elapsed,Start,Comment"],
             show=True)
@@ -1921,6 +2176,28 @@ def cmd_history(c, args):
                 tail.append(f"{word}: {idx[key]['words']}")
         print(f"{jid:>6}  {shown(c, started):<16} {name:<24} {what:<14} {st.lower():<10} {code:<5} {elapsed}  "
               f"{', '.join(tail)}".rstrip())
+    return 0
+
+
+def history_approvals(c):
+    """The approvals log, one line each: when (the display zone), how, what, which tasks, the print, the words."""
+    try:
+        text = pathlib.Path(c["approvals_log"]).read_text()
+    except OSError:
+        return 0
+    for line in text.splitlines():
+        try:
+            e = json.loads(line)
+            at = datetime.datetime.fromisoformat(e["at"].replace("Z", "+00:00"))
+            at = at.astimezone(zoneinfo.ZoneInfo(c["display_tz"])).strftime("%Y-%m-%dT%H:%M")
+        except (ValueError, KeyError, TypeError, AttributeError, zoneinfo.ZoneInfoNotFoundError):
+            continue
+        what = f"{e.get('lane')}:{e['chain']}" if e.get("chain") else \
+            "job " + ",".join(str(j) for j in e.get("jobs") or [])
+        t = e.get("tasks") or []
+        tasks = f"Tasks {t[0]}-{t[-1]}" if t else "-"
+        print(f"{at}  {e.get('via')}  {e.get('action')}  {what}  {tasks}  {e.get('print') or '-'}  "
+              f"\"{e.get('words')}\"")
     return 0
 
 

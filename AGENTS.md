@@ -24,7 +24,11 @@ read-only; this repo follows its own rules.
   block (its `key_helper`) makes `submit` write a second rules file, `<key>.credit.json`; with no block nothing
   changes. At `run` (the lab plan's Task 7) a job that wants it reserves through the block's `reserve`, `settle`
   and `exhausted` commands (any failure: the plan, one line why), and goes on once on the plan when the API refuses
-  it; the day's cap counts the plan's lines only and warns, never holds (`jobx pause|resume --words`, the owner's)
+  it; the day's cap counts the plan's lines only and warns, never holds (`jobx pause|resume --words`, the owner's).
+  An approval has a size (`jobx approve <chain> --through <n> | --next`, `lanex-chain approve --through <n>`),
+  every approve and cancel is a line in the approvals log (`approvals_log`, `jobx history --approvals`), `jobx
+  queue` shows a chain as one block with the commands that answer it (`--flat`: a line a job), and a task of
+  `Model: none` is script jobs only (its `Allowed:` lines)
 - **`bin/docsx`** reads a repo's docs by their parts (`map`, `section`, `head`; a header of five fields in YAML
   frontmatter, read by a parser of its own; a repo's facts in `.docsx.toml`): one Python file, standard library,
   Python 3.11 or newer, its head the rules it carries, no value of any lab. Its tests are `tests/docsx_test.py`

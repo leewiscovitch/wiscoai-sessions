@@ -34,6 +34,10 @@ with open(rec / name, "a") as f:
 with open(rec / "ALL", "a") as f:
     f.write(name + " " + " ".join(args).replace("\n", " ") + "\n")
 if name == "sudo":
+    for r in json.loads(pathlib.Path(os.environ["FAKE_RULES"]).read_text()).get("sudo", []):
+        if r.get("match", "") in " ".join(args):
+            sys.stderr.write(r.get("err", ""))
+            sys.exit(r.get("rc", 0))
     rest = list(args)
     while rest and rest[0].startswith("-"):
         opt = rest.pop(0)
@@ -111,6 +115,27 @@ Limit: 10m
 ### Task 6: no limit
 
 Model: sonnet · Needs: nothing
+
+Chain: solo · Tasks 7
+
+### Task 7: scripts only
+
+Model: none · Needs: nothing · Limit: 5m
+Allowed: `true`
+Allowed: `echo two`
+Expect: `true` exit 0
+
+### Task 8: none with nothing to run
+
+Model: none · Needs: nothing · Limit: 5m
+Expect: `true` exit 0
+
+### Task 9: none with a Run line
+
+Model: none · Needs: nothing · Limit: 5m
+Run: `ls`
+Allowed: `true`
+Expect: `true` exit 0
 """
 
 SHOW = """chain demo of docs/plan.md: 3 segments, fingerprint 0123456789ab
@@ -185,7 +210,7 @@ class Jobx(unittest.TestCase):
             "deny": ["Bash(scontrol *)", "Bash(sbatch *)", "Bash(sudo *)"],
             "sudo": ["sudo", "-n"], "slurm_user": "slurm", "retry_minutes": 10,
             "seconds_per_minute": 60, "day_cap_usd": 40, "hooks_dir": str(self.tmp / "hooks"),
-            "cgroup_file": str(self.tmp / "cgroup"),
+            "cgroup_file": str(self.tmp / "cgroup"), "approvals_log": str(self.tmp / "approvals.log"),
             # on the machine root's; here the user's own (the fake sudo runs install as the user)
             "rules_owner": pwd.getpwuid(os.getuid()).pw_name, "rules_group": grp.getgrgid(os.getgid()).gr_name}))
 
@@ -548,7 +573,7 @@ class Jobx(unittest.TestCase):
         r = self.jobx("run", key, job=1001)
         self.assertEqual(r.returncode, 0, r.stderr)
         seq = [line.split()[0] + " " + line.split()[1] for line in self.all_calls()
-               if not line.startswith(("squeue", "scontrol show job"))]
+               if not line.startswith(("squeue", "scontrol show job", "lanex-chain status"))]
         self.assertEqual(seq, ["lanex claim", "lanex claim", "lanex-chain begin", "claude -p",
                                "lanex-chain end", "lanex release", "lanex release"])
         claims = self.calls("lanex")
@@ -794,7 +819,7 @@ class Jobx(unittest.TestCase):
         self.chain_ok(approved=False)
         self.jobx("submit", "--chain", "docs/plan.md")
         self.rule("squeue", "", self.SQUEUE)
-        r = self.jobx("queue")
+        r = self.jobx("queue", "--flat")
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertTrue(any("1002" in x and "opus" in x and "licence" in x for x in lines), r.stdout)
@@ -805,7 +830,7 @@ class Jobx(unittest.TestCase):
         self.chain_ok(approved=False)
         self.jobx("submit", "--chain", "docs/plan.md")
         self.rule("squeue", "", self.SQUEUE)
-        r = self.jobx("queue", "--needs-lee")
+        r = self.jobx("queue", "--needs-lee", "--flat")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len(r.stdout.splitlines()), 2, r.stdout)      # held, and stopped behind a miss
         self.assertIn("1003", r.stdout)
@@ -816,11 +841,101 @@ class Jobx(unittest.TestCase):
         self.chain_ok(approved=False)
         self.jobx("submit", "--chain", "docs/plan.md")
         self.rule("squeue", "", self.SQUEUE)
-        lee = self.jobx("queue", "--needs-lee")
-        owner = self.jobx("queue", "--needs-owner")
+        lee = self.jobx("queue", "--needs-lee", "--flat")
+        owner = self.jobx("queue", "--needs-owner", "--flat")
         self.assertEqual(owner.returncode, 0, owner.stderr)
         self.assertEqual(len(owner.stdout.splitlines()), 2, owner.stdout)
         self.assertEqual(owner.stdout, lee.stdout)
+
+    # -- queue by chain (approvals plan Task 1, Part C) -----------------------------------------------------------
+    READY = ['  approve all:        jobx approve demo --lane demo-lane --words "..."',
+             '  approve through N:  jobx approve demo --lane demo-lane --through <1|2|3> --words "..."',
+             '  approve the next:   jobx approve demo --lane demo-lane --next --words "..."',
+             '  cancel:             jobx cancel demo --lane demo-lane --words "..."']
+
+    def sq(self, *rows):
+        self.rules["squeue"] = []
+        self.rule("squeue", "", "".join(f"{j}|{LANE}:{t}|{st}|{why}|\n" for j, t, st, why in rows))
+
+    def test_queue_groups_a_chain(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.sq((1001, 1, "PENDING", "JobHeldAdmin"), (1002, 2, "PENDING", "Dependency"),
+                (1003, 3, "PENDING", "Dependency"), (1004, 3, "PENDING", "Dependency"))
+        r = self.jobx("queue")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertTrue(lines[0].startswith(
+            "chain demo · lane demo-lane · docs/plan.md · 3 tasks · 0123456789ab · held: not approved"), lines[0])
+        places = [next(i for i, x in enumerate(lines) if part in x)
+                  for part in ("Task 3: remove the folder", "ASK: remove out/ now?", "$ rm -r out")]
+        self.assertEqual(places, sorted(places), r.stdout)
+        self.assertTrue(any(x.startswith("      1001  demo-lane:1") and "held for the owner" in x for x in lines),
+                        r.stdout)
+        for line in self.READY:
+            self.assertIn(line, lines)
+
+    def test_queue_after_a_range(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.sq((1003, 3, "PENDING", "JobHeldAdmin"), (1004, 3, "PENDING", "Dependency"))
+        r = self.jobx("queue")
+        lines = r.stdout.splitlines()
+        self.assertTrue(lines[0].endswith("approved through Task 2: Task 3 waits"), lines[0])
+        self.assertIn("  Task 1: not in the queue (passed or ended: jobx history)", lines)
+        self.assertIn('  approve through N:  jobx approve demo --lane demo-lane --through <3> --words "..."', lines)
+
+    def test_queue_stopped_chain(self):
+        self.chain_submitted()
+        self.sq((1003, 3, "PENDING", "DependencyNeverSatisfied"), (1004, 3, "PENDING", "Dependency"))
+        r = self.jobx("queue")
+        lines = r.stdout.splitlines()
+        self.assertIn("stopped: the job before 1003 did not pass", lines[0])
+        self.assertFalse(any(x.startswith("  approve") for x in lines), r.stdout)
+        self.assertTrue(any("jobx answer 1002" in x for x in lines), r.stdout)
+        self.assertTrue(any("jobx cancel demo" in x for x in lines), r.stdout)
+
+    def test_queue_running_chain_has_no_ready_lines(self):
+        self.chain_submitted()
+        self.sq((1001, 1, "RUNNING", "None"), (1002, 2, "PENDING", "Dependency"),
+                (1003, 3, "PENDING", "Dependency"), (1004, 3, "PENDING", "Dependency"))
+        r = self.jobx("queue")
+        lines = r.stdout.splitlines()
+        self.assertTrue(lines[0].endswith("running"), lines[0])
+        self.assertFalse(any(x.startswith("  approve") for x in lines), r.stdout)
+
+    def test_queue_ignores_a_finished_run_of_the_same_chain(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.sq((1005, 1, "PENDING", "JobHeldAdmin"), (1006, 2, "PENDING", "Dependency"),
+                (1007, 3, "PENDING", "Dependency"), (1008, 3, "PENDING", "Dependency"))
+        r = self.jobx("queue")
+        self.assertEqual(sum(x.startswith("chain demo") for x in r.stdout.splitlines()), 1, r.stdout)
+        self.assertNotIn("1001", r.stdout)
+
+    def test_queue_single_jobs_as_today(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.sq((1001, 1, "PENDING", "JobHeldAdmin"), (1002, 2, "PENDING", "Dependency"),
+                (1003, 3, "PENDING", "Dependency"), (1004, 3, "PENDING", "Dependency"),
+                (1005, "script", "PENDING", "JobHeldAdmin"))
+        flat = [x for x in self.jobx("queue", "--flat").stdout.splitlines() if "1005" in x]
+        grouped = [x for x in self.jobx("queue").stdout.splitlines() if "1005" in x]
+        self.assertEqual(len(flat), 1)
+        self.assertEqual(grouped, flat)
+
+    def test_queue_needs_owner_grouped(self):
+        self.chain_ok(approved=False)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.sq((1001, 1, "PENDING", "JobHeldAdmin"), (1002, 2, "PENDING", "Dependency"),
+                (1003, 3, "PENDING", "Dependency"), (1004, 3, "PENDING", "Dependency"),
+                (1005, "script", "RUNNING", "None"))
+        r = self.jobx("queue", "--needs-owner")
+        self.assertTrue(r.stdout.startswith("chain demo"), r.stdout)
+        self.assertNotIn("1005", r.stdout)
 
     def test_show(self):
         key = self.submit_and_key("1")
@@ -858,6 +973,20 @@ class Jobx(unittest.TestCase):
             for i, b in enumerate(booked):
                 f.write(json.dumps({"day": day, "job": 900 + i, "cost": b, "booked": b}) + "\n")
 
+    def log_lines(self):
+        p = self.tmp / "approvals.log"
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def status(self, text):
+        self.rules["lanex-chain"] = [r for r in self.rules.get("lanex-chain", []) if r["match"] != "status"]
+        self.rule("lanex-chain", "status", text)
+
+    def chain_held(self, *held, approved=False):
+        self.chain_ok(approved=approved)
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.clear_rec()
+        self.held_in_squeue(*held)
+
     def hook(self):
         d = self.tmp / "hooks"
         d.mkdir(exist_ok=True)
@@ -885,7 +1014,8 @@ class Jobx(unittest.TestCase):
         seq = [x for x in self.all_calls() if x.startswith(("scontrol update", "sudo"))]
         self.assertIn("Approve as is", seq[0])
         self.assertTrue(seq[0].startswith("scontrol update JobId=1001 Comment="), seq)
-        self.assertEqual(self.calls("sudo")[-1], ["-n", "-u", "slurm", "scontrol", "release", "1001"])
+        self.assertEqual([x for x in self.calls("sudo") if "tee" not in x][-1],     # then the approvals log's line
+                         ["-n", "-u", "slurm", "scontrol", "release", "1001"])
         self.assertIn("$ sudo -n -u slurm scontrol release 1001", r.stdout)   # the Slurm line it ran
         self.assertIn("Approve as is", json.dumps(json.loads((self.state / "jobs/1001.json").read_text())))
 
@@ -943,6 +1073,264 @@ class Jobx(unittest.TestCase):
         self.held_in_squeue(1001, 1002, 1003, 1004)
         self.assertEqual(self.jobx("approve", "demo", "--words", "yes").returncode, 1)
         self.assertEqual(self.releases(), [])
+
+    # -- approve --through / --next, the approvals log (approvals plan Task 1) -----------------------------------
+    def lc_approves(self):
+        return [c for c in self.calls("lanex-chain") if c[0] == "approve"]
+
+    def test_approve_through(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--through", "2", "--words", "the first two")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(self.releases()), ["1001", "1002"])
+        self.assertEqual(self.lc_approves()[0][-4:], ["--lane", LANE, "--through", "2"])
+        self.assertEqual(len(self.comments()), 2)
+        for cm in self.comments():
+            self.assertIn("the first two [demo 1-2 of 3, 0123456789ab, shell]", " ".join(cm))
+        self.assertIn("Task 3 waits", r.stdout)
+        self.assertIn(f"jobx approve demo --lane {LANE}", r.stdout)
+
+    def test_approve_all_is_todays_call(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--words", "yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.lc_approves(), [["approve", "docs/plan.md", "demo", "--words", "yes", "--lane", LANE]])
+        self.assertEqual(len(self.releases()), 4)
+        for cm in self.comments():
+            self.assertIn("[demo 1-3 of 3, 0123456789ab, shell]", " ".join(cm))
+
+    def test_approve_next(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--next", "--words", "one")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.releases(), ["1001"])
+        self.assertEqual(self.lc_approves()[0][-2:], ["--through", "1"])
+
+    def test_approve_next_after_a_range(self):
+        self.chain_held(1002, 1003, 1004)
+        self.status("chain demo (docs/plan.md): running\napproved through Task 1 of 3\nTask 1: pass\nTask 2: open\n"
+                    "Task 3: open\n")
+        r = self.jobx("approve", "demo", "--next", "--words", "the second")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.releases(), ["1002"])
+        self.assertEqual(self.lc_approves()[0][-2:], ["--through", "2"])
+
+    def test_approve_through_takes_a_whole_task(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--through", "3", "--words", "all")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(self.releases()), ["1001", "1002", "1003", "1004"])
+
+    def test_approve_through_unknown_task(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--through", "7", "--words", "x")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.releases(), [])
+        self.assertEqual(self.lc_approves(), [])
+
+    def test_approve_through_and_next_together(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--through", "2", "--next", "--words", "x")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.releases(), [])
+
+    def test_approve_through_on_a_job_id(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.held_in_squeue(1001)
+        r = self.jobx("approve", "1001", "--through", "2", "--words", "x")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.releases(), [])
+
+    def test_approve_through_nothing_left(self):
+        self.chain_held(1003, 1004)
+        self.status("chain demo (docs/plan.md): running\napproved through Task 2 of 3\nTask 1: pass\nTask 2: pass\n"
+                    "Task 3: open\n")
+        r = self.jobx("approve", "demo", "--through", "2", "--words", "x")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("released already", r.stderr)
+        self.assertEqual(self.releases(), [])
+
+    def test_approve_through_again_releases_the_rest(self):
+        self.chain_held(1002, 1003, 1004)
+        self.status("chain demo (docs/plan.md): approved\napproved through Task 2 of 3\nTask 1: open\nTask 2: open\n"
+                    "Task 3: open\n")
+        r = self.jobx("approve", "demo", "--through", "2", "--words", "x")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.releases(), ["1002"])
+        self.assertEqual(self.lc_approves(), [])
+
+    def test_approve_writes_the_log(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--through", "2", "--words", "the first two", "--via", "session:coord")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = self.log_lines()
+        self.assertEqual(len(lines), 1, lines)
+        e = lines[0]
+        self.assertEqual((e["action"], e["via"], e["lane"], e["chain"], e["print"], e["tasks"], e["jobs"], e["words"]),
+                         ("approve", "session:coord", LANE, "demo", "0123456789ab", ["1", "2"], [1001, 1002],
+                          "the first two"))
+        self.assertIsNone(e["from"])
+        datetime.datetime.fromisoformat(e["at"])
+        self.assertTrue(any("tee" in c and "-a" in c for c in self.calls("sudo")))
+
+    def test_approve_a_job_writes_the_log(self):
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.clear_rec()
+        self.held_in_squeue(1001)
+        r = self.jobx("approve", "1001", "--words", "ok")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        e = self.log_lines()
+        self.assertEqual(len(e), 1, e)
+        self.assertEqual((e[0]["chain"], e[0]["jobs"], e[0]["via"]), (None, [1001], "shell"))
+        self.assertTrue(" ".join(self.comments()[-1]).endswith("[shell]"), self.comments())
+
+    def test_cancel_writes_the_log(self):
+        self.chain_submitted()
+        self.rule("squeue", "%i|%j", "".join(f"{j}|{LANE}:x|PENDING|Dependency|\n" for j in (1002, 1003, 1004)))
+        r = self.jobx("cancel", "demo", "--words", "not now")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        e = self.log_lines()
+        self.assertEqual(len(e), 1, e)
+        self.assertEqual((e[0]["action"], e[0]["jobs"], e[0]["words"]), ("cancel", [1002, 1003, 1004], "not now"))
+
+    def test_bad_via(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--words", "x", "--via", "x y")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.releases(), [])
+
+    def test_log_unwritable(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        self.rule("sudo", "tee", "", 1, err="Permission denied")
+        r = self.jobx("approve", "demo", "--words", "yes")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(len(self.releases()), 4)
+        self.assertIn("approvals log", r.stderr)
+
+    def test_history_approvals(self):
+        self.test_approve_through()
+        r = self.jobx("history", "--approvals")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(len(lines), 1, r.stdout)
+        for part in ("approve", f"{LANE}:demo", "Tasks 1-2", "0123456789ab", "the first two"):
+            self.assertIn(part, lines[0])
+        self.assertEqual(self.calls("sacct"), [])
+
+    def test_run_end_of_the_approved_range_tells_the_owner(self):
+        hooked = self.hook()
+        self.chain_ok()
+        self.jobx("submit", "--chain", "docs/plan.md")
+        key = self.key_of(1001)
+        self.clear_rec()
+        self.claude_ok()
+        self.status("chain demo (docs/plan.md): running\napproved through Task 1 of 3\nTask 1: pass\nTask 2: open\n"
+                    "Task 3: open\n")
+        self.sq((1002, 2, "PENDING", "JobHeldAdmin"), (1003, 3, "PENDING", "Dependency"))
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("held 1002", hooked.read_text())
+        states = [c for c in self.calls("lanex") if c[:1] == ["state"]]
+        self.assertTrue(states and states[-1][1:3] == [LANE, "waiting"], self.calls("lanex"))
+        self.assertIn("waits for the next approval", json.dumps(json.loads((self.state / "jobs/1002.json").read_text())))
+
+    # -- Model: none (approvals plan Task 1, Part D) ---------------------------------------------------------------
+    def test_model_none_has_no_claude_job(self):
+        r = self.jobx("submit", "docs/plan.md", "7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.submitted(), [1001, 1002])
+        for j in (1001, 1002):
+            spec = json.loads((self.rulesdir / f"{self.key_of(j)}.job.json").read_text())
+            self.assertEqual(spec["kind"], "script")
+            self.assertNotIn("--licenses", self.script(j))
+        self.assertEqual(sorted(self.holds()), ["1001", "1002"])
+        self.assertIn("#SBATCH --dependency=afterok:1001", self.script(1002))
+
+    def test_model_none_in_a_chain_opens_and_closes_the_gate(self):
+        self.rule("lanex-chain", "show", "chain solo of docs/plan.md: 1 segments, fingerprint aaaaaaaaaaaa\n"
+                                         "Task 7: scripts only  none  needs nothing  limit 5m\n")
+        self.rule("lanex-chain", "status", "chain solo (docs/plan.md): approved\nTask 7: open\n")
+        r = self.jobx("submit", "--chain", "docs/plan.md", "solo")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.submitted(), [1001, 1002])
+        s1 = json.loads((self.rulesdir / f"{self.key_of(1001)}.job.json").read_text())
+        s2 = json.loads((self.rulesdir / f"{self.key_of(1002)}.job.json").read_text())
+        self.assertEqual((s1["begin"], s1["end"]), (True, False))
+        self.assertEqual((s2["begin"], s2["end"]), (False, True))
+        self.assertEqual(self.holds(), [])
+
+    def test_model_none_without_allowed(self):
+        r = self.jobx("submit", "docs/plan.md", "8")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("Model: none", r.stderr)
+        self.assertIn("Allowed:", r.stderr)
+        self.assertEqual(self.submitted(), [])
+
+    def test_model_none_with_run_lines(self):
+        r = self.jobx("submit", "docs/plan.md", "9")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.submitted(), [])
+
+    # -- the final review's findings (approvals Task 1) --------------------------------------------------------
+    def test_approve_range_reads_the_task_from_the_rules_not_the_index(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        idx = json.loads((self.state / "jobs/1004.json").read_text())
+        idx["task"] = "1"                                 # a job rewrote another's index (the user's file)
+        (self.state / "jobs/1004.json").write_text(json.dumps(idx))
+        r = self.jobx("approve", "demo", "--next", "--words", "one")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.releases(), ["1001"])
+
+    def test_approve_a_half_release_still_logs_what_went(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        self.rule("sudo", "release 1002", "", 1, err="boom")
+        r = self.jobx("approve", "demo", "--words", "yes")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        e = self.log_lines()
+        self.assertEqual(len(e), 1, e)
+        self.assertEqual(e[0]["jobs"], [1001])
+
+    def test_run_end_of_the_range_after_an_answer(self):
+        hooked = self.hook()
+        self.chain_ok()
+        self.jobx("submit", "--chain", "docs/plan.md")
+        self.clear_rec()
+        self.ended(1001)
+        self.rule("lanex-chain", "answer", "Task 1: answered, begin 1 may run again\n")
+        self.jobx("answer", "1001", "--words", "again")            # 1005, Task 1 anew; 1002 waits on it
+        key = self.key_of(1005)
+        self.clear_rec()
+        self.claude_ok()
+        self.status("chain demo (docs/plan.md): running\napproved through Task 1 of 3\nTask 1: pass\nTask 2: open\n"
+                    "Task 3: open\n")
+        self.sq((1002, 2, "PENDING", "JobHeldAdmin"), (1003, 3, "PENDING", "Dependency"))
+        r = self.jobx("run", key, job=1005)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("held 1002", hooked.read_text())
+        self.assertTrue(any(c[:3] == ["state", LANE, "waiting"] for c in self.calls("lanex")), self.calls("lanex"))
+
+    def test_submit_a_chain_approved_part_way_holds_the_rest(self):
+        self.chain_ok()
+        self.status("chain demo (docs/plan.md): approved\napproved through Task 1 of 3\nTask 1: open\nTask 2: open\n"
+                    "Task 3: open\n")
+        r = self.jobx("submit", "--chain", "docs/plan.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(self.holds()), ["1002", "1003", "1004"])
+        spec = json.loads((self.rulesdir / f"{self.key_of(1002)}.job.json").read_text())
+        self.assertEqual(spec["hold"], "chain")
+
+    def test_cancel_runs_lanex_chain_cancel_before_the_log(self):
+        self.chain_submitted()
+        self.rule("squeue", "%i|%j", "".join(f"{j}|{LANE}:x|PENDING|Dependency|\n" for j in (1002, 1003, 1004)))
+        self.rule("sudo", "tee", "", 1, err="Permission denied")
+        r = self.jobx("cancel", "demo", "--words", "drop it")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn(["cancel", "--words", "drop it", "--lane", LANE], self.calls("lanex-chain"))
+
+    def test_via_with_a_newline_refused(self):
+        self.chain_held(1001, 1002, 1003, 1004)
+        r = self.jobx("approve", "demo", "--words", "x", "--via", "shell\n")
+        self.assertEqual(r.returncode, 2, r.stderr)
 
     # -- inside a job, by the cgroup too -----------------------------------------------------------------------
     def test_refuses_inside_a_job_by_its_cgroup(self):
@@ -1243,7 +1631,8 @@ class Jobx(unittest.TestCase):
 
     def seq(self):
         return [line.split()[0] + (" " + line.split()[1] if line.split()[0].startswith("lanex") else "")
-                for line in self.all_calls() if not line.startswith(("squeue", "scontrol show job", "sudo"))]
+                for line in self.all_calls()
+                if not line.startswith(("squeue", "scontrol show job", "sudo", "lanex-chain status"))]
 
     def ledger(self):
         return [json.loads(x) for x in (self.state / "ledger").read_text().splitlines()]
