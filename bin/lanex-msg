@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""lanex msg: a message box between sessions, in a PostgreSQL database (design 2026-12-14-msgbus-design.md, plan
+2026-12-14-msgbus.md). Reached as `lanex msg ...`; the session program's hooks call it as `lanex-msg hook <event>`.
+
+  lanex msg init      make the box's tables and trigger in the database msg.conf names (idempotent); prints
+                      `schema <n>`
+  lanex msg status    can the database be reached, the schema, the watcher's age, the unread count
+  lanex msg --help    this text
+
+Built so far: init and status (Task 1). send, read, ack, list, coordinator, watch, hook and wait come in the
+plan's later tasks.
+
+Settings: $LANEX_HOME/msg.conf (LANEX_HOME defaults to ~/.local/state/lanex), `key=value` lines, `#` a comment:
+  service=<a PostgreSQL service name>   needed; the client's own files (pg_service.conf, .pgpass, the
+                                        certificate) hold the host, the check and the password
+  lanes=<lane>,<lane>                   optional: the hooks act for these lanes only (a trial on one lane)
+
+Exit codes (as lanex): 0 done, 1 refused, 2 usage, 3 its own state (no box here, the database cannot be
+reached, msg.conf without service=), 4 not shown in time.
+
+What it carries and why:
+- With no msg.conf every command says `lanex msg: no box here` and exits 3 (and every hook is silent): a project
+  that does not adopt the box changes nothing
+- Every value reaches SQL as a psql variable (`-v name=value`, `:'name'` in a script on stdin), never by string
+  formatting: a message's text is anything a session writes. psql always runs as `-X -q -At -v ON_ERROR_STOP=1`
+  (no ~/.psqlrc, quiet, unaligned, one error stops the script), and every query prints its rows as one JSON object
+  a line, so nothing depends on psql's table format
+- A command's connect limit is three seconds (PGCONNECT_TIMEOUT=3): a box that is down is said at once, and the
+  sender uses the session tools' message instead. The psql this program starts is killed by its own PID at the
+  deadline: never by name
+- Python with the standard library only, as bin/jobx and bin/docsx: quoting text into SQL and reading a hook's JSON
+  are both unsafe in bash
+"""
+import json
+import os
+import subprocess
+import sys
+
+USAGE = "usage: lanex msg init | status | --help"
+
+SCHEMA = 1
+
+INIT_SQL = r"""
+begin;
+create table if not exists messages (
+  id           bigint generated always as identity primary key,
+  sent         timestamptz not null default now(),
+  from_lane    text not null,
+  from_session text not null default '',
+  from_host    text not null,
+  to_lane      text not null,
+  kind         text not null default 'note' check (kind in ('note','question','answer','task','nudge')),
+  urgency      text not null default 'next' check (urgency in ('next','later','stop')),
+  body         text not null check (char_length(body) between 1 and 4000),
+  reply_to     bigint references messages (id),
+  owner_words  text not null default '' check (char_length(owner_words) <= 1000),
+  shown        timestamptz, shown_by text, shown_to text,
+  reshown      timestamptz,
+  acked        timestamptz, ack_note text,
+  expires      timestamptz
+);
+create index if not exists messages_unshown on messages (to_lane) where shown is null;
+create index if not exists messages_unacked on messages (to_lane) where shown is not null and acked is null;
+create or replace function lanex_msg_notify() returns trigger language plpgsql as $$
+begin
+  perform pg_notify('lanex_msg', new.to_lane);
+  return null;
+end;
+$$;
+drop trigger if exists messages_notify on messages;
+create trigger messages_notify after insert on messages for each row execute function lanex_msg_notify();
+create table if not exists msg_schema (version int not null);
+insert into msg_schema (version) select :'schema'::int where not exists (select 1 from msg_schema);
+commit;
+select json_build_object('version', max(version)) from msg_schema;
+"""
+
+STATUS_SQL = r"""
+select to_regclass('msg_schema') is not null as has_schema \gset
+\if :has_schema
+select json_build_object('schema', max(version)) from msg_schema;
+\else
+select json_build_object('schema', null);
+\endif
+"""
+
+
+class BoxDown(Exception):
+    """The database could not be reached, or did not answer in time."""
+
+
+class BoxError(Exception):
+    """The database answered with an error (a statement of this program failed)."""
+
+
+def die(code, text):
+    """One line on stderr, `lanex msg: <text>`, and the exit code."""
+    print(f"lanex msg: {text}", file=sys.stderr)
+    sys.exit(code)
+
+
+def lanex_home():
+    return os.environ.get("LANEX_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state", "lanex")
+
+
+def conf():
+    """msg.conf as a dict; exit 3 `no box here` without it, exit 3 without its service= line."""
+    path = os.path.join(lanex_home(), "msg.conf")
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        die(3, "no box here")
+    except OSError as e:
+        die(3, f"cannot read {path}: {e.strerror}")
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        out[key.strip()] = value.strip()
+    if not out.get("service"):
+        die(3, f"{path} has no service= line")
+    return out
+
+
+def sql(script, variables, timeout, statement_ms=None, settings=None):
+    """Run a script through psql on the box; each output line is one JSON object, returned as a list of dicts.
+
+    Every value comes in as a psql variable. Raises BoxDown when the connection fails or the deadline passes (the
+    psql started here is killed by its PID first), BoxError when a statement fails."""
+    settings = settings or conf()
+    env = dict(os.environ)
+    env["PGSERVICE"] = settings["service"]
+    env["PGCONNECT_TIMEOUT"] = "3"
+    if statement_ms is not None:
+        env["PGOPTIONS"] = f"-c statement_timeout={int(statement_ms)}"
+    cmd = ["psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1"]
+    for name, value in variables.items():
+        cmd += ["-v", f"{name}={value}"]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                        text=True, encoding="utf-8", env=env)
+    except OSError as e:
+        raise BoxDown(f"cannot start psql: {e.strerror}") from None
+    try:
+        out, err = proc.communicate(script, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise BoxDown(f"no answer within {timeout:g} s") from None
+    if proc.returncode == 2:
+        raise BoxDown(last_line(err) or "the connection failed")
+    if proc.returncode != 0:
+        raise BoxError(last_line(err) or f"psql exited {proc.returncode}")
+    rows = []
+    for line in out.splitlines():
+        if line.strip():
+            rows.append(json.loads(line))
+    return rows
+
+
+def last_line(text):
+    """The last non-empty line of psql's stderr, without its `psql: ` and `error: ` heads."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    line = lines[-1]
+    for head in ("psql: ", "error: ", "ERROR:  ", "FATAL:  "):
+        if line.startswith(head):
+            line = line[len(head):]
+    return line
+
+
+def box_sql(settings, script, variables=None, timeout=10, statement_ms=None):
+    """sql() for a command: a failure is one line and exit 3, naming the service."""
+    try:
+        return sql(script, variables or {}, timeout, statement_ms, settings)
+    except BoxDown as e:
+        die(3, f"the database cannot be reached (service {settings['service']}): {e}")
+    except BoxError as e:
+        die(3, f"the database refused (service {settings['service']}): {e}")
+
+
+def cmd_init(args):
+    if args:
+        die(2, USAGE)
+    settings = conf()
+    rows = box_sql(settings, INIT_SQL, {"schema": SCHEMA}, timeout=30)
+    print(f"schema {rows[-1]['version']}")
+    return 0
+
+
+def cmd_status(args):
+    if args:
+        die(2, USAGE)
+    settings = conf()
+    rows = box_sql(settings, STATUS_SQL)
+    schema = rows[-1]["schema"] if rows else None
+    print(f"service: {settings['service']}")
+    print("database: reachable")
+    print(f"schema: {schema}" if schema else "schema: none (lanex msg init)")
+    # The watcher's age comes with the watcher (Task 3), the unread counts with send (Task 2).
+    print("watcher: none")
+    print("unread: 0")
+    return 0
+
+
+COMMANDS = {"init": cmd_init, "status": cmd_status}
+
+
+def main(argv):
+    if not argv:
+        die(2, USAGE)
+    if argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    command = COMMANDS.get(argv[0])
+    if command is None:
+        die(2, f"unknown command {argv[0]!r}; {USAGE}")
+    return command(argv[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
