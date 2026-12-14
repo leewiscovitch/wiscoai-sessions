@@ -148,9 +148,16 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   file does. Each job's rules carry the id and its step; the comment and the approvals log name the id; `approve`
   refuses a manifest replaced since, or a pinned file main changed since. At submit, refused (exit 1, every one
   named; `preview` lists them all and submits nothing): a command of the settings' `forbidden` ({pattern, why});
-  an ansible-playbook with no --limit, or a --limit part no `Touches: host` names (a negation narrows and
-  passes); the tofu wrapper (`tofu_wrapper`) with a verb not in `tofu_verbs` or a folder of `tofu_held`. A
-  `Touches:` line of another kind, or a guest without its id: exit 2. Why: the owner approves what was shown.
+  a command the checks cannot read (made at run time, `$...`; through a shell's -c or a wrapper such as env, sudo,
+  timeout, xargs; a `cd` out of the repo); a command path not on main (it could appear later, unpinned); ansible
+  other than ansible-playbook as the command itself; a playbook with no --limit, more than one, a file, an empty
+  part, only negations, a part no `Touches: host` names, or `-i`; tofu other than the wrapper (`tofu_wrapper`,
+  after any `cd`), or the wrapper with a verb not in `tofu_verbs` or a folder of `tofu_held`. A `Touches:` line
+  of another kind, or a guest without its id: exit 2. An approved chain submitted again runs unheld only under
+  the manifest it was approved with (the same id; lanex-chain's fingerprint does not cover the pinned files):
+  else every job is held for a new approval. A single task of an approved chain (`submit <plan> <task>`) carries
+  the chain's id and its steps, and is refused when the task is not the approved one. Why: the owner approves
+  what was shown, and only that runs. (A fable review on 2026-12-14 found the ways round the first version.)
 - Step 0 of `run` (before the claims and the gate) for a job with an approval id: the manifest still has that id,
   the job's step worked out again from the plan in the worktree is the manifest's, `git diff <commit> -- <pinned>`
   is empty, and each `Touches: guest` passes the settings' `guest_check` (a project's command: <name> <id>
@@ -481,7 +488,7 @@ def touches_of(t):
     """`Touches: <kind> <name> [<id>] [on <node>]` -> [{kind, name, id, node}]; another kind: exit 2."""
     out = []
     for v in t.get("Touches") or []:
-        w = v.split()
+        w = [x.strip("`") for x in v.split()]
         if len(w) < 2 or w[0] not in ("guest", "host", "file", "state"):
             raise Refused(2, f"Touches: {v}: a kind (guest, host, file, state) and a name")
         e = {"kind": w[0], "name": w[1], "id": None, "node": None}
@@ -816,7 +823,8 @@ class Submitter:
         needs = [x for x in needs if "licence" not in x]
         allowed = [unquote(x) for x in t["Allowed"]]
         base = {"plan": self.plan, "task": n, "title": t["title"], "text": t["text"], "checks": t["checks"],
-                "limit": t["Limit"], "chain": chain, "needs": needs, "touches": touches_of(t),
+                "limit": t["Limit"], "chain": chain, "needs": needs,
+                "touches": touches_of(t) if chain is not None else [],
                 "writes": t["Writes"] if t.get("Writes") is not None else ["docs/log/*"]}
         total = mins + self.c["margin_minutes"]
         ask = "; ".join(t["Ask"])
@@ -863,7 +871,8 @@ def _script_task(self, n, t, mins, after=None, chain=None, approved=False):
     allowed = [unquote(x) for x in t["Allowed"]]
     needs = [x for x in needs_of(t.get("Needs")) if "licence" not in x]
     base = {"plan": self.plan, "task": n, "title": t["title"], "text": t["text"], "checks": t["checks"],
-            "limit": t["Limit"], "chain": chain, "needs": needs, "touches": touches_of(t),
+            "limit": t["Limit"], "chain": chain, "needs": needs,
+                "touches": touches_of(t) if chain is not None else [],
                 "writes": t["Writes"] if t.get("Writes") is not None else ["docs/log/*"]}
     total = mins + self.c["margin_minutes"]
     jid = after
@@ -959,9 +968,18 @@ def cmd_submit(c, args):
             raise Refused(refused[0][0], refused[0][1] + "; nothing submitted")
         s = Submitter(c, lane, repo, clone, plan, fp.group(1) if fp else None, flag)
         m = make_manifest(c, clone, name, plan, lane, repo, s.fingerprint, order, tasks)
+        aid = approval_id(m)
+        if approved:
+            # lanex-chain's approval covers its fingerprint, not the pinned files: the chain stays approved only for
+            # the manifest it was approved under (the same id), else every job is held for a new approval
+            prev = read_manifest(c, lane, name)
+            if prev is None or approval_id(prev) != aid:
+                approved = False
+                print(f"chain {name}: approved under {approval_id(prev)[:12] if prev else 'no manifest'}, this is "
+                      f"{aid[:12]}: every job is held for the owner's approval")
         put_root(c, manifest_file(c, lane, name).name, m, folder=c["chains_dir"])
-        s.approval, s.manifest = approval_id(m), manifest_file(c, lane, name).name
-        print(f"chain {name}: approval id {s.approval[:12]} (the manifest {manifest_file(c, lane, name)})")
+        s.approval, s.manifest = aid, manifest_file(c, lane, name).name
+        print(f"chain {name}: approval id {aid[:12]} (the manifest {manifest_file(c, lane, name)})")
         last = None
         upto = order.index(cur["through"]) if approved and cur.get("through") in order else len(order) - 1
         for i, n in enumerate(order):
@@ -979,8 +997,22 @@ def cmd_submit(c, args):
     # for any other, and its begin refuses one
     cur = chain_state(lane, clone)
     if cur and cur["approved"] and cur["plan"] == plan and pos[1] in cur["tasks"]:
-        Submitter(c, lane, repo, clone, plan, credit_flag=flag).task_jobs(pos[1], tasks[pos[1]], after,
-                                                                          chain=cur["name"], approved=True)
+        s = Submitter(c, lane, repo, clone, plan, credit_flag=flag)
+        prev = read_manifest(c, lane, cur["name"])
+        if prev is not None:
+            # a task of an approved chain with a manifest: its jobs carry the chain's approval id and their steps,
+            # and the task must still be the approved one (step 0 checks it again at the run)
+            refused = chain_refusals(c, [pos[1]], tasks, s.check)
+            if refused:
+                raise Refused(refused[0][0], refused[0][1] + "; nothing submitted")
+            first = next((i for i, st in enumerate(prev.get("steps", [])) if st.get("task") == pos[1]), None)
+            now = steps_of([pos[1]], tasks)
+            if first is None or prev["steps"][first:first + len(now)] != now:
+                raise Refused(1, f"Task {pos[1]} is not the one the chain {cur['name']} was approved with: nothing "
+                                 "submitted (cancel the chain, submit it again, a new approval)")
+            s.approval, s.manifest, s.step = approval_id(prev), manifest_file(c, lane, cur["name"]).name, first
+            s.fingerprint = prev.get("print")
+        s.task_jobs(pos[1], tasks[pos[1]], after, chain=cur["name"], approved=True)
     else:
         Submitter(c, lane, repo, clone, plan, credit_flag=flag).task_jobs(pos[1], tasks[pos[1]], after)
     return 0
@@ -1196,16 +1228,40 @@ def segments(cmd):
     return [x for x in out if x]
 
 
-def limit_of(words):
-    """An ansible-playbook's --limit / -l value in a command's words, or None."""
-    for i, w in enumerate(words):
-        if w in ("-l", "--limit") and i + 1 < len(words):
-            return words[i + 1]
+# ansible-playbook's options that take a value (the next word): their values are never read as a limit
+AP_VALUE = {"-i", "--inventory", "--inventory-file", "-e", "--extra-vars", "-t", "--tags", "--skip-tags", "-u",
+            "--user", "-f", "--forks", "-M", "--module-path", "-c", "--connection", "-T", "--timeout", "--vault-id",
+            "--vault-password-file", "--private-key", "--key-file", "--become-user", "--become-method",
+            "--start-at-task", "--ssh-common-args", "--ssh-extra-args", "--scp-extra-args", "--sftp-extra-args",
+            "-l", "--limit"}
+CHAIN_SHELLS = {"bash", "sh", "dash", "zsh", "ksh"}
+CHAIN_WRAPPERS = {"env", "sudo", "timeout", "nohup", "nice", "xargs", "eval", "exec", "command", "time", "stdbuf",
+            "setsid", "flock", "watch", "ionice", "chroot", "su", "runuser", "builtin", "source", "."}
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def limits_of(words):
+    """An ansible-playbook's --limit / -l values, read as ansible reads them (an option's value is not an option),
+    or a refusal's words: [values] | str."""
+    out, i = [], 1
+    while i < len(words):
+        w = words[i]
+        if w in ("-l", "--limit"):
+            if i + 1 >= len(words):
+                return f"{w} with no value"
+            out.append(words[i + 1])
+            i += 2
+            continue
         if w.startswith("--limit="):
-            return w[8:]
-        if w.startswith("-l") and len(w) > 2 and not w.startswith("--"):
-            return w[2:]
-    return None
+            out.append(w[8:])
+        elif w in AP_VALUE:
+            i += 1
+        elif w.startswith("-l") and not w.startswith("--"):
+            out.append(w[2:])
+        elif re.match(r"^-[A-Za-z]{2,}$", w) and "l" in w[1:] and w[1] not in "eitucfMT":
+            return f"the combined short options {w} (write -l on its own)"
+        i += 1
+    return out
 
 
 def commands_of(t):
@@ -1213,17 +1269,27 @@ def commands_of(t):
 
 
 def command_refusals(c, n, t):
-    """What a chain's task may not run (exit 1 at submit, each named): a command of the settings' `forbidden`
-    list; an ansible-playbook with no --limit, or a --limit naming a host no `Touches: host` line names; the tofu
-    wrapper with a verb not in `tofu_verbs`, or a folder of `tofu_held`. Why: the owner approves what the chain
-    shows, and a playbook with no limit, or a plan made at run time, shows nothing of what it will change."""
+    """What a chain's task may not run (exit 1 at submit, each named; the approvals design's parts 1 and 7):
+    - a command of the settings' `forbidden` list
+    - a command the checks cannot read: a word that is not a plain command (`$...`), one run through a shell's -c
+      or a wrapper (env, sudo, timeout, xargs, eval ...), a `cd` to a place not written in the repo
+    - ansible-playbook other than as the command itself, ansible ad hoc or ansible-pull; a playbook with no
+      --limit, more than one, `@file`, an empty part, only negations, a part no `Touches: host` line names, or an
+      inventory of its own (-i)
+    - tofu other than as the wrapper (`tofu_wrapper`, after any `cd`); the wrapper with a verb not in `tofu_verbs`
+      or a folder of `tofu_held`
+    Why: the owner approves what the chain shows; a playbook with no limit, or a command assembled at run time,
+    shows nothing of what it will change."""
     out = []
     try:
         hosts = {e["name"] for e in touches_of(t) if e["kind"] == "host"}
     except Refused as e:
         return [f"Task {n}: {e}"]
-    wrapper = c.get("tofu_wrapper") or ""
+    wrapper = os.path.normpath(c["tofu_wrapper"]) if c.get("tofu_wrapper") else ""
+    tofu_word = re.compile(r"(^|/)tofu(/|$)")
     for cmd in commands_of(t):
+        def no(why):
+            out.append(f"Task {n}: `{cmd}`: {why}")
         for f in c.get("forbidden") or []:
             try:
                 hit = re.search(f.get("pattern", "(?!)"), cmd)
@@ -1231,33 +1297,81 @@ def command_refusals(c, n, t):
                 hit = None
                 out.append(f"the setting forbidden has a pattern that is no regular expression: {f.get('pattern')}")
             if hit:
-                out.append(f"Task {n}: `{cmd}` is forbidden in a chain: {f.get('why', 'the settings say so')}")
+                no(f"forbidden in a chain: {f.get('why', 'the settings say so')}")
         segs = segments(cmd)
         if segs is None:
-            out.append(f"Task {n}: `{cmd}` cannot be read as a command line")
+            no("cannot be read as a command line")
             continue
+        base = ""
         for words in segs:
-            names = [os.path.basename(w) for w in words]
-            if "ansible-playbook" in names:
-                lim = limit_of(words)
-                if lim is None:
-                    out.append(f"Task {n}: `{cmd}` has no --limit: a playbook in a chain names its hosts")
+            while words and ASSIGN.match(words[0]):
+                words = words[1:]
+            if not words:
+                continue
+            exe = words[0]
+            if exe == "cd":
+                to = words[1] if len(words) > 1 else ""
+                if not to or to.startswith(("/", "~", "-")) or "$" in to or ".." in to.split("/"):
+                    no(f"`cd {to}`: a chain's cd names a folder of the repo")
+                    base = None
+                elif base is not None:
+                    base = os.path.normpath(os.path.join(base, to))
+                continue
+            if exe.startswith("$") or "`" in exe:
+                no(f"the command {exe} is made at run time")
+                continue
+            name = os.path.basename(exe)
+            if name in CHAIN_WRAPPERS:
+                no(f"runs through {name}: write the command itself")
+                continue
+            if name in CHAIN_SHELLS and any(w.startswith("-") and "c" in w.lstrip("-") for w in words[1:]):
+                no(f"runs through {name} -c: write the command itself")
+                continue
+            path = os.path.normpath(os.path.join(base, exe)) if base is not None else None
+            is_wrapper = bool(wrapper) and path == wrapper
+            rest = words[1:]
+            if name in ("ansible", "ansible-pull", "ansible-console") or any(
+                    "ansible-playbook" in w or re.search(r"(^|/)ansible(-pull|-console)?$", w) for w in rest):
+                no("ansible in a chain is ansible-playbook as the command itself")
+                continue
+            if not is_wrapper and (tofu_word.search(exe) or name == "tofu" or any(
+                    tofu_word.search(w) or (wrapper and wrapper in w) for w in rest
+                    if not w.startswith("-var-file="))):
+                no(f"tofu in a chain is only `{wrapper or '(no wrapper set)'} <folder> <verb>` as the command")
+                continue
+            if name == "ansible-playbook":
+                lims = limits_of(words)
+                if isinstance(lims, str):
+                    no(lims)
                     continue
-                for part in re.split(r"[,:]", lim):
-                    part = part.lstrip("&")
-                    if not part or part.startswith("!"):
-                        continue
-                    if part not in hosts:
-                        out.append(f"Task {n}: `{cmd}` limits to {part}, which no `Touches: host` line names")
-            if wrapper and wrapper in words:
-                i = words.index(wrapper)
-                folder = words[i + 1] if i + 1 < len(words) else ""
-                verb = words[i + 2] if i + 2 < len(words) else ""
+                if any(w in ("-i", "--inventory", "--inventory-file") or w.startswith("--inventory=") or
+                       (w.startswith("-i") and not w.startswith("--")) for w in rest):
+                    no("an inventory of its own (-i): a chain uses the project's")
+                if not lims:
+                    no("no --limit: a playbook in a chain names its hosts")
+                    continue
+                if len(lims) > 1:
+                    no("more than one --limit: ansible takes the last; name the hosts once")
+                    continue
+                lim = lims[0]
+                parts = [x.lstrip("&") for x in re.split(r"[,:]", lim)]
+                if lim.startswith("@") or any(not x for x in parts):
+                    no(f"--limit {lim!r}: a list of hosts, no file and no empty part")
+                    continue
+                pos = [x for x in parts if not x.startswith("!")]
+                if not pos:
+                    no(f"--limit {lim}: only negations, so every other host")
+                for x in pos:
+                    if x not in hosts:
+                        no(f"limits to {x}, which no `Touches: host` line names")
+            if is_wrapper:
+                folder = words[1] if len(words) > 1 else ""
+                verb = words[2] if len(words) > 2 else ""
                 if folder in (c.get("tofu_held") or []):
-                    out.append(f"Task {n}: `{cmd}`: the folder {folder} keeps its own hold, never a chain's step")
+                    no(f"the folder {folder} keeps its own hold, never a chain's step")
                 elif verb not in (c.get("tofu_verbs") or []):
-                    out.append(f"Task {n}: `{cmd}`: {wrapper} in a chain is only "
-                               f"{' or '.join(c.get('tofu_verbs') or ['(nothing)'])}, not '{verb}'")
+                    no(f"{wrapper} in a chain is only {' or '.join(c.get('tofu_verbs') or ['(nothing)'])}, "
+                       f"not '{verb}'")
     return out
 
 
@@ -1293,38 +1407,54 @@ def steps_of(order, tasks):
 
 
 def pinned_paths(c, clone, commit, order, tasks, plan=None):
-    """{path: git object id at <commit>}: every path of the tree an Allowed: or Run: line names (after a `cd`),
-    the tofu wrapper's folder, and the settings' `pinned_always` (a project's roles and variables). Not the plan
-    itself: its text is lanex-chain's fingerprint, which a ticked box does not move."""
+    """({path: git object id at <commit>}, [missing]): every path of the tree an Allowed: or Run: line names (after
+    its `cd`; a word, a VAR=<path>, an option's =<path> or @<path>), the tofu wrapper's folder, and the settings'
+    `pinned_always` (a project's roles and variables). Not the plan itself: its text is lanex-chain's
+    fingerprint, which a ticked box does not move. Missing: a command (a word with a / as the command) that is not
+    in the tree at <commit>, so it could appear later unpinned."""
     tree = set(run(["git", "ls-tree", "-r", "-t", "--name-only", commit], cwd=clone).stdout.splitlines())
-    paths = {p for p in c.get("pinned_always") or [] if p in tree}
-    wrapper = c.get("tofu_wrapper") or ""
+    paths = {p.rstrip("/") for p in c.get("pinned_always") or [] if p.rstrip("/") in tree}
+    missing = []
+    wrapper = os.path.normpath(c["tofu_wrapper"]) if c.get("tofu_wrapper") else ""
     for n in order:
         for cmd in commands_of(tasks[n]):
             base = ""
             for words in segments(cmd) or []:
                 if words[0] == "cd" and len(words) > 1:
-                    base = os.path.normpath(os.path.join(base, words[1]))
+                    base = None if base is None or words[1].startswith(("/", "~")) or "$" in words[1] else \
+                        os.path.normpath(os.path.join(base, words[1]))
                     continue
-                for w in words:
-                    for cand in (w, w.split("=", 1)[1] if w.startswith("-") and "=" in w else None):
-                        if cand:
+                if base is None:
+                    break                             # refused by command_refusals
+                cmd_i = 0
+                while cmd_i < len(words) and ASSIGN.match(words[cmd_i]):
+                    cmd_i += 1
+                for i, w in enumerate(words):
+                    cands = [w, w.lstrip("@")]
+                    if "=" in w:
+                        cands.append(w.split("=", 1)[1].lstrip("@"))
+                    for cand in cands:
+                        if cand and not cand.startswith("/"):
                             p = os.path.normpath(os.path.join(base, cand))
                             if p in tree and p != ".":
                                 paths.add(p)
-                if wrapper and wrapper in words and words.index(wrapper) + 1 < len(words):
-                    p = os.path.normpath(os.path.join(os.path.dirname(wrapper), words[words.index(wrapper) + 1]))
+                    if i == cmd_i and "/" in w and not w.startswith(("/", "$", "~")):
+                        p = os.path.normpath(os.path.join(base, w))
+                        if p not in tree:
+                            missing.append(f"Task {n}: `{cmd}`: {p} is not on main")
+                exe = os.path.normpath(os.path.join(base, words[cmd_i])) if cmd_i < len(words) else ""
+                if wrapper and exe == wrapper and cmd_i + 1 < len(words):
+                    p = os.path.normpath(os.path.join(os.path.dirname(wrapper), words[cmd_i + 1]))
                     if p in tree:
                         paths.add(p)
     paths.discard(plan)
-    if not paths:
-        return {}
     out = {}
-    ls = run(["git", "ls-tree", commit, "--", *sorted(paths)], cwd=clone)
-    for line in ls.stdout.splitlines():
-        meta, _, path = line.partition("\t")
-        out[path] = meta.split()[2]
-    return out
+    if paths:
+        ls = run(["git", "ls-tree", commit, "--", *sorted(paths)], cwd=clone)
+        for line in ls.stdout.splitlines():
+            meta, _, path = line.partition("\t")
+            out[path] = meta.split()[2]
+    return out, missing
 
 
 def approval_id(manifest):
@@ -1339,13 +1469,22 @@ def make_manifest(c, clone, name, plan, lane, repo, fp, order, tasks):
     commit = run(["git", "rev-parse", "origin/main"], cwd=clone).stdout.strip()
     if not commit:
         raise Refused(1, "origin/main cannot be read: nothing submitted")
+    pinned, missing = pinned_paths(c, clone, commit, order, tasks, plan)
+    if missing:
+        raise Refused(1, "; ".join(missing) + " (a command the manifest cannot pin)")
     return {"name": name, "plan": plan, "lane": lane, "repo": repo, "print": fp, "commit": commit,
-            "tasks": list(order), "pinned": pinned_paths(c, clone, commit, order, tasks, plan),
-            "steps": steps_of(order, tasks)}
+            "tasks": list(order), "pinned": pinned, "steps": steps_of(order, tasks)}
 
 
 def manifest_file(c, lane, name):
     return pathlib.Path(c["chains_dir"]) / f"{lane}.{name}.json"
+
+
+def read_manifest(c, lane, name):
+    try:
+        return json.loads(manifest_file(c, lane, name).read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def pinned_changed(cwd, manifest, against=None):
@@ -2045,7 +2184,9 @@ class Runner:
             if now is not None:
                 was = m["steps"][i] if 0 <= i < len(m["steps"]) else None
                 cur = now[i] if 0 <= i < len(now) else None
-                if was != cur:
+                if was is None:
+                    what.append(f"the job's step {i} is not in the manifest")
+                elif was != cur:
                     keys = sorted(k for k in set(was or {}) | set(cur or {})
                                   if (was or {}).get(k) != (cur or {}).get(k))
                     what.append(f"Task {s.get('task')}'s step differs from the approved one in: {', '.join(keys)}")
@@ -2079,7 +2220,15 @@ class Runner:
                     if isinstance(d, dict)]
             return "denied in the run: " + "; ".join(f"`{x}`" for x in cmds), True
         writes = self.spec.get("writes") or []
-        r = run(["git", "diff", "--name-only", f"{self.head0}..HEAD"], cwd=self.wt)
+        # against what is pushed, not the run's start: commits a stop left in the worktree (an answered job runs
+        # after them) and a script job's commits are read too
+        up = f"origin/{self.lane}"
+        if self.stale_lane or run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/{up}"],
+                                  cwd=self.wt).returncode != 0:
+            up = "origin/main"
+        r = run(["git", "diff", "--name-only", f"{up}..HEAD"], cwd=self.wt)
+        if r.returncode != 0:
+            return f"the run's commits cannot be read against {up}: {r.stderr.strip()}", False
         outside = [x for x in r.stdout.split() if x != self.spec.get("plan")
                    and not any(fnmatch.fnmatch(x, g) for g in writes)]
         if outside:
@@ -2166,7 +2315,8 @@ class Runner:
                 self.chain("stop", why)
             self.note("a stop: " + why)
             self.result["exit"] = 1
-            self.push()
+            if out_push:
+                self.push()
             return 1
         if out_why:                                           # the gate out: a stop before the chain's end
             self.chain("stop", out_why)
@@ -2742,7 +2892,8 @@ def cmd_cancel(c, args, src=None):
              idxs[0] else (None if target.isdigit() else lane), "chain": None if target.isdigit() else target,
              "print": None if target.isdigit() else next((str(spec_of(c, i).get("approval") or
                                                               spec_of(c, i).get("print"))[:12] for i in idxs
-                                                          if i and spec_of(c, i).get("print")), None),
+                                                          if i and (spec_of(c, i).get("approval") or
+                                                                    spec_of(c, i).get("print"))), None),
              "tasks": [] if target.isdigit() else sorted({task_of(c, i) for i in idxs if i} - {""},
                                                          key=lambda n: int(n) if n.isdigit() else 0),
              "jobs": [int(j) for j in jobs], "words": words, "from": src}

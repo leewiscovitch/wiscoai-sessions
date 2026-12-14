@@ -13,6 +13,7 @@ import shlex
 import json
 import os
 import pathlib
+import re
 import pwd
 import subprocess
 import sys
@@ -532,6 +533,22 @@ class Jobx(unittest.TestCase):
         self.assertIn(["-n", "-u", "slurm", "scontrol", "hold", "1001"], self.calls("sudo"))
 
     # -- submit --chain --------------------------------------------------------------------------------------
+    def prime(self, *args):
+        """The chain submitted once before it was approved (its manifest written), then the record of that
+        submission wiped: since approvals Task 5 an approved chain runs unheld only under the manifest it was
+        approved with."""
+        saved = json.loads(json.dumps(self.rules))
+        for r in self.rules.get("lanex-chain", []):
+            if r["match"] == "status":
+                r["out"] = re.sub(r": (approved|running)\n", ": stopped\n", r["out"], count=1)
+        self.write_rules()
+        r = self.jobx("submit", "--chain", *args)
+        assert r.returncode == 0, r.stderr
+        self.rules = saved
+        self.write_rules()
+        subprocess.run(["rm", "-rf", str(self.rec), str(self.state / "jobs")])
+        self.rec.mkdir()
+
     def chain_ok(self, approved=True):
         self.rule("lanex-chain", "show", SHOW)
         state = "approved" if approved else "stopped"
@@ -539,6 +556,7 @@ class Jobx(unittest.TestCase):
 
     def test_chain_one_job_per_task_afterok(self):
         self.chain_ok()
+        self.prime("docs/plan.md")
         r = self.jobx("submit", "--chain", "docs/plan.md")
         self.assertEqual(r.returncode, 0, r.stderr)
         # Task 1, Task 2, Task 3 and its Allowed: line
@@ -1456,6 +1474,7 @@ class Jobx(unittest.TestCase):
         self.rule("lanex-chain", "show", "chain solo of docs/plan.md: 1 segments, fingerprint aaaaaaaaaaaa\n"
                                          "Task 7: scripts only  none  needs nothing  limit 5m\n")
         self.rule("lanex-chain", "status", "chain solo (docs/plan.md): approved\nTask 7: open\n")
+        self.prime("docs/plan.md", "solo")
         r = self.jobx("submit", "--chain", "docs/plan.md", "solo")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.submitted(), [1001, 1002])
@@ -1519,6 +1538,7 @@ class Jobx(unittest.TestCase):
         self.chain_ok()
         self.status("chain demo (docs/plan.md): approved\napproved through Task 1 of 3\nTask 1: open\nTask 2: open\n"
                     "Task 3: open\n")
+        self.prime("docs/plan.md")
         r = self.jobx("submit", "--chain", "docs/plan.md")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sorted(self.holds()), ["1002", "1003", "1004"])
@@ -1554,6 +1574,7 @@ class Jobx(unittest.TestCase):
     # -- answer ----------------------------------------------------------------------------------------------
     def chain_submitted(self):
         self.chain_ok()
+        self.prime("docs/plan.md")
         r = self.jobx("submit", "--chain", "docs/plan.md")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.clear_rec()
@@ -1737,6 +1758,7 @@ class Jobx(unittest.TestCase):
         # the owner's edit of question 5: the day's cap only warns; submit no longer holds for it
         self.ledger_today(25, 16)                            # 41 of 40 today
         self.chain_ok()
+        self.prime("docs/plan.md")
         r = self.jobx("submit", "--chain", "docs/plan.md")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.holds(), [])
@@ -3356,6 +3378,107 @@ class Jobx(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.log_lines()[-1]["print"], aid[:12])
         self.assertTrue(all(aid[:12] in " ".join(c) for c in self.comments()))
+
+    # -- the review's findings (fable, 2026-12-14) ---------------------------------------------------------------
+    def test_review_limit_forms_refused(self):
+        pb = "cd ansible && ansible-playbook site.yml --limit box-1"
+        for bad, words in ((pb + " --limit all", "more than one --limit"), (pb.replace("box-1", "''"), "empty part"),
+                           (pb.replace("box-1", "'!box-2'"), "only negations"),
+                           (pb.replace("--limit box-1", "--tags -lbox-1"), "no --limit"),
+                           (pb.replace("--limit box-1", "-bl all"), "combined short options"),
+                           (pb + " -i other.ini", "inventory of its own"),
+                           (pb.replace("box-1", "@hosts.txt"), "no file")):
+            with self.subTest(bad=bad):
+                self.tearDown()
+                self.setUp()
+                self.refused_chain("cd ansible && ansible-playbook site.yml --limit box-1", bad, words)
+
+    def test_review_indirect_commands_refused(self):
+        for bad, words in (("bash -c 'ansible-playbook site.yml'", "-c"), ("$(which ansible-playbook) site.yml",
+                                                                           "made at run time"),
+                           ("ansible all -m shell -a id", "ansible-playbook as the command"),
+                           ("python3 -m ansible playbook site.yml", "ansible-playbook as the command"),
+                           ("env X=1 tofu/run scratch apply-shape docs/chain.md 1", "through env"),
+                           ("./tofu/run scratch destroy", "not 'destroy'"),
+                           ("cd tofu && ./run scratch destroy", "not 'destroy'"),
+                           ("tofu -chdir=tofu/scratch destroy", "tofu in a chain is only"),
+                           ("bash tofu/run scratch destroy", "tofu in a chain is only"),
+                           ("cd /tmp && true", "a chain's cd")):
+            with self.subTest(bad=bad):
+                self.tearDown()
+                self.setUp()
+                self.refused_chain("tofu/run scratch apply-shape docs/chain.md 1", bad, words)
+
+    def test_review_a_command_not_on_main_is_refused(self):
+        self.refused_chain("tofu/run scratch apply-shape docs/chain.md 1", "tools/new.sh", "tools/new.sh is not on main")
+
+    def test_review_pinned_forms(self):
+        self.cseed()
+        seed = self.tmp / "seed"
+        (seed / "ansible/vars").mkdir()
+        (seed / "ansible/vars/x.yml").write_text("a: 1\n")
+        git("add", "-A", cwd=seed)
+        git("commit", "-qm", "vars", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        self.push_plan(CPLAN.replace("--limit box-1`", "--limit box-1 -e @vars/x.yml`"), "docs/chain.md")
+        self.set_conf(pinned_always=["ansible/roles/"])
+        r = self.cchain(seeded=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ansible/vars/x.yml", self.manifest()["pinned"])
+        self.assertIn("ansible/roles", self.manifest()["pinned"])
+
+    def test_review_resubmit_of_an_approved_chain_after_a_pinned_change_is_held(self):
+        self.cchain(approved=False)                       # submitted, then approved (lanex-chain says so)
+        self.clear_rec()
+        self.cchain(seeded=True)
+        self.assertEqual(self.holds(), [])                # the same manifest: still the approved one
+        self.push_plan("- debug: msg=two\n", "ansible/roles/r/tasks/main.yml")
+        self.clear_rec()
+        r = self.cchain(seeded=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("held for the owner's approval", r.stdout)
+        self.assertEqual(sorted(self.holds()), ["1007", "1008", "1009"])
+
+    def test_review_approved_with_no_manifest_is_held(self):
+        # a chain approved before its manifest (lanex-chain approve by hand, or before Task 5): held for jobx approve
+        r = self.cchain()
+        self.assertIn("approved under no manifest", r.stdout)
+        self.assertEqual(sorted(self.holds()), ["1001", "1002", "1003"])
+
+    def test_review_resubmit_unchanged_stays_approved(self):
+        self.cchain(approved=False)
+        self.clear_rec()
+        self.cchain(seeded=True)
+        self.assertEqual(self.holds(), [])
+
+    def test_review_single_task_of_an_approved_chain_carries_the_approval(self):
+        self.cchain()
+        self.rule("lanex-chain", "status --lane", "")
+        self.rules["lanex-chain"] = [{"match": "status", "out": "chain deploy (docs/chain.md): approved\nTask 1: open\n"
+                                      "Task 2: open\nTask 3: open\n", "rc": 0, "sleep": 0}]
+        self.write_rules()
+        r = self.jobx("submit", "docs/chain.md", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        new = self.submitted()[-1]
+        self.assertEqual((self.spec(new)["approval"], self.spec(new)["step"]), (self.spec(1001)["approval"], 1))
+        self.push_plan(CPLAN.replace("--limit box-1", "--limit box-1,box-2").replace(
+            "Touches: host box-1", "Touches: host box-1\nTouches: host box-2"), "docs/chain.md")
+        r = self.jobx("submit", "docs/chain.md", "2")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("not the one the chain deploy was approved with", r.stderr)
+
+    def test_review_commits_left_by_a_stop_are_read_again(self):
+        self.cchain()
+        self.wt_commit("ansible/host_vars/x.yml", "x: 1\n")     # left in the worktree (not pushed)
+        self.claude_ok(permission_denials=[])
+        r = self.run_job(1003)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        stops = [c for c in self.calls("lanex-chain") if c[:1] == ["stop"]]
+        self.assertTrue(stops and "ansible/host_vars/x.yml" in stops[0][1], stops)
+
+    def test_review_touches_in_backticks(self):
+        r = self.cchain(plan=CPLAN.replace("Touches: host box-1", "Touches: host `box-1`"))
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":

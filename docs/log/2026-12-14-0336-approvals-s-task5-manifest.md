@@ -33,6 +33,19 @@ The owner's yes relayed by the coordinator: "anything waiting can go/approved" (
   order and a tick and moved by a pinned file, preview); old ones changed only where the id replaced the
   fingerprint in comments and the log, and the fake run's default lost its denial
 
+## The review (fable), and what it changed
+
+Six Important findings, each fixed with a test: a single-task submit of an approved chain skipped the manifest (it
+now carries the chain's id and steps, refused when the task changed); an approved chain submitted again got a new
+id nobody approved (now held unless the manifest is the one approved; a chain approved with no manifest is held
+too); `--limit` widened by a second `--limit`, an empty part, negations only, `-lX` inside `--tags`; a playbook or
+tofu not written as the command (`bash -c`, `$(...)`, `env`, `./tofu/run`, `tofu -chdir`); paths not pinned (`-e
+@file`, `VAR=path`, a trailing slash, a script not on main, now refused). Minors fixed: commits outside `Writes:` are
+read against what is pushed (a stop's leftovers and script jobs' commits too), a failed diff is a stop, a stop with
+such commits never pushes, step 0 fails closed on a step not in the manifest, backticks in `Touches:`, plain submits
+ignore `Touches:`, cancel's log id. Left: `-e ansible_host=<other>` re-aims an approved host (shown in the manifest,
+approved literally).
+
 ## Not done here
 
 - `tofu/run apply-shape|apply-file` opened to the lab's main tofu folder over SSH (a lab-side item of the task):
