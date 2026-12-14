@@ -65,7 +65,8 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
 - A `Run:` line is normalised before it is checked: a wrapper as its first word (bash, env, python3, ssh, timeout,
   sudo, jobx, lanex-chain ...), a wildcard as the command, or a tool other than Edit/Write/Read of `./` is refused.
 - A run's place: the lane's worktree, clean, fast-forwarded to `origin/<lane>` (else refused). When `origin/<lane>`
-  is all on main by content (`git cherry origin/main` shows no `+`: lanex merge rebased it) the run starts from
+  is missing (its work all on main, the branch deleted) the run starts from `origin/main` the same way (2026-12-14).
+  When `origin/<lane>` is all on main by content (`git cherry origin/main` shows no `+`: lanex merge rebased it) the run starts from
   `origin/main` instead, unless the worktree holds a commit not on main (refused: never lose work); a run that then
   commits deletes the stale `origin/<lane>` (still that head, by lease; as lanex close does) and pushes its head as
   a new branch: never forced, and the stale commits never reach lanex merge's rebase (a `merge -s ours` would, and
@@ -1588,6 +1589,11 @@ class Runner:
                 m = run(["git", "merge", "--ff-only", "-q", f"origin/{self.lane}"], cwd=self.wt)
                 if m.returncode != 0:
                     raise Refused(1, f"the worktree is not at origin/{self.lane}'s head: {m.stderr.strip()}")
+        elif self.all_on_main("HEAD"):
+            # no branch on origin (all its work on main, the branch deleted): the worktree holds nothing that is
+            # not on main, so it starts from origin/main as above (2026-12-14: a worktree left at an older commit
+            # ran stale code). A worktree with commits of its own (a stopped run's, not pushed yet) stays as it is.
+            self.from_main()
         self.note(f"place: {self.wt}")
         self.collections()
 
@@ -1608,14 +1614,16 @@ class Runner:
         if not self.all_on_main("HEAD"):
             raise Refused(1, f"the worktree holds commits not on main (nor on origin/{self.lane}, which is all "
                              "on main by content): nothing begun, nothing moved")
-        self.stale_lane = run(["git", "rev-parse", f"origin/{self.lane}"], cwd=self.wt).stdout.strip()
+        r = run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.lane}"], cwd=self.wt)
+        self.stale_lane = r.stdout.strip() if r.returncode == 0 else None
         if run(["git", "merge-base", "--is-ancestor", "HEAD", "origin/main"], cwd=self.wt).returncode == 0:
             m = run(["git", "merge", "--ff-only", "-q", "origin/main"], cwd=self.wt)
         else:
             m = run(["git", "reset", "-q", "--keep", "origin/main"], cwd=self.wt)
         if m.returncode != 0:
             raise Refused(1, f"the worktree could not move to origin/main: {m.stderr.strip()}; nothing begun")
-        self.note(f"origin/{self.lane} is all on main by content; started from main")
+        self.note(f"origin/{self.lane} is all on main by content; started from main" if self.stale_lane
+                  else f"no origin/{self.lane}; started from main")
 
     def collections(self):
         """The worktree's Ansible collections (ignored by git, so a new worktree has none), installed when

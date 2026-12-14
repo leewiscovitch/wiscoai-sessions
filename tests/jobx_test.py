@@ -899,6 +899,23 @@ class Jobx(unittest.TestCase):
         self.assertEqual(self.head("HEAD", wt), before)                 # never lose work
         self.assertEqual(self.calls("claude"), [])
 
+    def test_place_no_origin_lane_worktree_behind_main_moves_to_main(self):
+        """The lane has no branch on origin (all its work on main, the branch deleted) and its worktree was left
+        at an older commit: the run starts from origin/main's head, not the stale commit (2026-12-14)."""
+        key = self.submit_and_key("1")
+        wt = self.repos / f"repo-{LANE}"
+        git("worktree", "add", "-q", "-b", LANE, str(wt), "origin/main", cwd=self.clone)   # at the old main
+        seed = self.tmp / "seed"
+        (seed / "newer.txt").write_text("main moved\n")
+        git("add", "newer.txt", cwd=seed)
+        git("commit", "-qm", "main moved", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        self.claude_ok()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.head("HEAD", wt), self.head("origin/main", wt))
+        self.assertTrue((wt / "newer.txt").exists())
+
     def run_that_commits(self, extra=""):
         self.rules.setdefault("claude", []).append(
             {"match": "", "out": json.dumps(RESULT), "rc": 0,
