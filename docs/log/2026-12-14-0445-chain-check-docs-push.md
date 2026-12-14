@@ -14,7 +14,7 @@ Model: sonnet.
 
 ## Next
 
-- The two commits (`ac8102d1`, `5f7d35ec`) stay only in the job runner's `wiscolabx-docs`. Tasks 7 and 8 of the
+- The two commits (`ac8102d1`, `5f7d35ec`) stay only in the job runner's lane checkout. Tasks 7 and 8 of the
   chain would fail the same push. The owner picks: push the lane under another name (e.g. `docs-headers`) or
   rename/remove `docs/cluster-box-design`.
 - A follow-up for `lanex open`: refuse a lane name that is a folder in an existing remote branch name (or the reverse).
