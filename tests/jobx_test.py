@@ -3259,6 +3259,22 @@ class Jobx(unittest.TestCase):
         self.assertTrue(self.begun())
         self.assertEqual((self.tmp / "guest-is.calls").read_text().split(), ["box-1", "20191", "node-b"])
 
+    def test_run_a_new_file_of_the_tasks_own_output_is_not_dirty(self):
+        # found 2026-12-14: a test step leaves its result untracked for the next step to commit; that step was
+        # refused as dirty. Only a new file under a `Touches: file` path of the task is let through.
+        plan = CPLAN.replace("Touches: state scratch\n", "Touches: state scratch\nTouches: file docs/results\n")
+        self.cchain(plan=plan)
+        (self.wt() / "docs/results").mkdir(parents=True)
+        (self.wt() / "docs/results/r.txt").write_text("verdict: pass\n")
+        r = self.run_job(1001)
+        self.assertNotIn("dirty", r.stdout + r.stderr)
+        self.assertTrue(self.begun())
+        (self.wt() / "stray.txt").write_text("x")
+        r = self.run_job(1001)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("stray.txt", r.stderr)
+        self.assertNotIn("r.txt", r.stderr)
+
     def assert_step0_stop(self, r, words):
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         self.assertIn("the chain changed since it was approved", r.stdout + r.stderr)

@@ -1583,9 +1583,14 @@ class Runner:
         _, clone = clone_of(self.c, {"repo": self.spec["repo"]})
         fetch(clone)
         self.wt = worktree(self.c, self.spec["repo"], self.lane, clone)
-        st = run(["git", "status", "--porcelain"], cwd=self.wt)
-        if st.returncode != 0 or st.stdout.strip():
-            raise Refused(1, f"the worktree {self.wt} is dirty; nothing begun:\n{st.stdout.rstrip()}")
+        # Dirty is any change but a new file under the task's own `Touches: file` paths: a test step leaves its result
+        # there untracked for the task's next step to commit (found 2026-12-14: every such commit step was refused).
+        st = run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=self.wt)
+        outs = [os.path.normpath(e["name"]) for e in self.spec.get("touches") or [] if e.get("kind") == "file"]
+        left = [x for x in st.stdout.splitlines()
+                if not (x.startswith("?? ") and any(x[3:] == o or x[3:].startswith(o + "/") for o in outs))]
+        if st.returncode != 0 or left:
+            raise Refused(1, f"the worktree {self.wt} is dirty; nothing begun:\n" + "\n".join(left).rstrip())
         run(["git", "fetch", "-q", "origin"], cwd=self.wt)
         if run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{self.lane}"],
                cwd=self.wt).returncode == 0:
