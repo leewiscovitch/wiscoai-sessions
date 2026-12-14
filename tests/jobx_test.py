@@ -193,6 +193,34 @@ Expect: `true` exit 0
 - [ ] **Step 1:** write it
 """
 
+# a build chain: no step reaches a host (no playbook, no tofu wrapper, no Touches: host/guest/state, no claim)
+BPLAN = """# A chain that only builds
+
+Chain: deploy · Tasks 1-3
+
+### Task 1: tested
+
+Model: none · Needs: nothing · Limit: 10m
+Allowed: `tools/t.sh`
+Expect: `true` exit 0
+
+### Task 2: linted
+
+Model: none · Needs: nothing · Limit: 10m
+Touches: file docs/records
+Allowed: `cd ansible && ansible-lint roles/r`
+Expect: `true` exit 0
+
+### Task 3: written
+
+Model: sonnet · Needs: nothing · Limit: 10m
+Writes: docs/log/*, tools/t.sh
+Run: `tools/t.sh`
+Expect: `true` exit 0
+
+- [ ] **Step 1:** write it
+"""
+
 CSHOW = """chain deploy of docs/chain.md: 3 segments, fingerprint 5555aaaa5555
 Task 1: made  none  needs nothing  limit 10m
 Task 2: configured  none  needs nothing  limit 10m
@@ -3107,7 +3135,10 @@ class Jobx(unittest.TestCase):
         seed = self.tmp / "seed"
         for path, text in (("docs/chain.md", plan), ("tofu/run", "#!/bin/sh\necho tofu \"$@\"\n"),
                            ("tofu/scratch/main.tf", "# res\n"), ("ansible/site.yml", "- hosts: all\n"),
-                           ("ansible/roles/r/tasks/main.yml", "- debug: msg=one\n")):
+                           ("ansible/roles/r/tasks/main.yml", "- debug: msg=one\n"),
+                           ("ansible/roles/q/tasks/main.yml", "- debug: msg=q\n"),
+                           ("ansible/group_vars/all/main.yml", "a: 1\n"),
+                           ("tools/t.sh", "#!/bin/sh\ntrue\n")):
             (seed / path).parent.mkdir(parents=True, exist_ok=True)
             (seed / path).write_text(text)
         (seed / "tofu/run").chmod(0o755)
@@ -3492,6 +3523,98 @@ class Jobx(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("held for the owner's approval", r.stdout)
         self.assertEqual(sorted(self.holds()), ["1007", "1008", "1009"])
+
+    # == narrow pins (lane chain-pins, 2026-12-14): the whole folders only for a chain that reaches a host =======
+    def pins_conf(self):
+        # requirements.yml only here: in the other chain tests a run would install collections and commit their mark
+        seed = self.tmp / "seed"
+        (seed / "ansible/requirements.yml").write_text("[]\n")
+        git("add", "ansible/requirements.yml", cwd=seed)
+        git("commit", "-qm", "requirements", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        self.set_conf(pinned_always=["ansible/requirements.yml"],
+                      pinned_live=["ansible/roles", "ansible/group_vars", "ansible/requirements.yml"])
+
+    def test_pins_a_build_chain_pins_only_what_its_commands_name(self):
+        self.cseed(BPLAN)
+        self.pins_conf()
+        r = self.cchain(seeded=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = self.manifest()
+        self.assertEqual(sorted(m["pinned"]), ["ansible/requirements.yml", "ansible/roles/r", "tools/t.sh"])
+        self.assertEqual(m["pins"], "build")
+
+    def test_pins_a_live_chain_pins_the_whole_folders(self):
+        self.cseed()
+        self.pins_conf()
+        r = self.cchain(seeded=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = self.manifest()
+        self.assertEqual(sorted(m["pinned"]), ["ansible/group_vars", "ansible/requirements.yml", "ansible/roles",
+                                               "ansible/site.yml", "tofu/run", "tofu/scratch"])
+        self.assertEqual(m["pins"], "live")
+
+    def test_pins_no_pinned_live_set_keeps_the_old_way(self):
+        # a host's settings unchanged (pinned_always only): every chain pins it, as before
+        self.cseed(BPLAN)
+        self.set_conf(pinned_always=["ansible/roles"])
+        self.cchain(seeded=True)
+        self.assertIn("ansible/roles", self.manifest()["pinned"])
+
+    def test_pins_what_makes_a_step_live(self):
+        for old, new in (("Needs: nothing · Limit: 10m\nAllowed: `tools/t.sh`",
+                          "Needs: `box-1` (its disk) · Limit: 10m\nAllowed: `tools/t.sh`"),
+                         ("Touches: file docs/records", "Touches: host box-1"),
+                         ("Touches: file docs/records", "Touches: state scratch"),
+                         ("Run: `tools/t.sh`", "Run: `cd ansible && ansible-playbook site.yml --check --limit box-1`"
+                          "\nTouches: host box-1"),
+                         ("Allowed: `tools/t.sh`", "Allowed: `tofu/run scratch apply-shape docs/chain.md 1`\n"
+                          "Touches: state scratch"),
+                         # a Run: line as a permission pattern, or the playbook through python: still a playbook
+                         ("Run: `tools/t.sh`", "Run: `ansible-playbook:*`"),
+                         ("Run: `tools/t.sh`", "Run: `cd ansible && python3 -m ansible.cli.playbook site.yml`")):
+            with self.subTest(new=new):
+                self.tearDown()
+                self.setUp()
+                self.cseed(BPLAN.replace(old, new))
+                self.pins_conf()
+                r = self.cchain(seeded=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.manifest()["pins"], "live")
+                self.assertIn("ansible/group_vars", self.manifest()["pinned"])
+
+    def test_pins_another_lanes_vars_and_roles_do_not_stop_a_build_chain(self):
+        # the case of 2026-12-14: a build chain ran while another lane merged a host into the variables
+        self.cseed(BPLAN)
+        self.pins_conf()
+        self.cchain(approved=False, seeded=True)
+        self.push_plan("a: 2\n", "ansible/group_vars/all/main.yml")
+        self.push_plan("- debug: msg=q2\n", "ansible/roles/q/tasks/main.yml")
+        self.clear_rec()
+        self.held_in_squeue(1001, 1002, 1003)
+        r = self.jobx("approve", "deploy", "--words", "yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.wt_commit("ansible/group_vars/all/main.yml", "a: 3\n")
+        r = self.run_job(1001)
+        self.assertIn("step 0: the approved chain", r.stdout)
+
+    def test_pins_a_named_role_still_stops_a_build_chain(self):
+        self.cseed(BPLAN)
+        self.pins_conf()
+        self.cchain(seeded=True)
+        self.wt_commit("ansible/roles/r/tasks/main.yml", "- debug: msg=changed\n")
+        self.assert_step0_stop(self.run_job(1002), "ansible/roles/r/tasks/main.yml")
+
+    def test_pins_preview_says_which(self):
+        self.cseed(BPLAN)
+        self.pins_conf()
+        self.rules["lanex-chain"] = []
+        self.rule("lanex-chain", "show", CSHOW)
+        self.rule("lanex-chain", "status", "chain other (docs/x.md): done\n")
+        r = self.jobx("preview", "docs/chain.md", "deploy")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("pinned (a build chain: no step reaches a host): ansible/requirements.yml, ansible/roles/r, "
+                      "tools/t.sh", r.stdout)
 
     def test_review_approved_with_no_manifest_is_held(self):
         # a chain approved before its manifest (lanex-chain approve by hand, or before Task 5): held for jobx approve

@@ -36,7 +36,7 @@ read-only; this repo follows its own rules.
   its hash without the commit is the approval id the comments and the log name), refuses what a chain may not run
   (`forbidden`, a playbook with no `--limit` or one no `Touches: host` names, the tofu wrapper beyond `tofu_verbs`),
   and `jobx preview` shows the same without submitting; each job's step 0 checks the manifest, its step, the pinned
-  paths and its guests (`guest_check`), exit 7 a stop; a denial, a commit outside `Writes:`, a failed command or a
+  paths (the whole folders of `pinned_live` only for a chain that reaches a host: `docs/jobx/pins.md`) and its guests (`guest_check`), exit 7 a stop; a denial, a commit outside `Writes:`, a failed command or a
   playbook's recap beyond `Touches:` is a stop on the way out. `jobx gate` is what an approval page may do and nothing else: one JSON request on its
   input, one JSON answer (`list`, `show`, `approve`, `cancel` for the addresses in `gate_clients`, only what waits
   for the owner now and only by the id `list` gave; `token`, one-time, for a notification's button)

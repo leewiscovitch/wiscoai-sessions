@@ -142,8 +142,11 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
 - The manifest (the approvals design's parts 1, 3 and 7; its plan's Task 5): `submit --chain` writes
   <chains_dir>/<lane>.<chain>.json, root's: the chain's name, plan, lane, repo, lanex-chain's fingerprint, the
   commit of origin/main, the pinned paths with their object ids (every path an Allowed: or Run: line names after
-  its `cd`, the tofu wrapper's folder, the settings' `pinned_always`; never the plan, whose ticks the fingerprint
-  ignores) and each job's step (task, kind, model, command, Run: lines, `Touches:`, `Plan:` with its shape lines
+  its `cd`, the tofu wrapper's folder, the settings' `pinned_always`, and `pinned_live` only for a live chain: one
+  whose task claims something, names `Touches: host|guest|state`, or runs ansible-playbook or the tofu wrapper; a
+  build chain acts only on its worktree, so another lane's roles and variables are not its business unless its
+  commands name them; `"pins": "live"|"build"` says which, docs/jobx/pins.md why; never the plan, whose ticks the
+  fingerprint ignores) and each job's step (task, kind, model, command, Run: lines, `Touches:`, `Plan:` with its shape lines
   sorted, the checks, `Writes:` (default docs/log/*), Needs:, standing). The approval id is its SHA-256 without
   the commit (sorted keys, no spaces; 12 characters shown): a ticked box or a log entry does not move it, a pinned
   file does. Each job's rules carry the id and its step; the comment and the approvals log name the id; `approve`
@@ -183,7 +186,8 @@ standing_scripts (the owner's standing yes: a list of {file, sha256, args, words
 approvals_log (/var/log/jobx/approvals.log), gate_clients (the addresses the gate serves; none: it serves nobody),
 gate_rate ({seconds: 5, per_day: 30}), gate_user (jobgate: the page's user, who may not make tokens), tokens_dir
 (/etc/jobx/tokens, root's, with used/), token_minutes (30), chains_dir (/etc/jobx/chains, the manifests, root's), forbidden (a list of {pattern, why}),
-guest_check (a command, a list of words; none: no guest is checked), pinned_always (paths), tofu_wrapper (none:
+guest_check (a command, a list of words; none: no guest is checked), pinned_always (paths every chain pins),
+pinned_live (paths only a live chain pins; none: nothing more), tofu_wrapper (none:
 no tofu line is checked), tofu_verbs (apply-shape, apply-file), tofu_held (folders), credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
 models; try_all; timeout_seconds, 15; refusal_words; key_refusal_words. None: no job is on the credit). The state
 folder also holds pause, cap-asked and credit-unsettled.
@@ -265,6 +269,7 @@ def conf():
     c.setdefault("forbidden", [])
     c.setdefault("guest_check", None)
     c.setdefault("pinned_always", [])
+    c.setdefault("pinned_live", [])
     c.setdefault("tofu_wrapper", None)
     c.setdefault("tofu_verbs", ["apply-shape", "apply-file"])
     c.setdefault("tofu_held", [])
@@ -1069,7 +1074,9 @@ def cmd_preview(c, args):
         m = None
     if m:
         print(f"\napproval id {approval_id(m)[:12]} (main at {m['commit'][:12]})")
-        print("pinned: " + (", ".join(sorted(m["pinned"])) or "nothing"))
+        why = live_reasons(c, order, tasks)
+        kind = f"a live chain: {'; '.join(why)}" if why else "a build chain: no step reaches a host"
+        print(f"pinned ({kind}): " + (", ".join(sorted(m["pinned"])) or "nothing"))
         for i, st in enumerate(m["steps"], 1):
             what = f"claude {st['model']}" if st["kind"] == "claude" else f"script `{st['command']}`"
             extra = [" ".join(x for x in (e["kind"], e["name"], e["id"], "on " + e["node"] if e["node"] else "")
@@ -1410,14 +1417,16 @@ def steps_of(order, tasks):
 def pinned_paths(c, clone, commit, order, tasks, plan=None):
     """({path: git object id at <commit>}, [missing]): every path of the tree an Allowed: or Run: line names (after
     its `cd`; a word, a VAR=<path>, an option's =<path> or @<path>), the tofu wrapper's folder, and the settings'
-    `pinned_always` (a project's roles and variables). Not the plan itself: its text is lanex-chain's
+    `pinned_always` (what every chain pins), and `pinned_live` for a live chain (live_reasons). Not the plan itself: its text is lanex-chain's
     fingerprint, which a ticked box does not move. Not a task's own output either: a path a `Touches: file` line
     names (or one under it) is left out of what the commands name, since the chain writes it; pinned, the first
     commit of a result (`git add <that folder>`) stopped every later task at step 0 (found 2026-12-14, a chain whose
     tasks each commit a result file into one folder). `pinned_always` still pins it. Missing: a command (a word with a / as the command) that is not
     in the tree at <commit>, so it could appear later unpinned."""
     tree = set(run(["git", "ls-tree", "-r", "-t", "--name-only", commit], cwd=clone).stdout.splitlines())
-    paths = {p.rstrip("/") for p in c.get("pinned_always") or [] if p.rstrip("/") in tree}
+    whole = list(c.get("pinned_always") or []) + (list(c.get("pinned_live") or []) if live_chain(c, order, tasks)
+                                                   else [])
+    paths = {p.rstrip("/") for p in whole if p.rstrip("/") in tree}
     missing = []
     wrapper = os.path.normpath(c["tofu_wrapper"]) if c.get("tofu_wrapper") else ""
     for n in order:
@@ -1452,9 +1461,12 @@ def pinned_paths(c, clone, commit, order, tasks, plan=None):
                     if p in tree:
                         paths.add(p)
     outputs = {os.path.normpath(e["name"]) for n in order for e in touches_of(tasks[n]) if e["kind"] == "file"}
-    always = {p.rstrip("/") for p in c.get("pinned_always") or [] if p.rstrip("/") in tree}
+    always = {p.rstrip("/") for p in whole if p.rstrip("/") in tree}
     paths = {p for p in paths if p in always or not any(p == o or p.startswith(o + "/") for o in outputs)}
     paths.discard(plan)
+    # a path under another pinned one is already in it; kept, `git ls-tree` would list the folder's entries instead
+    # of the folder, and a file added to it later (a new role) would not be pinned (found 2026-12-14)
+    paths = {p for p in paths if not any(p.startswith(q + "/") for q in paths)}
     out = {}
     if paths:
         ls = run(["git", "ls-tree", commit, "--", *sorted(paths)], cwd=clone)
@@ -1462,6 +1474,51 @@ def pinned_paths(c, clone, commit, order, tasks, plan=None):
             meta, _, path = line.partition("\t")
             out[path] = meta.split()[2]
     return out, missing
+
+
+def live_reasons(c, order, tasks):
+    """Why a chain reaches a host, as text, one a reason (none: a build chain, which only reads and writes its
+    worktree). A step is live when its task claims something (`Needs:` other than nothing or the owner), names a
+    `Touches: host|guest|state`, or one of its commands is ansible-playbook or the tofu wrapper (after any `cd`).
+    Only a live chain pins the settings' `pinned_live` (the roles and variables a playbook reads): a build chain's
+    commands act on its own worktree, so another lane's role or variable reaches it only through what its commands
+    name, which is pinned. Why the narrow pin is safe, and its limits: docs/jobx/pins.md."""
+    out = []
+    wrapper = os.path.normpath(c["tofu_wrapper"]) if c.get("tofu_wrapper") else ""
+    for n in order:
+        t = tasks[n]
+        claims = [x for x in needs_of(t.get("Needs")) if "licence" not in x]
+        if claims:
+            out.append(f"Task {n} claims {', '.join(x.get('thing') or 'any ' + x.get('pool', '') for x in claims)}")
+        try:
+            kinds = sorted({e["kind"] for e in touches_of(t) if e["kind"] != "file"})
+        except Refused:
+            kinds = []
+        if kinds:
+            out.append(f"Task {n} touches a {', a '.join(kinds)}")
+        for cmd in commands_of(t):
+            base = ""
+            for words in segments(cmd) or []:
+                if words[0] == "cd" and len(words) > 1:
+                    base = os.path.normpath(os.path.join(base, words[1]))
+                    continue
+                i = 0
+                while i < len(words) and ASSIGN.match(words[i]):
+                    i += 1
+                if i >= len(words):
+                    continue
+                exe = words[i]
+                # loose on purpose: a Run: line as a permission pattern (`ansible-playbook:*`), or the playbook run
+                # as a module (`python3 -m ansible.cli.playbook`), is a playbook too (a review, 2026-12-14)
+                if any(re.search(r"ansible-playbook|ansible\.cli\.playbook", w) for w in words[i:]):
+                    out.append(f"Task {n} runs a playbook")
+                elif wrapper and os.path.normpath(os.path.join(base, exe)) == wrapper:
+                    out.append(f"Task {n} runs {wrapper}")
+    return out
+
+
+def live_chain(c, order, tasks):
+    return bool(live_reasons(c, order, tasks))
 
 
 def approval_id(manifest):
@@ -1480,7 +1537,8 @@ def make_manifest(c, clone, name, plan, lane, repo, fp, order, tasks):
     if missing:
         raise Refused(1, "; ".join(missing) + " (a command the manifest cannot pin)")
     return {"name": name, "plan": plan, "lane": lane, "repo": repo, "print": fp, "commit": commit,
-            "tasks": list(order), "pinned": pinned, "steps": steps_of(order, tasks)}
+            "tasks": list(order), "pinned": pinned, "pins": "live" if live_chain(c, order, tasks) else "build",
+            "steps": steps_of(order, tasks)}
 
 
 def manifest_file(c, lane, name):
