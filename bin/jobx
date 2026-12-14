@@ -1411,7 +1411,10 @@ def pinned_paths(c, clone, commit, order, tasks, plan=None):
     """({path: git object id at <commit>}, [missing]): every path of the tree an Allowed: or Run: line names (after
     its `cd`; a word, a VAR=<path>, an option's =<path> or @<path>), the tofu wrapper's folder, and the settings'
     `pinned_always` (a project's roles and variables). Not the plan itself: its text is lanex-chain's
-    fingerprint, which a ticked box does not move. Missing: a command (a word with a / as the command) that is not
+    fingerprint, which a ticked box does not move. Not a task's own output either: a path a `Touches: file` line
+    names (or one under it) is left out of what the commands name, since the chain writes it; pinned, the first
+    commit of a result (`git add <that folder>`) stopped every later task at step 0 (found 2026-12-14, a chain whose
+    tasks each commit a result file into one folder). `pinned_always` still pins it. Missing: a command (a word with a / as the command) that is not
     in the tree at <commit>, so it could appear later unpinned."""
     tree = set(run(["git", "ls-tree", "-r", "-t", "--name-only", commit], cwd=clone).stdout.splitlines())
     paths = {p.rstrip("/") for p in c.get("pinned_always") or [] if p.rstrip("/") in tree}
@@ -1448,6 +1451,9 @@ def pinned_paths(c, clone, commit, order, tasks, plan=None):
                     p = os.path.normpath(os.path.join(os.path.dirname(wrapper), words[cmd_i + 1]))
                     if p in tree:
                         paths.add(p)
+    outputs = {os.path.normpath(e["name"]) for n in order for e in touches_of(tasks[n]) if e["kind"] == "file"}
+    always = {p.rstrip("/") for p in c.get("pinned_always") or [] if p.rstrip("/") in tree}
+    paths = {p for p in paths if p in always or not any(p == o or p.startswith(o + "/") for o in outputs)}
     paths.discard(plan)
     out = {}
     if paths:

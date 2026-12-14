@@ -3445,6 +3445,26 @@ class Jobx(unittest.TestCase):
         self.assertIn("ansible/vars/x.yml", self.manifest()["pinned"])
         self.assertIn("ansible/roles", self.manifest()["pinned"])
 
+    def test_review_a_tasks_own_output_is_not_pinned(self):
+        # found 2026-12-14: `git add <folder>` pinned the folder each task commits its result into, so the first
+        # result committed stopped every later task at step 0 ("the chain changed since it was approved")
+        self.cseed()
+        seed = self.tmp / "seed"
+        (seed / "docs/results").mkdir(parents=True)
+        (seed / "docs/results/README.md").write_text("results\n")
+        git("add", "-A", cwd=seed)
+        git("commit", "-qm", "results", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        self.push_plan(CPLAN.replace(
+            "Touches: host box-1\nAllowed: `cd ansible && ansible-playbook site.yml --limit box-1`",
+            "Touches: host box-1\nTouches: file docs/results\n"
+            "Allowed: `cd ansible && ansible-playbook site.yml --limit box-1`\n"
+            "Allowed: `git add docs/results && git commit -m result`"), "docs/chain.md")
+        r = self.cchain(seeded=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(self.manifest()["pinned"]),
+                         ["ansible/roles", "ansible/site.yml", "tofu/run", "tofu/scratch"])
+
     def test_review_resubmit_of_an_approved_chain_after_a_pinned_change_is_held(self):
         self.cchain(approved=False)                       # submitted, then approved (lanex-chain says so)
         self.clear_rec()
