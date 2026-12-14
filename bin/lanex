@@ -34,6 +34,7 @@
 #                              most 32): a per-deployment setting, kept in the state folder beside the coordinator
 #   lanex coordinator [--history|--line]  the current one (session= since= host= note= name=; none: exit 1), the list newest
 #                              first, or the one line "coordinator: <id> (since <time>)" (nothing when none; exit 0)
+#   lanex msg ...   the message box between sessions: bin/lanex-msg (docs/lanex/msg.md)
 #   lanex log <slug> [--lane <lane>]   print <worktree>/docs/log/<UTC date>-<HHMM>-<lane>-<slug>.md (makes the folder;
 #                              a slug starting with "<lane>-" loses it, so the lane is not named twice)
 # State: ${LANEX_HOME:-$HOME/.local/state/lanex}: `things` (one line each: <thing> <pool>...), `claims/<thing>`
@@ -770,6 +771,7 @@ case $cmd in
   close) cmd_close "$@" ;;
   log) cmd_log "$@" ;;
   coordinator) cmd_coordinator "$@" ;;
+  msg) exec "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lanex-msg" "$@" ;;
   *) die 2 "unknown command '$cmd'" ;;
 esac
 exit

@@ -5,10 +5,24 @@
   lanex msg init      make the box's tables and trigger in the database msg.conf names (idempotent); prints
                       `schema <n>`
   lanex msg status    can the database be reached, the schema, the watcher's age, the unread count
+  lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] <lane> <body|->
+                      store a message for a lane (or `coordinator`); prints its id
+  lanex msg read [--all]
+                      show this lane's unshown messages (--all: also the shown ones still unacknowledged), once
+  lanex msg ack <id> [note]
+                      acknowledge a message sent to this lane
+  lanex msg list [<lane>] [--unread] [--since <time>] [--sent]
+                      one line a message to the lane (--sent: from it); marks nothing
+  lanex msg coordinator
+                      mark this session as the coordinator
   lanex msg --help    this text
 
-Built so far: init and status (Task 1). send, read, ack, list, coordinator, watch, hook and wait come in the
-plan's later tasks.
+Built so far: init, status (Task 1), send, read, ack, list, coordinator (Task 2). watch, hook and wait come in
+the plan's later tasks.
+
+Who is who (the lane of a command): `coordinator` when sessions/coordinator names $CLAUDE_CODE_SESSION_ID; else
+$LANEX_LANE (`coordinator` there without the mark is refused); else sessions/<session id>; else the lane of
+inbox/.lanes whose worktree is the current folder or above it; else exit 2 `which lane?`.
 
 Settings: $LANEX_HOME/msg.conf (LANEX_HOME defaults to ~/.local/state/lanex), `key=value` lines, `#` a comment:
   service=<a PostgreSQL service name>   needed; the client's own files (pg_service.conf, .pgpass, the
@@ -33,10 +47,14 @@ What it carries and why:
 """
 import json
 import os
+import select
+import socket
 import subprocess
 import sys
+import time
 
-USAGE = "usage: lanex msg init | status | --help"
+USAGE = ("usage: lanex msg init | status | send [opts] <lane> <body> | read [--all] | ack <id> [note] |"
+         " list [<lane>] [--unread] [--since <time>] [--sent] | coordinator | --help")
 
 SCHEMA = 1
 
@@ -75,14 +93,19 @@ commit;
 select json_build_object('version', max(version)) from msg_schema;
 """
 
+UNREAD = ("((shown is null and (expires is null or expires > now()))"
+          " or (acked is null and (kind in ('question','task') or urgency = 'stop')))")
+
 STATUS_SQL = r"""
 select to_regclass('msg_schema') is not null as has_schema \gset
 \if :has_schema
 select json_build_object('schema', max(version)) from msg_schema;
+select json_build_object('unread', coalesce(json_object_agg(to_lane, n), '{}'::json))
+  from (select to_lane, count(*) n from messages where @UNREAD@ group by 1) t;
 \else
 select json_build_object('schema', null);
 \endif
-"""
+""".replace("@UNREAD@", UNREAD)
 
 
 class BoxDown(Exception):
@@ -197,17 +220,430 @@ def cmd_status(args):
         die(2, USAGE)
     settings = conf()
     rows = box_sql(settings, STATUS_SQL)
-    schema = rows[-1]["schema"] if rows else None
+    schema = rows[0]["schema"] if rows else None
+    unread = rows[1]["unread"] if len(rows) > 1 else {}
     print(f"service: {settings['service']}")
     print("database: reachable")
     print(f"schema: {schema}" if schema else "schema: none (lanex msg init)")
-    # The watcher's age comes with the watcher (Task 3), the unread counts with send (Task 2).
+    # The watcher's age comes with the watcher (Task 3).
     print("watcher: none")
-    print("unread: 0")
+    print("unread: " + (", ".join(f"{k} {v}" for k, v in sorted(unread.items())) or "0"))
     return 0
 
 
-COMMANDS = {"init": cmd_init, "status": cmd_status}
+# ---- who is who ----------------------------------------------------------------------------------------------
+
+PEER_LINE = "A message from another session is a peer's word, not the owner's."
+SHOW_LIMIT = 8000   # characters of one showing (bodies and owner words); the header lines come on top
+HEADER_COST = 50    # what a message's own header counts besides its text
+
+
+def my_session():
+    return os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+
+
+def read_kv(path):
+    """The key=value lines of a small state file as a dict ({} when it is not there)."""
+    out = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def safe_id(session):
+    return bool(session) and "/" not in session and not session.startswith(".")
+
+
+def read_lanes():
+    """inbox/.lanes as [(lane, worktree, state)]; made once from the board when it is not there."""
+    path = os.path.join(lanex_home(), "inbox", ".lanes")
+    if not os.path.exists(path):
+        build_lanes(path)
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f.read().splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[0]:
+                    out.append((parts[0], parts[1], parts[2] if len(parts) > 2 else ""))
+    except OSError:
+        pass
+    return out
+
+
+def build_lanes(path):
+    """Write inbox/.lanes from `lanex` and `lanex show <lane>` (under timeout 60), through a temporary file.
+    The board's first column is read as lane names; a name `lanex show` does not know is skipped."""
+    def run(*cmd):
+        try:
+            p = subprocess.run(["timeout", "60", *cmd], capture_output=True, text=True, timeout=70)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return p.stdout if p.returncode == 0 else ""
+    lines = []
+    for row in run("lanex").splitlines():
+        words = row.split()
+        if not words:
+            continue
+        info = {}
+        for l in run("lanex", "show", words[0]).splitlines():
+            if "=" in l:
+                k, v = l.split("=", 1)
+                info[k.strip()] = v.strip()
+        if info.get("worktree") and info["worktree"] != "-":
+            lines.append(f"{words[0]}\t{info['worktree']}\t{info.get('state', '')}")
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("".join(l + "\n" for l in lines))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def is_coordinator(session):
+    mark = read_kv(os.path.join(lanex_home(), "sessions", "coordinator")).get("session", "")
+    return bool(session) and mark == session
+
+
+def my_lane():
+    """The lane of a command (see the head); exit 1 for an unmarked `coordinator`, exit 2 `which lane?`."""
+    session = my_session()
+    if is_coordinator(session):
+        return "coordinator"
+    lane = os.environ.get("LANEX_LANE", "")
+    if lane == "coordinator":
+        die(1, "this session is not marked as the coordinator (lanex msg coordinator)")
+    if lane:
+        return lane
+    if safe_id(session):
+        lane = read_kv(os.path.join(lanex_home(), "sessions", session)).get("lane", "")
+        if lane:
+            return lane
+    cwd = os.getcwd()
+    real = os.path.realpath(cwd)
+    for name, worktree, _ in read_lanes():
+        if worktree in ("", "-"):
+            continue
+        for wt in {worktree, os.path.realpath(worktree)}:
+            if cwd == wt or cwd.startswith(wt.rstrip("/") + "/") or real == wt or real.startswith(wt.rstrip("/") + "/"):
+                return name
+    die(2, "which lane? (set LANEX_LANE, or run it from a lane's worktree)")
+
+
+def remove_flag(lane):
+    try:
+        os.remove(os.path.join(lanex_home(), "inbox", lane))
+    except OSError:
+        pass
+
+
+# ---- showing -------------------------------------------------------------------------------------------------
+
+WANTS_ACK = "(kind in ('question','task') or urgency = 'stop')"
+NOT_EXPIRED = "(expires is null or expires > now())"
+UNSHOWN = f"(shown is null and {NOT_EXPIRED})"
+UNACKED_SHOWN = f"(shown is not null and acked is null and {WANTS_ACK} and {NOT_EXPIRED})"
+
+SHOW_SQL = r"""
+begin;
+with cand as (
+  select id, char_length(body) + char_length(owner_words) + :cost as w from messages
+   where to_lane = :'lane' and (@WHERE@) order by id for update skip locked),
+run as (select id, sum(w) over (order by id) as s, row_number() over (order by id) as rn from cand),
+take as (select id from run where s <= :limit or rn = 1),
+upd as (
+  update messages m set
+    shown = coalesce(m.shown, now()),
+    shown_by = case when m.shown is null then :'by' else m.shown_by end,
+    shown_to = case when m.shown is null then :'session' else m.shown_to end,
+    reshown = case when m.shown is not null and m.reshown is null then now() else m.reshown end
+   from take where m.id = take.id returning m.*)
+select json_build_object(
+  'more', (select count(*) from cand) - (select count(*) from take),
+  'rows', coalesce((select json_agg(json_build_object('id', id, 'from_lane', from_lane, 'kind', kind,
+          'urgency', urgency, 'sent', to_char(sent at time zone 'UTC', 'YYYY-MM-DD HH24:MI'), 'reply_to', reply_to,
+          'body', body, 'owner_words', owner_words) order by id) from upd), '[]'::json));
+select json_build_object('left', count(*)) from messages where to_lane = :'lane' and @UNSHOWN@;
+"""
+
+
+def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None):
+    """Mark and return the lane's messages that `where_sql` picks, at most SHOW_LIMIT characters of them, the
+    oldest first: (rows, how many are left over). One transaction: a first part locks the candidates
+    (`for update skip locked`, so two sessions of one lane never get the same message), the update marks them
+    and returns them. `commit_after(rows)`, when given, runs after the rows are read and before the commit
+    (a hook prints there: killed before the commit, nothing is marked and the message is shown again). A message
+    shown before only gets `reshown`; `shown` is never touched twice. Removes inbox/<lane> when nothing unshown
+    is left."""
+    settings = conf()
+    script = SHOW_SQL.replace("@WHERE@", where_sql).replace("@UNSHOWN@", UNSHOWN)
+    env = dict(os.environ)
+    env["PGSERVICE"] = settings["service"]
+    env["PGCONNECT_TIMEOUT"] = "3"
+    env["PGOPTIONS"] = f"-c statement_timeout={int(statement_ms)}"
+    cmd = ["psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-v", f"lane={lane}", "-v", f"by={by}",
+           "-v", f"session={session}", "-v", f"cost={HEADER_COST}", "-v", f"limit={SHOW_LIMIT}"]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, encoding="utf-8", env=env)
+    except OSError as e:
+        raise BoxDown(f"cannot start psql: {e.strerror}") from None
+    deadline = time.monotonic() + statement_ms / 1000 + 4
+    buf = b""
+    fd = proc.stdout.fileno()
+    try:
+        proc.stdin.write(script)
+        proc.stdin.flush()
+        while buf.count(b"\n") < 2:
+            wait = deadline - time.monotonic()
+            if wait <= 0 or not select.select([fd], [], [], wait)[0]:
+                raise BoxDown(f"no answer within {statement_ms / 1000 + 4:g} s")
+            chunk = os.read(fd, 65536)   # not readline(): its buffer would hide a second line from select
+            if not chunk:
+                break
+            buf += chunk
+        lines = [l for l in buf.decode("utf-8").splitlines() if l.strip()]
+        if len(lines) < 2:
+            proc.wait(timeout=5)
+            err = proc.stderr.read()
+            if proc.returncode == 2:
+                raise BoxDown(last_line(err) or "the connection failed")
+            raise BoxError(last_line(err) or f"psql exited {proc.returncode}")
+        first, second = json.loads(lines[0]), json.loads(lines[1])
+        rows, more = first["rows"], first["more"]
+        if commit_after is not None:
+            commit_after(rows)
+        proc.stdin.write("commit;\n")
+        proc.stdin.close()
+        proc.wait(timeout=5)
+    except (BoxDown, BoxError):
+        proc.kill()
+        proc.wait()
+        raise
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise BoxDown("no answer to the commit") from None
+    if proc.returncode != 0:
+        raise BoxError(last_line(proc.stderr.read()) or f"psql exited {proc.returncode}")
+    if second["left"] == 0:
+        remove_flag(lane)
+    return rows, more
+
+
+def render(lane, rows, more):
+    """The text of a showing (the record's), the same from a hook and from `read`; '' for no rows."""
+    if not rows:
+        return ""
+    out = [f"lanex msg: {len(rows)} for lane {lane}"]
+    for r in rows:
+        head = f"[{r['id']}] from {r['from_lane']} · {r['kind']} · {r['sent']} UTC"
+        if r["reply_to"] is not None:
+            head += f" · answers {r['reply_to']}"
+        out.append(head)
+        out.append(r["body"])
+        if r["owner_words"]:
+            out.append(f"the owner's words, quoted: \"{r['owner_words']}\"")
+        if r["kind"] in ("question", "task") or r["urgency"] == "stop":
+            out.append(f"-> lanex msg ack {r['id']} \"<what you do about it>\"")
+    if more:
+        out.append(f"and {more} more: lanex msg read")
+    out.append(PEER_LINE)
+    return "\n".join(out) + "\n"
+
+
+# ---- commands ------------------------------------------------------------------------------------------------
+
+KINDS = ("note", "question", "answer", "task", "nudge")
+URGENCIES = ("next", "later", "stop")
+
+SEND_SQL = r"""
+with i as (
+  insert into messages (from_lane, from_session, from_host, to_lane, kind, urgency, body, reply_to, owner_words)
+  select :'from', :'session', :'host', :'to', :'kind', :'urgency', :'body', nullif(:'reply', '')::bigint, :'words'
+   where :'reply' = '' or exists (select 1 from messages where id = nullif(:'reply', '')::bigint)
+  returning id)
+select json_build_object('id', id) from i;
+"""
+
+
+def take_value(args, i, name):
+    if i + 1 >= len(args):
+        die(2, f"{name} needs a value")
+    return args[i + 1]
+
+
+def cmd_send(args):
+    opts = {"kind": "note", "urgency": "next", "reply": "", "words": ""}
+    pos = []
+    wait = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--wait":
+            wait = True
+        elif a in ("--kind", "--urgency", "--reply-to", "--owner-words"):
+            key = {"--kind": "kind", "--urgency": "urgency", "--reply-to": "reply", "--owner-words": "words"}[a]
+            opts[key] = take_value(args, i, a)
+            i += 1
+        elif a.startswith("--"):
+            die(2, f"unknown option {a}; {USAGE}")
+        else:
+            pos.append(a)
+        i += 1
+    if len(pos) != 2:
+        die(2, USAGE)
+    to, body = pos
+    settings = conf()
+    if wait:
+        die(2, "--wait is not built yet (Task 5)")
+    if opts["kind"] not in KINDS:
+        die(2, f"--kind is one of {', '.join(KINDS)}")
+    if opts["urgency"] not in URGENCIES:
+        die(2, f"--urgency is one of {', '.join(URGENCIES)}")
+    if opts["reply"] and not opts["reply"].isdigit():
+        die(2, "--reply-to takes a message id")
+    if body == "-":
+        body = sys.stdin.read()
+    sender = my_lane()
+    if sender == "owner":
+        die(1, "nobody sends as owner")
+    if to == "owner":
+        die(1, "a message to the owner goes by the owner's own way, not the box")
+    if not 1 <= len(body) <= 4000:
+        die(2, f"a body is 1 to 4000 characters, this one has {len(body)}")
+    if len(opts["words"]) > 1000:
+        die(2, "--owner-words is at most 1000 characters")
+    if opts["urgency"] == "stop":
+        die(1, "stop is not built yet (step 5)")
+    rows = box_sql(settings, SEND_SQL, {"from": sender, "session": my_session(), "host": socket.gethostname(),
+                                        "to": to, "kind": opts["kind"], "urgency": opts["urgency"], "body": body,
+                                        "reply": opts["reply"], "words": opts["words"]})
+    if not rows:
+        die(1, f"no message {opts['reply']} to reply to")
+    print(rows[0]["id"])
+    if to != "coordinator":
+        known = {name: state for name, _, state in read_lanes()}
+        if known:
+            if to not in known:
+                print(f"{to} is not a lane here: the message waits", file=sys.stderr)
+            elif known[to] == "stopped":
+                print(f"{to} is stopped: the message waits for its next session", file=sys.stderr)
+    return 0
+
+
+def cmd_read(args):
+    if args not in ([], ["--all"]):
+        die(2, USAGE)
+    settings = conf()
+    lane = my_lane()
+    where = f"{UNSHOWN} or {UNACKED_SHOWN}" if args else UNSHOWN
+    try:
+        rows, more = show_rows(lane, where, "read", my_session(), 5000)
+    except BoxDown as e:
+        die(3, f"the database cannot be reached (service {settings['service']}): {e}")
+    except BoxError as e:
+        die(3, f"the database refused (service {settings['service']}): {e}")
+    sys.stdout.write(render(lane, rows, more))
+    return 0
+
+
+ACK_SQL = r"""
+update messages set acked = coalesce(acked, now()),
+  ack_note = case when acked is null then :'note' else ack_note end
+ where id = :'id'::bigint and to_lane = :'lane'
+returning json_build_object('id', id);
+"""
+
+
+def cmd_ack(args):
+    if len(args) not in (1, 2) or not args[0].isdigit():
+        die(2, USAGE)
+    settings = conf()
+    lane = my_lane()
+    rows = box_sql(settings, ACK_SQL, {"id": args[0], "lane": lane, "note": args[1] if len(args) > 1 else ""})
+    if not rows:
+        die(1, f"no message {args[0]} for lane {lane}")
+    print(f"acked {args[0]}")
+    return 0
+
+
+LIST_SQL = r"""
+select json_build_object('id', id, 'sent', to_char(sent at time zone 'UTC', 'YYYY-MM-DD HH24:MI'),
+  'from', from_lane, 'to', to_lane, 'kind', kind, 'urgency', urgency,
+  'state', case when acked is not null then 'acked' when shown is not null then 'shown' else 'unshown' end,
+  'body', left(regexp_replace(body, '\s+', ' ', 'g'), 60))
+ from messages where @SIDE@ = :'lane' and (:'since' = '' or sent >= nullif(:'since', '')::timestamptz)
+  and (not :unread or @UNREAD@) order by id;
+"""
+
+
+def cmd_list(args):
+    unread = sent = False
+    since = ""
+    lane = ""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--unread":
+            unread = True
+        elif a == "--sent":
+            sent = True
+        elif a == "--since":
+            since = take_value(args, i, a)
+            i += 1
+        elif a.startswith("--") or lane:
+            die(2, USAGE)
+        else:
+            lane = a
+        i += 1
+    settings = conf()
+    lane = lane or my_lane()
+    script = LIST_SQL.replace("@SIDE@", "from_lane" if sent else "to_lane").replace("@UNREAD@", UNREAD)
+    try:
+        rows = sql(script, {"lane": lane, "since": since, "unread": "true" if unread else "false"}, 10,
+                   settings=settings)
+    except BoxDown as e:
+        die(3, f"the database cannot be reached (service {settings['service']}): {e}")
+    except BoxError as e:
+        if "time zone" in str(e) or "timestamp" in str(e):
+            die(2, f"--since {since!r} is not a time")
+        die(3, f"the database refused (service {settings['service']}): {e}")
+    for r in rows:
+        print(f"{r['id']} {r['sent']} {r['from']} -> {r['to']} {r['kind']} {r['urgency']} {r['state']} {r['body']}")
+    return 0
+
+
+def cmd_coordinator(args):
+    if args:
+        die(2, USAGE)
+    conf()
+    session = my_session()
+    if not safe_id(session):
+        die(1, "no CLAUDE_CODE_SESSION_ID: this session cannot be marked")
+    folder = os.path.join(lanex_home(), "sessions")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        tmp = os.path.join(folder, f".coordinator.{os.getpid()}")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"session={session}\n")
+        os.replace(tmp, os.path.join(folder, "coordinator"))
+    except OSError as e:
+        die(3, f"cannot write the mark: {e.strerror}")
+    print(f"coordinator: session {session}")
+    return 0
+
+
+COMMANDS = {"init": cmd_init, "status": cmd_status, "send": cmd_send, "read": cmd_read, "ack": cmd_ack,
+            "list": cmd_list, "coordinator": cmd_coordinator}
 
 
 def main(argv):

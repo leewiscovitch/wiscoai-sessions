@@ -53,6 +53,11 @@ read-only; this repo follows its own rules.
   `tests/docsx_test.py` (fixtures `tests/fixtures/docsx/repo/` and `check/`), run by `tests/docsx_test.sh`. Its
   contract is `docs/docsx/commands.md` (each command, exit codes, `.docsx.toml`, `.docsx-known`, references). Its
   plan is in the owner's lab repo (Part 1 of the docs plan, Tasks 1 to 3 done)
+- **`bin/lanex-msg`** (reached as `lanex msg`) is the message box between sessions in a PostgreSQL database: `init`,
+  `status`, `send`, `read`, `ack`, `list`, `coordinator` so far (plan `docs/superpowers/plans/2026-12-14-msgbus.md`; Python,
+  standard library, its head the rules it carries). Its contract is `docs/lanex/msg.md`; its tests
+  `tests/lanex_msg_test.py` (a throwaway cluster by `initdb`), run by `tests/lanex_msg_test.sh`. With no `msg.conf` it
+  changes nothing
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before

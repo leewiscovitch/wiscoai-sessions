@@ -105,6 +105,10 @@ case $out in *pxe-new.md*) ;; *) miss "show: newest log entry missing" ;; esac
 case $out in *pxe-old.md* | *other-x.md*) miss "show: wrong log entry listed" ;; esac
 is 2 "$lanex" show nolane
 
+# msg: the message box, passed through; no box here (no msg.conf) is exit 3
+LANEX_HOME="$tmp/nobox" is 3 "$lanex" msg status
+case $out in *"no box here"*) ;; *) miss "msg: no box here missing ($out)" ;; esac
+
 # no_home
 LANEX_HOME=/nonexistent is 3 "$lanex"
 

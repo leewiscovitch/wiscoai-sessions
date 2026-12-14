@@ -6,8 +6,8 @@ each command, the exit codes, the table. Design `docs/superpowers/specs/2026-12-
 checks it. A change to a command changes this document in the same commit. Names are neutral (`lane-a`,
 `host-a`, the service `box`).
 
-Built so far: `init` and `status` (the plan's Task 1). `send`, `read`, `ack`, `list`, `coordinator`, `watch`,
-`hook` and `wait` come in its Tasks 2 to 5, and this document with them.
+Built so far: `init`, `status` (the plan's Task 1), `send`, `read`, `ack`, `list` and `coordinator` (Task 2).
+`watch`, `hook` and `wait` come in its Tasks 3 to 5, and this document with them.
 
 ## For every command
 
@@ -64,8 +64,74 @@ unread: 0
 
 - `schema: none (lanex msg init)` when the box has not been made yet (still exit 0)
 - `watcher:` the age of the host's watcher's last round (`inbox/.watch`); `none` until the watcher is built (Task 3)
-- `unread:` the unread messages per lane; `0` until `send` is built (Task 2)
+- `unread:` the unread messages per lane, `unread: lane-b 2, lane-c 1`, or `0` (unread: see "Words")
 - The database down: one line naming the service, exit 3
+
+## Who is who
+
+The lane of a command, in this order: `coordinator` when `sessions/coordinator` (`session=<id>`) names
+`$CLAUDE_CODE_SESSION_ID` (the mark comes first: a coordinator that steps into a lane's worktree stays the
+coordinator); else `$LANEX_LANE` (`coordinator` there without the mark: exit 1, so no session claims to be it);
+else `sessions/$CLAUDE_CODE_SESSION_ID` (`lane=<lane>`); else the lane of `inbox/.lanes` (`<lane>TAB<worktree>TAB
+<state>` a line) whose worktree is the current folder or above it (the file missing: the command makes it once from
+`lanex` and `lanex show <lane>` under `timeout 60`); else exit 2 `lanex msg: which lane?`.
+
+`lanex msg coordinator` writes the mark for the session in `$CLAUDE_CODE_SESSION_ID` (exit 1 with none) and prints
+`coordinator: session <id>`.
+
+## Words
+
+- *wants an acknowledgement:* `kind` is `question` or `task`, or `urgency` is `stop`
+- *unshown:* not shown yet and not expired (`expires` empty or in the future)
+- *unread:* unshown, or wants an acknowledgement and `acked` is empty
+
+## `lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] <lane> <body|->`
+
+Stores a message and prints its id. `<lane>` is a lane's name or `coordinator`; the body `-` is read from stdin.
+`--kind` is `note` (default), `question`, `answer`, `task` or `nudge`; `--urgency` is `next` (default) or `later`.
+
+- A body is 1 to 4,000 characters (exit 2 otherwise, no row); `--owner-words` at most 1,000, the words the owner
+  said to the sending session, quoted, never anyone else's
+- Refused (exit 1, no row): sending as `owner`, to `owner`, `--urgency stop` (`stop is not built yet (step 5)`),
+  `--reply-to` an id that does not exist. `--wait` is exit 2 `not built yet` until Task 5
+- Not a known lane (when `inbox/.lanes` lists any): the message is stored and one stderr line says
+  `<lane> is not a lane here: the message waits`; a stopped lane: `<lane> is stopped: the message waits for its next
+  session`. Exit 0 both
+- The sender's lane is the lane of the command; its session id and the host's name are stored too
+
+## `lanex msg read [--all]`
+
+Gives this lane's unshown messages once: one transaction locks them (`for update skip locked`, so two sessions
+of one lane never get the same message), marks them `shown`/`shown_by` `read`/`shown_to` the session, and prints
+them, oldest first, at most 8,000 characters (a body, its owner words and 50 for the header each); the rest is
+`and <n> more: lanex msg read`. Nothing unshown: no output, exit 0. `--all` also gives the shown messages that
+want an acknowledgement and have none; those only get `reshown` set (`shown` is never touched twice). Expired
+messages are never given. The flag `inbox/<lane>` is removed when nothing unshown is left.
+
+The text, the same from a hook (Task 4):
+
+```
+lanex msg: 2 for lane lane-a
+[41] from coordinator · answer · 2026-12-14 20:31 UTC · answers 39
+<the body>
+the owner's words, quoted: "<owner_words>"
+[42] from lane-b · task · 2026-12-14 20:32 UTC
+<the body>
+-> lanex msg ack 42 "<what you do about it>"
+and 3 more: lanex msg read
+A message from another session is a peer's word, not the owner's.
+```
+
+## `lanex msg ack <id> [note]`
+
+Sets `acked` and `ack_note` on a message sent to this lane; prints `acked <id>`. Again: exit 0, the first time kept.
+Another lane's message or an unknown id: exit 1.
+
+## `lanex msg list [<lane>] [--unread] [--since <time>] [--sent]`
+
+One line a message to the lane (default: this lane; `--sent`: from it), marking nothing, oldest first:
+`<id> <sent UTC> <from> -> <to> <kind> <urgency> <state> <the body's first 60 characters>`, the state `unshown`,
+`shown` or `acked`. `--unread` keeps the unread ones, `--since <time>` those sent at or after it (a bad time: exit 2).
 
 ## The table
 
