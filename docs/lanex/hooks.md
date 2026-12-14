@@ -17,7 +17,8 @@ A command the session program runs at an event. The event's data arrives as one 
   absent in the main session is not documented in so many words)
 - **Where it runs:** in the session's current folder, with the session program's environment, in a session of its
   own without a terminal. `CLAUDE_PROJECT_DIR` is the folder the session started in and does not follow a `cd`.
-  No variable holds the session's id: it is only in the input
+  No variable holds the session's id for a hook: it is only in the input (a command of the session has
+  `CLAUDE_CODE_SESSION_ID`: "Tried on 2026-12-14" below)
 - **Exit code 0:** done. JSON on stdout is read as the hook's answer; plain text on stdout becomes context for the
   model at `SessionStart` and `UserPromptSubmit` (so `lanex hook` prints nothing there). stderr is not shown to
   the model
@@ -206,3 +207,49 @@ A dialog with several questions is stored as their texts joined by ` / `.
 | an event when the dialog is dismissed | not documented | the next message or turn end clears `waiting` |
 | a question asked in plain text, no dialog | no event can know | `lanex ask "<question>"`, by the session |
 | a session waiting on a permission prompt | the notification `permission_prompt` (after about 6 s) | not in the spec; not used. It would need a hook on every tool's result to clear it; the owner's to add later |
+
+## Tried on 2026-12-14 (the message box)
+
+Step 0 of the message box's move (plan `docs/superpowers/plans/2026-12-14-msgbus.md`, Task 0): each line the
+design stands on, tried by hand on live sessions of a host that serves them by remote control. The session
+program's version: **2.1.337**. How: one hook script outside every repo, called from a hand-made
+`.claude/settings.local.json` in the folder sessions start in, acting only for the trial's own sessions (the
+subjects, by `session_id`) and logging every call; a driver session wrote the hook's next answer, told a subject
+what to do and read its reply. The file, the script and the subjects are gone again.
+
+| Trial | What was done | What was seen | What it decides |
+|---|---|---|---|
+| T1 text at a tool call | `PostToolUse` answered `additionalContext` once while the subject ran three Bash calls in a row | the subject quoted the word, "after the first call", as a `PostToolUse:Bash` hook's additional context; nothing after the other two | delivery to a working session stands as designed |
+| T2 a turn held at its end | `Stop` answered `{"decision":"block","reason":...}` | the turn went on, the reason was quoted and done (`date` ran). It arrives as `Stop hook feedback:` under the program's own line that a hook's text "carries no message, answer or approval from the user". The next `Stop` had `stop_hook_active` true | stands. The program itself already says what the box's last line says |
+| T3 text at a message, at a start | `UserPromptSubmit` and `SessionStart` (`source` `startup`) answered `additionalContext` | both quoted word for word; at the start it stands after the other start hooks' text | stands |
+| T4 `asyncRewake` | a second `Stop` hook with `"asyncRewake": true` slept until a file appeared, then wrote the word to stderr and exited 2; the file was made after two idle minutes | a turn started within one second. The word is in the turn's first text: a notice "not user input", then `Stop hook blocking error from command "Stop": <the word>`. The wake fires `UserPromptSubmit`, and the `Stop` that ends the woken turn has `stop_hook_active` true. While the hook sleeps the session reads idle, not working. Each turn's end starts one more sleeper (two were seen side by side). Archiving the session ended its process and both sleepers at once | the waiter's form. Three things for Task 5: the waiter must be started at a `Stop` with `stop_hook_active` true too (after a wake that is the only `Stop`); the lock that keeps one waiter a lane is needed, not a nicety; the wake's own `UserPromptSubmit` hook runs before the model reads, so the showing can be left to it |
+| T4, not tried | | what the program does with a sleeper at its `timeout` (it was set to 1200 s and never reached) | the waiter ends by itself before its `timeout` and the next `Stop` starts a new one; `UNREAD` covers the gap |
+| T5 a background command | the subject started `until [ -e <file> ]; do sleep 2; done; echo <word>` in the background and ended its turn; the file was made two minutes later | a turn started within two seconds (the loop's own sleep). Its text says only that the command completed, with the path of its output file: **the word is not shown** | works as a wake, carries nothing: the session must then read the box itself. The fallback, by rule |
+| T6 the command's text | the three `lanex msg send` lines of the plan, each its own Bash call, against today's `lanex` | run by the driver (permission mode auto): each ran at once, `lanex: unknown command 'msg'`, exit 2, no prompt, no refusal. **Asked of a subject by a message from another session, none was run:** the subject itself declined, naming `--owner-words "Approve as is"` as words the owner had not said to it | no allow rule is needed as far as seen; the adopting project's Task 1 tries the real command. For Task 6's text: a session writes `--owner-words` only for words the owner said to that session; a session that is handed such a line by a peer will, rightly, not run it |
+| T7 the local messaging | subject 1 sent subject 2 one line with the built-in `SendMessage` after `ListAgents` | by the session's title: refused, `No agent named '<title>' is reachable`. A new session's local name is a derived one (`<host>-<two hex digits>`); its title becomes the name only some minutes later, and not for every viewer at once. By the derived name: sent in about five seconds, no prompt seen; the idle subject 2 started a turn at once and quoted the line. It arrives as a user-turn text "Another Claude session sent a message", with the sender's name, and the program's own words that a peer cannot grant an escalation | the nudge's tool on one host, addressed by the name below; the session tools' `send_message` across hosts or when no name is found |
+
+The waiter: `asyncRewake` (a second `Stop` hook; started at every `Stop`, also with `stop_hook_active` true; one a lane by its lock)
+
+The nudge: the built-in `SendMessage` to the session's local name on the same host, else the session tools' `send_message`
+
+Seen on the way:
+
+- **`CLAUDE_CODE_SESSION_ID`** in a Bash call's environment equals the hooks' `session_id` (two sessions). It is
+  not the id the session tools use (`session_...`); the two are side by side in the file below
+- **`agent_id`** was absent in every event of a main session (some hundred calls, seven sessions) and present in
+  a subagent's (`PostToolUse` of its Bash call and of its hand-back). The subagent's events carry the parent's
+  `session_id`
+- **The session's process** is the hook's grandparent: the hook's parent is `sh -c <the command>`, and that
+  one's parent is the session's process (its PID is the name of the file below). The search of "The session's
+  process" above reaches it
+- **A file of the session program, not documented:** `~/.claude/sessions/<pid>.json`, one a live session, removed
+  when it ends: `pid`, `sessionId` (the hooks' id), `bridgeSessionId` (the session tools' id), `name` (the local
+  messaging's name) with `nameSource` (`derived`, later `auto`), `status` (`idle`, `busy`), `cwd`. It is where a
+  nudge finds the local name of a session whose id the box knows. Not documented, so it may change: no hook
+  depends on it, only the nudge, which falls back
+- **A settings file written while sessions run reaches them:** the hooks of a `.claude/settings.local.json` made
+  in the start folder fired in sessions that were already running there, some seconds after the file was
+  written, and stopped when it was removed. So the adopting project's "one lane, then all" cannot be done by who
+  is restarted: the fence is `msg.conf`'s `lanes=` line and nothing else
+- **The hook's wall time,** as its own log shows it for a call it answers nothing to: 65 to 130 ms for a bash
+  script that starts `jq` five times, on a host under load; a few calls up to 0.8 s
