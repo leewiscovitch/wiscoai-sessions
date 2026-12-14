@@ -1,0 +1,20 @@
+# lanex msg watch (bin/lanex-msg): the host's watcher of the message box. It keeps one connection to the database
+# that msg.conf names, turns each new message into the flag file inbox/<lane> under LANEX_HOME within about a
+# second, sweeps every sixty seconds (flags set and removed from the database's answer), writes inbox/.watch after
+# each sweep that reached the database, and keeps inbox/.lanes. One a LANEX_HOME (a lock); a user unit of the
+# user the sessions run as. Without msg.conf it exits 3 and systemd starts it again: install it only with the box.
+# Install: copy it to ~/.config/systemd/user/, then
+#   systemctl --user daemon-reload && systemctl --user enable --now lanex-msg-watch.service
+# For the unit to run while that user is not logged in: loginctl enable-linger <user> (once, as root).
+[Unit]
+Description=lanex msg watch: the message box's flags for the sessions on this host
+
+[Service]
+# lanex, lanex-msg and psql must be on this PATH
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=lanex-msg watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

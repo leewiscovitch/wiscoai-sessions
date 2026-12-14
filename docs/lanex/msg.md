@@ -58,12 +58,13 @@ $ lanex msg status
 service: box
 database: reachable
 schema: 1
-watcher: none
+watcher: 12 s ago
 unread: 0
 ```
 
 - `schema: none (lanex msg init)` when the box has not been made yet (still exit 0)
-- `watcher:` the age of the host's watcher's last round (`inbox/.watch`); `none` until the watcher is built (Task 3)
+- `watcher:` the age of the host's watcher's last sweep that reached the database (`inbox/.watch`): `<n> s ago`;
+  `dead (<n> min)` past 180 s; `none` when no watcher ever ran on this `LANEX_HOME`
 - `unread:` the unread messages per lane, `unread: lane-b 2, lane-c 1`, or `0` (unread: see "Words")
 - The database down: one line naming the service, exit 3
 
@@ -132,6 +133,51 @@ Another lane's message or an unknown id: exit 1.
 One line a message to the lane (default: this lane; `--sent`: from it), marking nothing, oldest first:
 `<id> <sent UTC> <from> -> <to> <kind> <urgency> <state> <the body's first 60 characters>`, the state `unshown`,
 `shown` or `acked`. `--unread` keeps the unread ones, `--since <time>` those sent at or after it (a bad time: exit 2).
+
+## `lanex msg watch [--once] [--sweep <s>]`: the watcher
+
+One a host (a `LANEX_HOME`), as the user unit `template/lanex-msg-watch.service` (`Restart=always`). It turns
+the box into files the hooks can look at with one `stat`:
+
+| File (under `$LANEX_HOME/inbox/`) | What the watcher does with it |
+|---|---|
+| `<lane>` | made when a message for the lane arrives (its notification) or a sweep finds one unshown; removed by a sweep that finds none (and by `read` and a hook that leave none) |
+| `.watch` | the time (UTC seconds) of the last sweep that **reached the database**; a watcher that cannot see looks dead |
+| `.lanes` | `<lane><TAB><worktree><TAB><state>` a line, at the start and every five minutes: from `$LANEX_HOME/lanes/*` on the board's own host, else from `lanex` and `lanex show <lane>` (under `timeout 60`, in a thread of its own) |
+| `.watch.lock` | held (`flock`) while it runs: a second watcher exits 1, `lanex msg: a watcher runs` |
+
+And `sessions/<id>` files older than thirty days are removed at each sweep (`sessions/coordinator` stays).
+
+How it works:
+
+- **One `psql`**, kept open (`LC_MESSAGES=C`, so its lines are not translated): `listen lanex_msg;`, then an
+  empty statement (`;`) each second, because `psql` prints a notification only when a statement ends. A line
+  `Asynchronous notification "lanex_msg" with payload "<lane>" ...` makes the flag within about a second; the
+  payload is a file name only when it is a lane's name (`^[a-z0-9][a-z0-9-]*$`), anything else is left alone
+- **The sweep** (at the start, after a new connection, then `--sweep` seconds after the last one, default 60)
+  asks for every lane with unshown messages **through the same `psql`** (a second connection could remove a flag
+  that a newer notification just set) and sets and removes the flags from the answer. Before `init` it finds no
+  table and sets nothing
+- **A sweep ends with a marker** (`\echo`); no marker within ten seconds (a hung connection, a server that
+  stopped answering): the `psql` is killed by its PID and a new one started. A lost connection (`psql` exits):
+  again after five seconds. Each is one line on stderr (the journal), `lanex msg watch: ...`
+- `SIGTERM` (`systemctl --user stop`) ends it and the `psql` it started; exit 0
+- `--once`: one sweep, `.lanes` and the session files, then exit 0 (the database down: exit 3, `.watch`
+  untouched); for the tests and a look by hand
+
+By hand:
+
+```sh
+lanex msg watch --once && lanex msg status       # one sweep; status says "watcher: 0 s ago"
+ls -la ~/.local/state/lanex/inbox/               # a flag per lane with something unshown
+systemctl --user status lanex-msg-watch          # the unit; its lines: journalctl --user -u lanex-msg-watch
+```
+
+What goes wrong: `watcher: dead (<n> min)` with the unit running: the database cannot be reached from the host
+(its journal says `the connection ended` or `no answer within 10 s` every few seconds; `psql "service=box"` by
+hand shows why). `a watcher runs` from the unit: another `lanex msg watch` holds the lock on this `LANEX_HOME` (one
+started by hand). No flag for a lane that has mail: `lanex msg list <lane> --unread` shows it is there, and the
+name is not a lane's name (capitals, a slash), which the watcher never makes a file of.
 
 ## The table
 

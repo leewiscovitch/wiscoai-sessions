@@ -15,10 +15,13 @@
                       one line a message to the lane (--sent: from it); marks nothing
   lanex msg coordinator
                       mark this session as the coordinator
+  lanex msg watch [--once] [--sweep <s>]
+                      the host's watcher: a new message becomes the flag inbox/<lane> within about a second;
+                      --once: one sweep, then exit (the tests, a look by hand)
   lanex msg --help    this text
 
-Built so far: init, status (Task 1), send, read, ack, list, coordinator (Task 2). watch, hook and wait come in
-the plan's later tasks.
+Built so far: init, status (Task 1), send, read, ack, list, coordinator (Task 2), watch (Task 3). hook and wait
+come in the plan's later tasks.
 
 Who is who (the lane of a command): `coordinator` when sessions/coordinator names $CLAUDE_CODE_SESSION_ID; else
 $LANEX_LANE (`coordinator` there without the mark is refused); else sessions/<session id>; else the lane of
@@ -42,19 +45,29 @@ What it carries and why:
 - A command's connect limit is three seconds (PGCONNECT_TIMEOUT=3): a box that is down is said at once, and the
   sender uses the session tools' message instead. The psql this program starts is killed by its own PID at the
   deadline: never by name
+- The watcher keeps one psql open (LISTEN lanex_msg, an empty statement each second, since psql shows a
+  notification only when a statement ends) and sweeps through that same psql (a second connection could remove a
+  flag a newer notification just set). A sweep ends with a marker; no marker within ten seconds, the psql is
+  killed by its PID and a new one started. inbox/.watch is written only by a sweep that reached the database, so
+  a watcher that cannot see looks dead. One watcher a LANEX_HOME, by flock on inbox/.watch.lock, never by a look
+  at process names. A payload is a file name only when it is a lane's name (^[a-z0-9][a-z0-9-]*$)
 - Python with the standard library only, as bin/jobx and bin/docsx: quoting text into SQL and reading a hook's JSON
   are both unsafe in bash
 """
+import fcntl
 import json
 import os
+import re
 import select
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 USAGE = ("usage: lanex msg init | status | send [opts] <lane> <body> | read [--all] | ack <id> [note] |"
-         " list [<lane>] [--unread] [--since <time>] [--sent] | coordinator | --help")
+         " list [<lane>] [--unread] [--since <time>] [--sent] | coordinator | watch [--once] [--sweep <s>] | --help")
 
 SCHEMA = 1
 
@@ -225,8 +238,7 @@ def cmd_status(args):
     print(f"service: {settings['service']}")
     print("database: reachable")
     print(f"schema: {schema}" if schema else "schema: none (lanex msg init)")
-    # The watcher's age comes with the watcher (Task 3).
-    print("watcher: none")
+    print(f"watcher: {watcher_age()}")
     print("unread: " + (", ".join(f"{k} {v}" for k, v in sorted(unread.items())) or "0"))
     return 0
 
@@ -642,8 +654,273 @@ def cmd_coordinator(args):
     return 0
 
 
+# ---- the watcher ---------------------------------------------------------------------------------------------
+
+LANE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+NOTIFICATION = re.compile(r'^Asynchronous notification "lanex_msg" with payload "(.*)" received from server process'
+                          r' with PID \d+\.$')
+WATCH_DEAD = 180          # seconds: past this, status says the watcher is dead
+SESSION_DAYS = 30         # sessions/<id> files older than this are removed by the watcher
+LANES_EVERY = 300         # seconds between two writes of inbox/.lanes
+MARKER_WAIT = 10          # seconds a sweep's marker is waited for before the psql is replaced
+RECONNECT = 5             # seconds after a lost connection
+
+SWEEP_SQL = r"""
+select to_regclass('messages') is not null as lanex_has \gset
+\if :lanex_has
+select json_build_object('lanes', coalesce(json_agg(distinct to_lane), '[]'::json)) from messages where @UNSHOWN@;
+\else
+select json_build_object('lanes', '[]'::json);
+\endif
+""".replace("@UNSHOWN@", UNSHOWN)
+
+
+def watcher_age():
+    """status's word on the watcher: `<n> s ago`, `dead (<n> min)` past WATCH_DEAD, `none` with no .watch."""
+    try:
+        with open(os.path.join(lanex_home(), "inbox", ".watch"), encoding="utf-8") as f:
+            last = int(f.read().strip())
+    except (OSError, ValueError):
+        return "none"
+    age = max(0, int(time.time()) - last)
+    return f"dead ({age // 60} min)" if age > WATCH_DEAD else f"{age} s ago"
+
+
+def write_atomic(path, text):
+    tmp = f"{path}.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def set_flag(inbox, lane):
+    if LANE_NAME.match(lane):
+        try:
+            open(os.path.join(inbox, lane), "a").close()
+        except OSError as e:
+            print(f"lanex msg watch: cannot write the flag of {lane}: {e.strerror}", file=sys.stderr)
+
+
+def apply_sweep(inbox, lanes):
+    """The flags as the sweep's answer says: one for each lane with unshown messages, none for any other."""
+    want = {lane for lane in lanes if LANE_NAME.match(lane)}
+    for lane in want:
+        set_flag(inbox, lane)
+    try:
+        names = os.listdir(inbox)
+    except OSError:
+        names = []
+    for name in names:
+        if LANE_NAME.match(name) and name not in want:
+            try:
+                os.remove(os.path.join(inbox, name))
+            except OSError:
+                pass
+
+
+def write_watch(inbox):
+    try:
+        write_atomic(os.path.join(inbox, ".watch"), f"{int(time.time())}\n")
+    except OSError as e:
+        print(f"lanex msg watch: cannot write .watch: {e.strerror}", file=sys.stderr)
+
+
+def clean_sessions():
+    """Remove sessions/<id> files older than SESSION_DAYS; sessions/coordinator stays."""
+    folder = os.path.join(lanex_home(), "sessions")
+    limit = time.time() - SESSION_DAYS * 86400
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        if name == "coordinator":
+            continue
+        path = os.path.join(folder, name)
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < limit:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def refresh_lanes():
+    """Write inbox/.lanes: from $LANEX_HOME/lanes/* on the board's own host, else from lanex (build_lanes)."""
+    folder = os.path.join(lanex_home(), "lanes")
+    path = os.path.join(lanex_home(), "inbox", ".lanes")
+    if not os.path.isdir(folder):
+        build_lanes(path)
+        return
+    lines = []
+    for name in sorted(os.listdir(folder)):
+        if name.startswith(".") or not LANE_NAME.match(name):
+            continue
+        info = read_kv(os.path.join(folder, name))
+        if info.get("worktree") and info["worktree"] != "-":
+            lines.append(f"{name}\t{info['worktree']}\t{info.get('state', '')}\n")
+    try:
+        write_atomic(path, "".join(lines))
+    except OSError as e:
+        print(f"lanex msg watch: cannot write .lanes: {e.strerror}", file=sys.stderr)
+
+
+class Watcher:
+    """One psql at a time: LISTEN, a tick each second, a sweep every `sweep` seconds ended by a marker."""
+
+    def __init__(self, settings, sweep):
+        self.settings = settings
+        self.sweep_every = sweep
+        self.inbox = os.path.join(lanex_home(), "inbox")
+        self.proc = None
+        self.lanes_at = 0.0
+        self.lanes_thread = None
+        self.round = 0
+
+    def log(self, text):
+        print(f"lanex msg watch: {text}", file=sys.stderr, flush=True)
+
+    def lanes_due(self):
+        """inbox/.lanes in a thread of its own (lanex can take a minute), one at a time, every LANES_EVERY."""
+        if time.monotonic() - self.lanes_at < LANES_EVERY and self.lanes_at:
+            return
+        if self.lanes_thread is not None and self.lanes_thread.is_alive():
+            return
+        self.lanes_at = time.monotonic()
+        self.lanes_thread = threading.Thread(target=refresh_lanes, daemon=True)
+        self.lanes_thread.start()
+
+    def stop_psql(self):
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.kill()      # the psql this program started, by its PID
+            self.proc.wait()
+            self.proc = None
+
+    def run(self):
+        def on_term(signum, frame):
+            raise SystemExit(0)
+        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGINT, on_term)
+        try:
+            while True:
+                self.lanes_due()
+                self.connection()
+                self.stop_psql()
+                time.sleep(RECONNECT)
+        finally:
+            self.stop_psql()
+
+    def send(self, text):
+        os.write(self.proc.stdin.fileno(), text.encode("utf-8"))
+
+    def connection(self):
+        """One psql's life: returns when its connection is lost or it stops answering."""
+        env = dict(os.environ)
+        env["PGSERVICE"] = self.settings["service"]
+        env["PGCONNECT_TIMEOUT"] = "3"
+        env["LC_MESSAGES"] = "C"      # the notification's line is read; untranslated
+        env.pop("PGOPTIONS", None)
+        try:
+            self.proc = subprocess.Popen(["psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        except OSError as e:
+            self.log(f"cannot start psql: {e.strerror}")
+            return
+        fd = self.proc.stdout.fileno()
+        buf = b""
+        marker = None
+        marker_by = 0.0
+        next_sweep = time.monotonic()     # at the start and after a lost connection: at once
+        next_tick = time.monotonic() + 1
+        try:
+            self.send("listen lanex_msg;\n")
+            while True:
+                now = time.monotonic()
+                if marker is None and now >= next_sweep:
+                    self.round += 1
+                    marker = f"lanex-msg-sweep-{os.getpid()}-{self.round}"
+                    marker_by = now + MARKER_WAIT
+                    self.send(SWEEP_SQL + f"\\echo {marker}\n")
+                if marker is not None and now >= marker_by:
+                    self.log(f"no answer within {MARKER_WAIT} s (service {self.settings['service']}):"
+                             " a new connection")
+                    return
+                if now >= next_tick:
+                    self.send(";\n")
+                    next_tick = now + 1
+                wait = max(0.0, min(next_tick, marker_by if marker else next_sweep) - time.monotonic())
+                if not select.select([fd], [], [], wait)[0]:
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    self.proc.wait()
+                    self.log(f"the connection ended (service {self.settings['service']},"
+                             f" psql exit {self.proc.returncode}): again in {RECONNECT} s")
+                    return
+                buf += chunk
+                *lines, buf = buf.split(b"\n")
+                for raw in lines:
+                    line = raw.decode("utf-8", "replace").strip()
+                    m = NOTIFICATION.match(line)
+                    if m:
+                        set_flag(self.inbox, m.group(1))
+                    elif line.startswith("{"):
+                        try:
+                            apply_sweep(self.inbox, json.loads(line).get("lanes") or [])
+                        except ValueError:
+                            self.log(f"an answer not understood: {line[:80]}")
+                    elif marker is not None and line == marker:
+                        marker = None
+                        write_watch(self.inbox)
+                        clean_sessions()
+                        self.lanes_due()
+                        next_sweep = time.monotonic() + self.sweep_every
+        except (BrokenPipeError, OSError) as e:
+            self.log(f"psql went away: {e}")
+            return
+
+
+def cmd_watch(args):
+    once = False
+    sweep = 60
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--once":
+            once = True
+        elif a == "--sweep":
+            value = take_value(args, i, a)
+            if not value.isdigit() or int(value) < 1:
+                die(2, "--sweep takes whole seconds, at least 1")
+            sweep = int(value)
+            i += 1
+        else:
+            die(2, USAGE)
+        i += 1
+    settings = conf()
+    inbox = os.path.join(lanex_home(), "inbox")
+    try:
+        os.makedirs(inbox, exist_ok=True)
+        lock = open(os.path.join(inbox, ".watch.lock"), "a")
+    except OSError as e:
+        die(3, f"cannot write in {inbox}: {e.strerror}")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        die(1, "a watcher runs")
+    if once:
+        refresh_lanes()
+        clean_sessions()
+        rows = box_sql(settings, SWEEP_SQL)
+        apply_sweep(inbox, rows[-1].get("lanes") or [] if rows else [])
+        write_watch(inbox)
+        return 0
+    Watcher(settings, sweep).run()
+    return 0
+
+
 COMMANDS = {"init": cmd_init, "status": cmd_status, "send": cmd_send, "read": cmd_read, "ack": cmd_ack,
-            "list": cmd_list, "coordinator": cmd_coordinator}
+            "list": cmd_list, "coordinator": cmd_coordinator, "watch": cmd_watch}
 
 
 def main(argv):

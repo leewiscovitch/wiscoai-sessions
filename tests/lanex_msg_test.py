@@ -12,6 +12,7 @@ Usage: python3 tests/lanex_msg_test.py (or tests/lanex_msg_test.sh, or ./test).
 import glob
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -425,6 +426,225 @@ class TestMessages(Box):
         self.put("lane-b", "two")
         out = self.run_tool("status")[1]
         self.assertIn("unread: lane-b 2", out.splitlines())
+
+
+class TestWatch(Box):
+    """watch [--once], the flags, .watch, .lanes, old session files, status's watcher line (Task 3). The class
+    has its own cluster, which some tests stop, start or freeze."""
+
+    def setUp(self):
+        self.start_cluster()
+        self.run_tool("init")
+        self.rows("truncate messages restart identity cascade")
+        for name in ("sessions", "inbox", "lanes"):
+            shutil.rmtree(os.path.join(self.home, name), ignore_errors=True)
+        for name in ("sessions", "inbox"):
+            os.makedirs(os.path.join(self.home, name))
+        self.watchers = []
+
+    def tearDown(self):
+        for p in self.watchers:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+        self.cont_cluster()
+        self.start_cluster()
+
+    # -- the cluster --
+
+    def pg_ctl(self, *args):
+        return subprocess.run([os.path.join(BINDIR, "pg_ctl"), "-D", self.data, *args], capture_output=True,
+                              env=clean_env())
+
+    def start_cluster(self):
+        if self.pg_ctl("status").returncode != 0:
+            self.pg_ctl("-w", "-l", os.path.join(self.dir, "log"), "-o",
+                        f"-k {self.sock} -c listen_addresses= -c fsync=off", "start")
+
+    def stop_cluster(self):
+        self.pg_ctl("-m", "fast", "-w", "stop")
+
+    def server_pids(self):
+        """The postmaster's PID (postmaster.pid's first line) and its children's, from /proc."""
+        with open(os.path.join(self.data, "postmaster.pid")) as f:
+            main = int(f.readline())
+        pids = [main]
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    with open(f"/proc/{d}/stat") as f:
+                        stat = f.read()
+                except OSError:
+                    continue
+                if int(stat.rsplit(")", 1)[1].split()[1]) == main:
+                    pids.append(int(d))
+        return pids
+
+    def freeze_cluster(self):
+        self.frozen = self.server_pids()
+        for pid in self.frozen:
+            os.kill(pid, signal.SIGSTOP)
+
+    def cont_cluster(self):
+        for pid in getattr(self, "frozen", []):
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except OSError:
+                pass
+        self.frozen = []
+
+    # -- the watcher --
+
+    def inbox(self, name):
+        return os.path.join(self.home, "inbox", name)
+
+    def watch_time(self):
+        try:
+            with open(self.inbox(".watch")) as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            return None
+
+    def start_watch(self, *args):
+        log = open(os.path.join(self.dir, f"watch.{len(self.watchers)}.log"), "w")
+        p = subprocess.Popen([TOOL, "watch", *args], stdout=log, stderr=log, env=self.env())
+        log.close()
+        self.watchers.append(p)
+        self.wait_for(lambda: self.watch_time() is not None, 15, "the watcher's first round")
+        return p
+
+    def watch_log(self):
+        with open(os.path.join(self.dir, f"watch.{len(self.watchers) - 1}.log")) as f:
+            return f.read()
+
+    def wait_for(self, check, seconds, what):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if check():
+                return
+            time.sleep(0.1)
+        self.fail(f"not within {seconds} s: {what}")
+
+    def put(self, to):
+        self.rows(f"insert into messages (from_lane, from_host, to_lane, body) values ('lane-a', 'host-a', '{to}', 'x')")
+
+    # -- the tests --
+
+    def test_watch_once_sets_and_removes_flags(self):
+        self.put("lane-a")
+        open(self.inbox("lane-c"), "w").close()
+        code, out, err = self.run_tool("watch", "--once")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.exists(self.inbox("lane-a")))
+        self.assertFalse(os.path.exists(self.inbox("lane-c")))
+        self.assertLess(abs(self.watch_time() - time.time()), 5)
+
+    def test_watch_flags_a_new_row_within_3s(self):
+        self.start_watch()
+        self.put("lane-b")
+        self.wait_for(lambda: os.path.exists(self.inbox("lane-b")), 3, "the flag of lane-b")
+
+    def test_watch_survives_the_database(self):
+        self.start_watch("--sweep", "5")
+        self.stop_cluster()
+        time.sleep(2)
+        self.start_cluster()
+        self.put("lane-d")
+        self.wait_for(lambda: os.path.exists(self.inbox("lane-d")), 70, "the flag of lane-d after a restart")
+        self.assertIn("the connection ended", self.watch_log())
+
+    def test_watch_time_stands_while_the_database_is_down(self):
+        self.start_watch("--sweep", "1")
+        self.stop_cluster()
+        time.sleep(1.5)
+        before = self.watch_time()
+        time.sleep(5)
+        self.assertEqual(self.watch_time(), before)
+        self.start_cluster()
+        self.wait_for(lambda: self.watch_time() != before, 20, ".watch moving again")
+
+    def test_watch_second_one_ends(self):
+        self.start_watch()
+        code, out, err = self.run_tool("watch", timeout=10)
+        self.assertEqual(code, 1)
+        self.assertEqual(err.strip(), "lanex msg: a watcher runs")
+
+    def test_watch_replaces_a_hung_connection(self):
+        p = self.start_watch("--sweep", "5")
+        self.freeze_cluster()
+        time.sleep(15)
+        self.cont_cluster()
+        before = self.watch_time()
+        self.wait_for(lambda: self.watch_time() != before, 30, ".watch moving after the freeze")
+        self.assertIsNone(p.poll())
+        self.assertIn("no answer within 10 s", self.watch_log())
+
+    def test_watch_ends_on_sigterm_with_its_psql(self):
+        p = self.start_watch()
+        kids = [d for d in os.listdir("/proc") if d.isdigit() and self.ppid(d) == p.pid]
+        self.assertTrue(kids)
+        p.terminate()
+        self.assertEqual(p.wait(timeout=10), 0)
+        time.sleep(0.5)
+        for d in kids:
+            self.assertFalse(os.path.exists(f"/proc/{d}") and self.ppid(d) == p.pid)
+
+    def ppid(self, d):
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                return int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def test_watch_flags_only_lane_names(self):
+        self.put("Bad/../x")
+        self.put("lane-e")
+        code, out, err = self.run_tool("watch", "--once")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(n for n in os.listdir(os.path.join(self.home, "inbox")) if not n.startswith(".")),
+                         ["lane-e"])
+
+    def test_watch_writes_the_lanes_file(self):
+        os.makedirs(os.path.join(self.home, "lanes"))
+        with open(os.path.join(self.home, "lanes", "lane-a"), "w") as f:
+            f.write("repo=/r\nworktree=/r-lane-a\nstate=stopped\n")
+        code, out, err = self.run_tool("watch", "--once")
+        self.assertEqual(code, 0, err)
+        with open(self.inbox(".lanes")) as f:
+            self.assertEqual(f.read(), "lane-a\t/r-lane-a\tstopped\n")
+
+    def test_watch_removes_old_session_files(self):
+        folder = os.path.join(self.home, "sessions")
+        for name, days in (("old", 40), ("new", 1), ("coordinator", 40)):
+            path = os.path.join(folder, name)
+            with open(path, "w") as f:
+                f.write("lane=lane-a\n" if name != "coordinator" else "session=s9\n")
+            t = time.time() - days * 86400
+            os.utime(path, (t, t))
+        code, out, err = self.run_tool("watch", "--once")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(os.listdir(folder)), ["coordinator", "new"])
+
+    def test_watch_once_with_the_database_down(self):
+        self.stop_cluster()
+        code, out, err = self.run_tool("watch", "--once")
+        self.assertEqual(code, 3)
+        self.assertIn("cannot be reached", err)
+        self.assertIsNone(self.watch_time())
+
+    def test_status_names_a_dead_watcher(self):
+        with open(self.inbox(".watch"), "w") as f:
+            f.write(f"{int(time.time()) - 200}\n")
+        self.assertIn("watcher: dead (3 min)", self.run_tool("status")[1].splitlines())
+        with open(self.inbox(".watch"), "w") as f:
+            f.write(f"{int(time.time()) - 7}\n")
+        self.assertRegex(self.run_tool("status")[1], r"(?m)^watcher: [78] s ago$")
+        os.remove(self.inbox(".watch"))
+        self.assertIn("watcher: none", self.run_tool("status")[1].splitlines())
 
 
 if __name__ == "__main__":
