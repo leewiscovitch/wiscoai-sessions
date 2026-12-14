@@ -53,7 +53,7 @@ fi
 
 if [ -f "$chains" ]; then
   h=$(wc -w < "$chains")
-  [ "$h" -le 500 ] || miss "$chains holds $h words (at most 500)"
+  [ "$h" -le 600 ] || miss "$chains holds $h words (at most 600)"
 fi
 if [ -f "$docs" ]; then
   d=$(wc -w < "$docs")

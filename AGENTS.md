@@ -13,7 +13,7 @@ read-only; this repo follows its own rules.
   file, not imported (a closing session that can start sessions reads it): at most 560 words, counted apart;
   `rules/coordinator.md` an eighth, not imported (the coordinator session reads it): at most 860, apart;
   `rules/chains.md` a ninth, not imported (a session that writes, approves or runs a chain reads it, and the
-  coordinator): at most 500, apart. `rules/docs.md` is imported by a project that uses `docsx` (the seventh
+  coordinator): at most 600, apart. `rules/docs.md` is imported by a project that uses `docsx` (the seventh
   imported file): at most 200 words, counted apart, so the six stay at 1625. `bin/lanex-chain` (beside
   `bin/lanex-watch`, which gains `OVER` for it) checks a chain: `show`, `approve`, `begin`, `end`, `stop`, `answer`, `cancel`, `status`; its tests are
   `tests/lanex_chain_test.sh`, plan `docs/superpowers/plans/2026-12-10-chains.md`. `bin/jobx` (the chains design's

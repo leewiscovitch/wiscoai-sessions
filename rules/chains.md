@@ -7,7 +7,7 @@ Tasks of a plan the owner approved to run in a row. Not imported.
   `Start:` (before it begins), `Expect:` (at its end), `Judge:` (as `Expect:`, with an outer bound inside
   which the session may accept a value, with reason), `Allowed:` (an irreversible command, word for word),
   `Ask:` (the chain holds for the owner), `Not before:`. A check is a command in backticks and a test
-  (`exit 0`, `= text`, `in 90G..120G`, `~ regex`); it only reads, and runs no file its task writes (that
+  (`exit 0`, `= text`, `in 90G..120G`, `~ regex`; the last three judge the output, exit 2 and up misses); it only reads, and runs no file its task writes (that
   moves the fingerprint: a stop).
 - **The chain's line** before its first task: `Chain: <name> · Tasks 2-4 · Cap: 15`.
 - **Approval.** The plan on `main`, the lane open: `lanex-chain show <plan>`'s summary goes to the owner
@@ -41,6 +41,11 @@ a waiting lane. `OVER <lane>`: a task is past its limit; look, then one message 
 or `<plan> <task>`. Jobs never merge: `lanex merge` after. `jobx queue --needs-owner` beside the board, put
 to the owner. His answer, never inside a job: `jobx approve`, `answer` or `cancel`, with
 `--words "<his words>"`.
+
+A task that stopped on a tools or environment fault before any of its work ran: the coordinator fixes the
+fault (a routine deploy of merged code) and runs the task again, the approval words quoting the reason, and
+tells the owner after (the owner, 2026-12-13: "rule ok"). A task whose work ran and missed a check waits
+for the owner.
 
 ## Never
 

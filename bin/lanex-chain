@@ -889,7 +889,8 @@ run_check() {
       [ "$rc" = "$arg" ] && held=1 || held=0
       ;;
     *)
-      if [ "$rc" != 0 ]; then
+      # judged by the output: exit 1 with output is a held-back match (`grep -c` printing 0), exit 2 and up a real error
+      if [ "$rc" -gt 1 ]; then
         CK_SEEN="exit $rc"
         held=0
       else
@@ -941,7 +942,7 @@ run_check() {
       fi
       ;;
   esac
-  if [ -n "$PC_NAME" ] && [ "$rc" = 0 ] && [ "$PC_TEST" != exit ]; then
+  if [ -n "$PC_NAME" ] && [ "$rc" -le 1 ] && [ "$PC_TEST" != exit ]; then
     trim "$val"
     REC[value.$n.$PC_NAME]=$TRIM
   fi

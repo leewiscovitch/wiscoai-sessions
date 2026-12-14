@@ -407,6 +407,10 @@ forms_wait() {
 form_bg 'Expect: `exit 1` exit 1' 0
 form_bg 'Expect: `true` exit 1' 1 'saw exit 0'
 form_bg 'Expect: `exit 2` = x' 1 'saw exit 2'
+form_bg "Expect: \`printf 0; exit 1\` = 0" 0
+form_bg "Expect: \`grep -c zzz /dev/null\` = 0" 0
+form_bg "Expect: \`grep -c zzz /no/such/file\` = 0" 1 'saw exit 2'
+form_bg "Expect: \`printf 3; exit 1\` = 0" 1 'saw 3'
 form_bg "Expect: \`printf '  ok \\n\\n'\` = ok" 0
 form_bg 'Expect: `printf bad` = ok' 1 'saw bad'
 form_bg 'Expect: `printf 90G` in 90G..120G' 0
