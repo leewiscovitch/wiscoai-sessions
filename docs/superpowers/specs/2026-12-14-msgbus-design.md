@@ -1,7 +1,8 @@
 # A message box between sessions, in a database (design)
 
 2026-12-14, lane `msgbus` (model fable), opened by the coordinator on the owner's yes ("Approve as is"). Design
-only: nothing is built here, no host is changed.
+only: nothing is built here, no host is changed. Approved by the owner on 2026-12-14 (to the coordinator, relayed
+quoted: "Approve as is"). The plan comes next: steps 0 to 4 first.
 
 This repo holds no value of any lab: "the main host" is where the coordinator and most lanes run, "the job
 runner" is the host that runs `jobx`, "the database" is the adopting project's highly available PostgreSQL,
