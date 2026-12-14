@@ -205,6 +205,7 @@ RECAP_OK = "PLAY RECAP ****\nbox-1                      : ok=3    changed=1    u
 def load_jobx():
     import importlib.machinery
     import importlib.util
+    sys.dont_write_bytecode = True                    # no bin/__pycache__ left behind (lanex close refuses it)
     loader = importlib.machinery.SourceFileLoader("jobx_mod", str(TOOL))
     spec = importlib.util.spec_from_loader("jobx_mod", loader)
     mod = importlib.util.module_from_spec(spec)
