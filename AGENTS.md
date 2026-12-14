@@ -32,7 +32,12 @@ read-only; this repo follows its own rules.
   An approval has a size (`jobx approve <chain> --through <n> | --next`, `lanex-chain approve --through <n>`),
   every approve and cancel is a line in the approvals log (`approvals_log`, `jobx history --approvals`), `jobx
   queue` shows a chain as one block with the commands that answer it (`--flat`: a line a job), and a task of
-  `Model: none` is script jobs only (its `Allowed:` lines). `jobx gate` is what an approval page may do and nothing else: one JSON request on its
+  `Model: none` is script jobs only (its `Allowed:` lines). A chain's submit writes its manifest (`chains_dir`, root's;
+  its hash without the commit is the approval id the comments and the log name), refuses what a chain may not run
+  (`forbidden`, a playbook with no `--limit` or one no `Touches: host` names, the tofu wrapper beyond `tofu_verbs`),
+  and `jobx preview` shows the same without submitting; each job's step 0 checks the manifest, its step, the pinned
+  paths and its guests (`guest_check`), exit 7 a stop; a denial, a commit outside `Writes:`, a failed command or a
+  playbook's recap beyond `Touches:` is a stop on the way out. `jobx gate` is what an approval page may do and nothing else: one JSON request on its
   input, one JSON answer (`list`, `show`, `approve`, `cancel` for the addresses in `gate_clients`, only what waits
   for the owner now and only by the id `list` gave; `token`, one-time, for a notification's button)
 - **`web/jobx-page`** is the owner's approval page in front of `jobx gate` (one Python file, standard library and

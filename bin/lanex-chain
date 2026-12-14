@@ -1016,6 +1016,12 @@ cmd_approve() {
       done
       keep+="$n "
     fi
+    # the owner's answer to a stop of this segment stands (an approve right after an answer dropped it, and the
+    # answered task met its Ask: again: found 2026-12-14 on a host's chain)
+    if [ -n "${OLD[answered.$n]:-}" ] && [ "${OLD[print.$n]:-}" = "${SEG_PRINT[$n]}" ]; then
+      REC[answered.$n]=${OLD[answered.$n]}
+      REC[skipstart.$n]=${OLD[skipstart.$n]:-}
+    fi
   done
   REC[plan]=$(rel_plan "${POS[0]}")
   REC[chain]=$CH_NAME

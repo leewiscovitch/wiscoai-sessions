@@ -22,7 +22,7 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 TOOL = HERE.parent / "bin" / "jobx"
 FAKES = ("sbatch", "squeue", "scontrol", "scancel", "sacct", "claude", "lanex", "lanex-chain", "sudo",
-         "ansible-galaxy", "credit-reserve", "credit-settle", "credit-exhausted", "ssh")
+         "ansible-galaxy", "credit-reserve", "credit-settle", "credit-exhausted", "ssh", "ansible-playbook")
 
 STUB = r'''#!{python}
 import json, os, pathlib, sys, time
@@ -154,10 +154,62 @@ notify end
 """
 
 RESULT = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 4, "total_cost_usd": 0.21,
-          "session_id": "will-be-replaced", "result": "done", "permission_denials": [
-              {"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "scontrol release 9"}}]}
+          "session_id": "will-be-replaced", "result": "done", "permission_denials": []}
+DENIED = [{"tool_name": "Bash", "tool_use_id": "t1", "tool_input": {"command": "scontrol release 9"}}]
 
 LANE = "demo-lane"
+
+CPLAN = """# A chain with what it touches
+
+Chain: deploy · Tasks 1-3
+
+### Task 1: made
+
+Model: none · Needs: nothing · Limit: 10m
+Touches: guest box-1 20191 on node-b
+Touches: state scratch
+Allowed: `tofu/run scratch apply-shape docs/chain.md 1`
+Expect: `true` exit 0
+
+```
+Plan: scratch shape
+  create res.box["box-1"]
+```
+
+### Task 2: configured
+
+Model: none · Needs: nothing · Limit: 10m
+Touches: host box-1
+Allowed: `cd ansible && ansible-playbook site.yml --limit box-1`
+Expect: `true` exit 0
+
+### Task 3: a record
+
+Model: sonnet · Needs: nothing · Limit: 10m
+Writes: docs/log/*, docs/records/*
+Expect: `true` exit 0
+
+- [ ] **Step 1:** write it
+"""
+
+CSHOW = """chain deploy of docs/chain.md: 3 segments, fingerprint 5555aaaa5555
+Task 1: made  none  needs nothing  limit 10m
+Task 2: configured  none  needs nothing  limit 10m
+Task 3: a record  sonnet  needs nothing  limit 10m
+"""
+
+RECAP_OK = "PLAY RECAP ****\nbox-1                      : ok=3    changed=1    unreachable=0    failed=0    skipped=0\n"
+
+
+def load_jobx():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("jobx_mod", str(TOOL))
+    spec = importlib.util.spec_from_loader("jobx_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
 
 
 def git(*args, cwd):
@@ -201,6 +253,8 @@ class Jobx(unittest.TestCase):
         self.state = self.tmp / "state"
         self.rulesdir = self.tmp / "rules"          # the role makes it (root's on the machine)
         self.rulesdir.mkdir()
+        self.chainsdir = self.tmp / "chains"        # the manifests (root's on the machine)
+        self.chainsdir.mkdir()
         self.conf = self.tmp / "jobx.json"
         (self.tmp / "cgroup").write_text("0::/user.slice/user-1000.slice/session-1.scope\n")   # not in a job
         self.conf.write_text(json.dumps({
@@ -214,6 +268,7 @@ class Jobx(unittest.TestCase):
             "sudo": ["sudo", "-n"], "slurm_user": "slurm", "retry_minutes": 10,
             "seconds_per_minute": 60, "day_cap_usd": 40, "hooks_dir": str(self.tmp / "hooks"),
             "cgroup_file": str(self.tmp / "cgroup"), "approvals_log": str(self.tmp / "approvals.log"),
+            "chains_dir": str(self.chainsdir),
             # on the machine root's; here the user's own (the fake sudo runs install as the user)
             "rules_owner": pwd.getpwuid(os.getuid()).pw_name, "rules_group": grp.getgrgid(os.getgid()).gr_name}))
 
@@ -602,7 +657,7 @@ class Jobx(unittest.TestCase):
 
     def test_run_result_and_ledger(self):
         key = self.submit_and_key("1")
-        self.claude_ok()
+        self.claude_ok(permission_denials=DENIED)        # outside a chain with a manifest a denial is recorded only
         r = self.jobx("run", key, job=1001)
         self.assertEqual(r.returncode, 0, r.stderr)
         res = json.loads((self.state / "1001/result.json").read_text())
@@ -1134,6 +1189,10 @@ class Jobx(unittest.TestCase):
         self.clear_rec()
         self.held_in_squeue(*held)
 
+    def aid(self, job=1001):
+        """The approval id (12) of a chain's job: since approvals Task 5 the comment and the log name it."""
+        return json.loads((self.rulesdir / f"{self.key_of(job)}.job.json").read_text())["approval"][:12]
+
     def hook(self):
         d = self.tmp / "hooks"
         d.mkdir(exist_ok=True)
@@ -1233,7 +1292,7 @@ class Jobx(unittest.TestCase):
         self.assertEqual(self.lc_approves()[0][-4:], ["--lane", LANE, "--through", "2"])
         self.assertEqual(len(self.comments()), 2)
         for cm in self.comments():
-            self.assertIn("the first two [demo 1-2 of 3, 0123456789ab, shell]", " ".join(cm))
+            self.assertIn(f"the first two [demo 1-2 of 3, {self.aid()}, shell]", " ".join(cm))
         self.assertIn("Task 3 waits", r.stdout)
         self.assertIn(f"jobx approve demo --lane {LANE}", r.stdout)
 
@@ -1244,7 +1303,7 @@ class Jobx(unittest.TestCase):
         self.assertEqual(self.lc_approves(), [["approve", "docs/plan.md", "demo", "--words", "yes", "--lane", LANE]])
         self.assertEqual(len(self.releases()), 4)
         for cm in self.comments():
-            self.assertIn("[demo 1-3 of 3, 0123456789ab, shell]", " ".join(cm))
+            self.assertIn(f"[demo 1-3 of 3, {self.aid()}, shell]", " ".join(cm))
 
     def test_approve_next(self):
         self.chain_held(1001, 1002, 1003, 1004)
@@ -1314,7 +1373,7 @@ class Jobx(unittest.TestCase):
         self.assertEqual(len(lines), 1, lines)
         e = lines[0]
         self.assertEqual((e["action"], e["via"], e["lane"], e["chain"], e["print"], e["tasks"], e["jobs"], e["words"]),
-                         ("approve", "session:coord", LANE, "demo", "0123456789ab", ["1", "2"], [1001, 1002],
+                         ("approve", "session:coord", LANE, "demo", self.aid(), ["1", "2"], [1001, 1002],
                           "the first two"))
         self.assertIsNone(e["from"])
         datetime.datetime.fromisoformat(e["at"])
@@ -1360,7 +1419,7 @@ class Jobx(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = r.stdout.splitlines()
         self.assertEqual(len(lines), 1, r.stdout)
-        for part in ("approve", f"{LANE}:demo", "Tasks 1-2", "0123456789ab", "the first two"):
+        for part in ("approve", f"{LANE}:demo", "Tasks 1-2", self.aid(), "the first two"):
             self.assertIn(part, lines[0])
         self.assertEqual(self.calls("sacct"), [])
 
@@ -3001,6 +3060,302 @@ class Jobx(unittest.TestCase):
         ch = self.the_chain()
         self.assertEqual(sorted(j["job"] for t in ch["tasks"] for j in t["jobs"]), [1005, 1006, 1007, 1008])
         self.assertEqual(ch["state"], "approved")
+
+    # == approvals Task 5: the manifest, Touches:, Writes:, preview, step 0, the stops =========================
+    def cseed(self, plan=CPLAN):
+        """The chain's plan and the files its lines name, on main; the settings a project gives."""
+        seed = self.tmp / "seed"
+        for path, text in (("docs/chain.md", plan), ("tofu/run", "#!/bin/sh\necho tofu \"$@\"\n"),
+                           ("tofu/scratch/main.tf", "# res\n"), ("ansible/site.yml", "- hosts: all\n"),
+                           ("ansible/roles/r/tasks/main.yml", "- debug: msg=one\n")):
+            (seed / path).parent.mkdir(parents=True, exist_ok=True)
+            (seed / path).write_text(text)
+        (seed / "tofu/run").chmod(0o755)
+        git("add", "-A", cwd=seed)
+        git("commit", "-qm", "the chain", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        gc = self.tmp / "guest-is"
+        gc.write_text(f"#!/bin/sh\necho \"$@\" >> {self.tmp}/guest-is.calls\nexit ${{GUEST_RC:-0}}\n")
+        gc.chmod(0o755)
+        self.set_conf(tofu_wrapper="tofu/run", tofu_held=["admin"], pinned_always=["ansible/roles"],
+                      guest_check=[str(gc)], forbidden=[{"pattern": r"\bzpool\b", "why": "the pool"}])
+
+    def cchain(self, approved=True, plan=CPLAN, seeded=False):
+        if not seeded:
+            self.cseed(plan)
+        self.rules["lanex-chain"] = []
+        self.rule("lanex-chain", "show", CSHOW)
+        self.rule("lanex-chain", "status", f"chain deploy (docs/chain.md): {'approved' if approved else 'stopped'}\n"
+                                           "Task 1: open\nTask 2: open\nTask 3: open\n")
+        return self.jobx("submit", "--chain", "docs/chain.md")
+
+    def spec(self, job):
+        return json.loads((self.rulesdir / f"{self.key_of(job)}.job.json").read_text())
+
+    def manifest(self):
+        return json.loads((self.chainsdir / f"{LANE}.deploy.json").read_text())
+
+    def wt(self):
+        return self.repos / f"repo-{LANE}"
+
+    def wt_commit(self, path, text):
+        """A commit in the lane's worktree (the place a run starts from when there is no origin/<lane>)."""
+        wt = self.wt()
+        (wt / path).parent.mkdir(parents=True, exist_ok=True)
+        (wt / path).write_text(text)
+        git("add", "-A", cwd=wt)
+        git("-c", "user.email=t@example.org", "-c", "user.name=t", "commit", "-qm", "edit", cwd=wt)
+
+    def test_manifest_written_with_its_id(self):
+        r = self.cchain()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.submitted(), [1001, 1002, 1003])
+        m = self.manifest()
+        jobx = load_jobx()
+        aid = jobx.approval_id(m)
+        self.assertIn(f"approval id {aid[:12]}", r.stdout)
+        self.assertEqual([self.spec(j)["approval"] for j in (1001, 1002, 1003)], [aid] * 3)
+        self.assertEqual([self.spec(j)["step"] for j in (1001, 1002, 1003)], [0, 1, 2])
+        self.assertEqual((m["name"], m["plan"], m["lane"], m["print"], m["tasks"]),
+                         ("deploy", "docs/chain.md", LANE, "5555aaaa5555", ["1", "2", "3"]))
+        self.assertEqual(sorted(m["pinned"]), ["ansible/roles", "ansible/site.yml", "tofu/run", "tofu/scratch"])
+        s1, s2, s3 = m["steps"]
+        self.assertEqual((s1["kind"], s1["command"]), ("script", "tofu/run scratch apply-shape docs/chain.md 1"))
+        self.assertEqual(s1["touches"][0], {"kind": "guest", "name": "box-1", "id": "20191", "node": "node-b"})
+        self.assertEqual(s1["plan"], [{"line": "scratch shape", "shape": ['create res.box["box-1"]']}])
+        self.assertEqual(s2["touches"], [{"kind": "host", "name": "box-1", "id": None, "node": None}])
+        self.assertEqual((s3["kind"], s3["model"], s3["writes"]), ("claude", "sonnet", ["docs/log/*", "docs/records/*"]))
+        self.assertEqual(s1["writes"], ["docs/log/*"])                  # the default
+
+    def test_manifest_id_stable_across_key_order_and_a_ticked_box(self):
+        self.cchain()
+        first = self.spec(1001)["approval"]
+        m = self.manifest()
+        jobx = load_jobx()
+        self.assertEqual(jobx.approval_id(dict(reversed(list(m.items())))), first)
+        self.push_plan(CPLAN.replace("- [ ] **Step 1:**", "- [x] **Step 1:**"), "docs/chain.md")
+        r = self.cchain(seeded=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.spec(1004)["approval"], first)
+
+    def test_manifest_id_moved_by_a_pinned_files_change(self):
+        self.cchain()
+        first = self.spec(1001)["approval"]
+        self.push_plan("- debug: msg=two\n", "ansible/roles/r/tasks/main.yml")
+        r = self.cchain(seeded=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotEqual(self.spec(1004)["approval"], first)
+
+    def refused_chain(self, old, new, words):
+        r = self.cchain(plan=CPLAN.replace(old, new))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(words, r.stderr)
+        self.assertEqual(self.submitted(), [])
+        self.assertEqual(list(self.chainsdir.iterdir()), [])
+
+    def test_submit_refuses_a_playbook_with_no_limit(self):
+        self.refused_chain(" --limit box-1`", "`", "no --limit")
+
+    def test_submit_refuses_a_limit_no_touches_names(self):
+        self.refused_chain("--limit box-1", "--limit box-1,docker", "limits to docker")
+
+    def test_submit_refuses_a_group_limit_by_pattern(self):
+        self.refused_chain("--limit box-1", "--limit 'all:!box-2'", "limits to all")
+
+    def test_submit_refuses_another_tofu_verb(self):
+        self.refused_chain("scratch apply-shape docs/chain.md 1", "scratch apply", "not 'apply'")
+
+    def test_submit_refuses_a_held_tofu_folder(self):
+        self.refused_chain("scratch apply-shape", "admin apply-shape", "keeps its own hold")
+
+    def test_submit_refuses_a_forbidden_command(self):
+        self.refused_chain("Allowed: `cd ansible", "Allowed: `zpool status`\nAllowed: `cd ansible", "the pool")
+
+    def test_submit_refuses_a_guest_without_its_id(self):
+        r = self.cchain(plan=CPLAN.replace("guest box-1 20191 on node-b", "guest box-1"))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.submitted(), [])
+
+    def test_preview_clean(self):
+        self.cseed()
+        self.rules["lanex-chain"] = []
+        self.rule("lanex-chain", "show", CSHOW)
+        self.rule("lanex-chain", "status", "chain other (docs/x.md): done\n")
+        r = self.jobx("preview", "docs/chain.md", "deploy")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.submitted(), [])
+        self.assertEqual(list(self.chainsdir.iterdir()), [])
+        self.assertIn("chain deploy of docs/chain.md", r.stdout)     # lanex-chain's block
+        self.assertRegex(r.stdout, r"approval id [0-9a-f]{12}")
+        self.assertIn("step 2: Task 2, script `cd ansible && ansible-playbook site.yml --limit box-1`; touches host "
+                      "box-1", r.stdout)
+        self.assertIn("held: every job", r.stdout)
+        # the id preview shows is the one submit gives
+        aid = r.stdout.split("approval id ")[1][:12]
+        self.cchain(approved=False, seeded=True)
+        self.assertEqual(self.spec(1001)["approval"][:12], aid)
+
+    def test_preview_lists_every_refusal(self):
+        self.cseed(CPLAN.replace(" --limit box-1`", "`").replace("apply-shape docs/chain.md 1", "plan"))
+        self.rules["lanex-chain"] = []
+        self.rule("lanex-chain", "show", CSHOW)
+        r = self.jobx("preview", "docs/chain.md", "deploy")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("refused: Task 1:", r.stdout)
+        self.assertIn("refused: Task 2:", r.stdout)
+        self.assertEqual(self.submitted(), [])
+
+    def run_job(self, job, **env):
+        self.clear_rec()
+        return self.jobx("run", self.key_of(job), job=job, env_extra=env)
+
+    def begun(self):
+        return [c for c in self.calls("lanex-chain") if c[:1] == ["begin"]]
+
+    def test_step0_clean_goes_on_to_the_gate(self):
+        self.cchain()
+        r = self.run_job(1001)
+        self.assertIn("step 0: the approved chain", r.stdout)
+        self.assertTrue(self.begun())
+        self.assertEqual((self.tmp / "guest-is.calls").read_text().split(), ["box-1", "20191", "node-b"])
+
+    def assert_step0_stop(self, r, words):
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertIn("the chain changed since it was approved", r.stdout + r.stderr)
+        self.assertIn(words, r.stdout + r.stderr)
+        self.assertEqual(self.begun(), [])
+        self.assertFalse(any(c[:1] == ["claim"] for c in self.calls("lanex")))
+        self.assertTrue(any(c[:3] == ["state", LANE, "waiting"] for c in self.calls("lanex")))
+
+    def test_step0_stops_when_the_plans_step_changed(self):
+        self.cchain()
+        self.wt_commit("docs/chain.md", CPLAN.replace("apply-shape docs/chain.md 1", "apply-shape docs/chain.md 1 -x"))
+        self.assert_step0_stop(self.run_job(1001), "differs from the approved one in: command")
+
+    def test_step0_stops_when_a_limit_was_widened(self):
+        self.cchain()
+        self.wt_commit("docs/chain.md", CPLAN.replace("--limit box-1", "--limit box-1,box-2"))
+        self.assert_step0_stop(self.run_job(1002), "command")
+
+    def test_step0_stops_when_a_pinned_file_changed(self):
+        self.cchain()
+        self.wt_commit("ansible/roles/r/tasks/main.yml", "- debug: msg=changed\n")
+        self.assert_step0_stop(self.run_job(1001), "ansible/roles/r/tasks/main.yml")
+
+    def test_step0_stops_when_the_guest_is_another(self):
+        self.cchain()
+        self.assert_step0_stop(self.run_job(1001, GUEST_RC="1"), "the guest box-1 20191 is not the one named")
+
+    def test_step0_stops_when_the_chain_was_submitted_again_otherwise(self):
+        self.cchain()
+        self.push_plan("- debug: msg=two\n", "ansible/roles/r/tasks/main.yml")
+        self.cchain(seeded=True)                         # the manifest now holds the second submission's id
+        self.assert_step0_stop(self.run_job(1001), "submitted again")
+
+    def test_step0_on_an_answered_job(self):
+        # approvals Task 4's finding 1: an answered job reran under a changed chain; its step 0 runs again
+        self.cchain()
+        self.ended(1001)
+        self.clear_rec()
+        r = self.jobx("answer", "1001", "--words", "again")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        new = self.submitted()[-1]
+        self.wt_commit("docs/chain.md", CPLAN.replace("apply-shape docs/chain.md 1", "apply-shape docs/chain.md 9"))
+        self.assert_step0_stop(self.run_job(new), "command")
+
+    def test_old_jobs_without_a_manifest_run_as_before(self):
+        self.chain_ok()
+        self.jobx("submit", "--chain", "docs/plan.md")
+        spec = self.spec(1001)
+        self.assertIn("approval", spec)                    # every chain now has one
+        spec.pop("approval")
+        (self.rulesdir / f"{self.key_of(1001)}.job.json").write_text(json.dumps(spec))
+        self.claude_ok()
+        r = self.run_job(1001)
+        self.assertNotIn("step 0", r.stdout)
+
+    def test_gate_out_a_denial_is_a_stop(self):
+        self.cchain()
+        self.claude_ok(permission_denials=[{"tool_name": "Bash", "tool_input": {"command": "rm -rf /x"}}])
+        self.rule("lanex-chain", "", "")
+        r = self.run_job(1003)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        stops = [c for c in self.calls("lanex-chain") if c[:1] == ["stop"]]
+        self.assertTrue(stops and "`rm -rf /x`" in stops[0][1], stops)
+        self.assertFalse(any(c[:1] == ["end"] for c in self.calls("lanex-chain")))
+
+    def claude_commits(self, path):
+        sh = (f"mkdir -p $(dirname {path}) && echo x > {path} && git add -A && "
+              "git -c user.email=t@example.org -c user.name=t commit -qm work")
+        self.rules["claude"] = [{"match": "", "out": json.dumps({**RESULT, "permission_denials": []}), "rc": 0,
+                                 "sh": sh}]
+        self.write_rules()
+
+    def test_gate_out_a_commit_outside_writes_is_a_stop_not_pushed(self):
+        self.cchain()
+        self.claude_commits("ansible/host_vars/x.yml")
+        r = self.run_job(1003)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        stops = [c for c in self.calls("lanex-chain") if c[:1] == ["stop"]]
+        self.assertTrue(stops and "ansible/host_vars/x.yml" in stops[0][1], stops)
+        ls = subprocess.run(["git", "ls-remote", str(self.tmp / "origin.git")], capture_output=True, text=True)
+        self.assertNotIn(f"refs/heads/{LANE}", ls.stdout)
+
+    def test_gate_out_a_commit_inside_writes_passes(self):
+        self.cchain()
+        self.claude_commits("docs/records/one.md")
+        r = self.run_job(1003)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(any(c[:1] == ["end"] for c in self.calls("lanex-chain")))
+
+    def test_recap_of_the_touched_host_passes(self):
+        self.cchain()
+        self.rule("ansible-playbook", "", RECAP_OK)
+        r = self.run_job(1002)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("box-1", r.stdout)                  # the output passes through
+        self.assertTrue(any(c[:1] == ["end"] for c in self.calls("lanex-chain")))
+
+    def recap_stops(self, out, rc, words):
+        self.cchain()
+        self.rule("ansible-playbook", "", out, rc)
+        r = self.run_job(1002)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        stops = [c for c in self.calls("lanex-chain") if c[:1] == ["stop"]]
+        self.assertTrue(stops and words in stops[0][1], stops)
+        self.assertFalse(any(c[:1] == ["end"] for c in self.calls("lanex-chain")))
+
+    def test_recap_naming_another_host_is_a_stop(self):
+        self.recap_stops(RECAP_OK + RECAP_OK.split("\n")[1].replace("box-1", "docker") + "\n", 0, "docker")
+
+    def test_recap_failed_is_a_stop(self):
+        self.recap_stops(RECAP_OK.replace("failed=0", "failed=1"), 0, "failed=1")
+
+    def test_no_recap_is_a_stop(self):
+        self.recap_stops("nothing\n", 0, "no PLAY RECAP")
+
+    def test_a_script_that_fails_is_a_stop_not_an_end(self):
+        self.recap_stops(RECAP_OK.replace("unreachable=0", "unreachable=1"), 4, "exited 4")
+
+    def test_approve_refuses_when_main_changed_a_pinned_file(self):
+        self.cchain(approved=False)
+        self.push_plan("- debug: msg=two\n", "ansible/roles/r/tasks/main.yml")
+        self.clear_rec()
+        self.held_in_squeue(1001, 1002, 1003)
+        r = self.jobx("approve", "deploy", "--words", "yes")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("pinned", r.stderr)
+        self.assertEqual(self.releases(), [])
+
+    def test_approve_logs_the_approval_id(self):
+        self.cchain(approved=False)
+        aid = self.spec(1001)["approval"]
+        self.clear_rec()
+        self.held_in_squeue(1001, 1002, 1003)
+        r = self.jobx("approve", "deploy", "--words", "yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log_lines()[-1]["print"], aid[:12])
+        self.assertTrue(all(aid[:12] in " ".join(c) for c in self.comments()))
 
 
 if __name__ == "__main__":

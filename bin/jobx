@@ -10,6 +10,8 @@ verdicts), `lanex` stays the truth for claims.
                                  joined by afterok
   jobx submit --script <file> [args ...] [--lane ..] [--repo ..] [--after <job>]  a script of the repo, as it is
                                  on main; held, unless the owner's standing yes names it (file, sha256, args)
+  jobx preview <plan> [<chain>] [--lane ..] [--repo ..]   what submit --chain would make, submitting nothing:
+                                 the steps, the approval id, what is pinned and held, every refusal (exit 1)
   jobx queue [--needs-owner] [--flat]   the queue in plain words: each chain a block (its tasks, their jobs,
                                  what holds it, the commands that answer it), then the other jobs a line each;
                                  --needs-owner (or --needs-lee): only what waits for the owner; --flat: a line
@@ -136,6 +138,28 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   is set: the hook runs as the admin user itself), kept root's in `tokens_dir` as its hash (bound to the action, the chain or job, the id, the
   size, `token_minutes`); `approve|cancel {token, from}` takes it (moved to `used/`, so a second use finds
   nothing). Not there: `answer`, `submit`, `standing`, any job that is not held, any text passed to a shell.
+- The manifest (the approvals design's parts 1, 3 and 7; its plan's Task 5): `submit --chain` writes
+  <chains_dir>/<lane>.<chain>.json, root's: the chain's name, plan, lane, repo, lanex-chain's fingerprint, the
+  commit of origin/main, the pinned paths with their object ids (every path an Allowed: or Run: line names after
+  its `cd`, the tofu wrapper's folder, the settings' `pinned_always`; never the plan, whose ticks the fingerprint
+  ignores) and each job's step (task, kind, model, command, Run: lines, `Touches:`, `Plan:` with its shape lines
+  sorted, the checks, `Writes:` (default docs/log/*), Needs:, standing). The approval id is its SHA-256 without
+  the commit (sorted keys, no spaces; 12 characters shown): a ticked box or a log entry does not move it, a pinned
+  file does. Each job's rules carry the id and its step; the comment and the approvals log name the id; `approve`
+  refuses a manifest replaced since, or a pinned file main changed since. At submit, refused (exit 1, every one
+  named; `preview` lists them all and submits nothing): a command of the settings' `forbidden` ({pattern, why});
+  an ansible-playbook with no --limit, or a --limit part no `Touches: host` names (a negation narrows and
+  passes); the tofu wrapper (`tofu_wrapper`) with a verb not in `tofu_verbs` or a folder of `tofu_held`. A
+  `Touches:` line of another kind, or a guest without its id: exit 2. Why: the owner approves what was shown.
+- Step 0 of `run` (before the claims and the gate) for a job with an approval id: the manifest still has that id,
+  the job's step worked out again from the plan in the worktree is the manifest's, `git diff <commit> -- <pinned>`
+  is empty, and each `Touches: guest` passes the settings' `guest_check` (a project's command: <name> <id>
+  <node>, exit 0 it is that guest or it does not exist). Any failure: exit 7, "the chain changed since it was
+  approved: <what>", the lane waiting, the hooks' stop; nothing claimed, nothing begun. An answered job is a job
+  anew: it passes step 0 again. The gate out, for such a job: a claude job's permission denials are a stop (the
+  commands quoted); its commits outside `Writes:` (and the plan, for its boxes) are a stop, not pushed; a
+  script's exit not 0 is a stop (not the gate's end); a playbook's recap must name only `Touches: host` hosts,
+  each `unreachable=0 failed=0`, else a stop. A job submitted before the manifest (no id) runs as before.
 - Hooks: each executable file in `hooks_dir` gets one line on its input when a job is held (`held <job> ...`),
   when a run ends as anything but a pass (`stop <job> ...`), when a chain is done (`chain-end <job> ...`) and when
   a standing-yes script passed (`done <job> ...`).
@@ -150,12 +174,14 @@ limit's length), day_cap_usd (none: no cap), hooks_dir, cgroup_file (/proc/self/
 standing_scripts (the owner's standing yes: a list of {file, sha256, args, words}; none: every script is held),
 approvals_log (/var/log/jobx/approvals.log), gate_clients (the addresses the gate serves; none: it serves nobody),
 gate_rate ({seconds: 5, per_day: 30}), gate_user (jobgate: the page's user, who may not make tokens), tokens_dir
-(/etc/jobx/tokens, root's, with used/), token_minutes (30), credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
+(/etc/jobx/tokens, root's, with used/), token_minutes (30), chains_dir (/etc/jobx/chains, the manifests, root's), forbidden (a list of {pattern, why}),
+guest_check (a command, a list of words; none: no guest is checked), pinned_always (paths), tofu_wrapper (none:
+no tofu line is checked), tofu_verbs (apply-shape, apply-file), tofu_held (folders), credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
 models; try_all; timeout_seconds, 15; refusal_words; key_refusal_words. None: no job is on the credit). The state
 folder also holds pause, cap-asked and credit-unsettled.
 
 Exit codes: 0 done; 1 refused (inside or outside a job, a plan not on main, a dirty worktree, a script changed, a
-deny-list Run: line, a miss); 2 usage, an unknown task, a task without Model: or Limit:; 3 its own state failed;
+deny-list Run: line, a miss, a chain's command); 7 (run) the chain changed since it was approved; 2 usage, an unknown task, a task without Model: or Limit:; 3 its own state failed;
 75 put back (a claim was held, the owner's pause, a usage limit); `run` otherwise exits with the gate's code. Standard library only; every outside
 command runs under a time limit."""
 import datetime
@@ -227,6 +253,13 @@ def conf():
     c.setdefault("gate_user", "jobgate")
     c.setdefault("tokens_dir", "/etc/jobx/tokens")
     c.setdefault("token_minutes", 30)
+    c.setdefault("chains_dir", "/etc/jobx/chains")
+    c.setdefault("forbidden", [])
+    c.setdefault("guest_check", None)
+    c.setdefault("pinned_always", [])
+    c.setdefault("tofu_wrapper", None)
+    c.setdefault("tofu_verbs", ["apply-shape", "apply-file"])
+    c.setdefault("tofu_held", [])
     return c
 
 
@@ -400,7 +433,8 @@ def tasks_of(text):
                 out[cur]["lines"].append(line)
     for t in out.values():
         t["text"] = "\n".join(t["text"]).rstrip() + "\n"
-        fields = {"Run": [], "Allowed": [], "Ask": [], "checks": []}
+        fields = {"Run": [], "Allowed": [], "Ask": [], "checks": [], "Touches": [], "Writes": None,
+                  "Plan": plan_lines(t["text"])}
         for line in t["lines"]:
             for part in line.split(" · "):
                 key, sep, value = part.partition(":")
@@ -409,14 +443,59 @@ def tasks_of(text):
                     continue
                 if key in ("Model", "Limit", "Needs", "Credit"):
                     fields[key] = value
-                elif key in ("Run", "Allowed", "Ask"):
+                elif key in ("Run", "Allowed", "Ask", "Touches"):
                     fields[key].append(value)
+                elif key == "Writes":
+                    fields["Writes"] = (fields["Writes"] or []) + [x.strip().strip("`") for x in value.split(",")
+                                                                   if x.strip()]
                 elif key in ("Start", "Expect", "Not before") or key.startswith("Judge") or key.startswith(
                         "Expect "):
                     fields["checks"].append(line.strip())
                     break
         t.update(fields)
         del t["lines"]
+    return out
+
+
+SHAPE = re.compile(r"^\s+(create|update|replace|delete)\s+\S")
+
+
+def plan_lines(text):
+    """A task's `Plan:` lines (fenced or not) and, under a `Plan: <folder> shape`, its indented resource lines:
+    [{"line": "<folder> shape", "shape": [sorted lines]} | {"line": "<folder> file <sha256>"}]."""
+    out, under = [], False
+    for line in text.splitlines():
+        if line.strip().startswith("Plan:"):
+            out.append({"line": " ".join(line.strip()[5:].split()), "shape": []})
+            under = True
+        elif under and SHAPE.match(line):
+            out[-1]["shape"].append(" ".join(line.split()))
+        elif line.strip() and not line.strip().startswith("```"):
+            under = False                        # the shape ends at the first other line
+    for x in out:
+        x["shape"].sort()
+    return out
+
+
+def touches_of(t):
+    """`Touches: <kind> <name> [<id>] [on <node>]` -> [{kind, name, id, node}]; another kind: exit 2."""
+    out = []
+    for v in t.get("Touches") or []:
+        w = v.split()
+        if len(w) < 2 or w[0] not in ("guest", "host", "file", "state"):
+            raise Refused(2, f"Touches: {v}: a kind (guest, host, file, state) and a name")
+        e = {"kind": w[0], "name": w[1], "id": None, "node": None}
+        rest = w[2:]
+        if rest and rest[0] != "on":
+            e["id"] = rest.pop(0)
+        if rest[:1] == ["on"] and len(rest) == 2:
+            e["node"] = rest[1]
+            rest = []
+        if rest:
+            raise Refused(2, f"Touches: {v}: read as <kind> <name> [<id>] [on <node>]")
+        if e["kind"] == "guest" and not (e["id"] and e["id"].isdigit()):
+            raise Refused(2, f"Touches: {v}: a guest is named with its id (a VMID with its name, never 'a VM')")
+        out.append(e)
     return out
 
 
@@ -660,6 +739,9 @@ class Submitter:
         self.c, self.lane, self.repo, self.clone, self.plan = c, lane, repo, clone, plan
         self.credit_flag = credit_flag                # "credit", "plan" or None: submit's --credit / --plan
         self.fingerprint = fingerprint
+        self.approval = None                          # a chain's approval id and manifest file (set by submit)
+        self.manifest = None
+        self.step = 0
         self.submission = uuid.uuid4().hex[:12]       # one submit's jobs (a chain run again is another), kept by answers
         self.state = pathlib.Path(c["state_dir"])
         self.rules = pathlib.Path(c["rules_dir"])
@@ -669,6 +751,9 @@ class Submitter:
         key = new_key(self.lane)
         spec = {**spec, "key": key, "lane": self.lane, "repo": self.repo, "hold": hold if held else "",
                 "print": self.fingerprint}
+        if self.approval:
+            spec.update(approval=self.approval, manifest=self.manifest, step=self.step)
+            self.step += 1
         put_root(self.c, f"{key}.json", settings)
         put_credit_rules(self.c, key, spec, settings)
         put_root(self.c, f"{key}.job.json", spec)
@@ -694,6 +779,7 @@ class Submitter:
                                   "lane": self.lane, "name": name, "asks": asks if held else "", "held": held,
                                   "hold": hold if held else "", "plan": self.plan, "chain": spec.get("chain"),
                                   "task": spec.get("task"), "print": self.fingerprint,
+                                  "approval": self.approval,
                                   "standing": spec.get("standing"),
                                   "submitted": utcnow().isoformat(timespec="seconds"),
                                   "submission": self.submission})
@@ -730,7 +816,8 @@ class Submitter:
         needs = [x for x in needs if "licence" not in x]
         allowed = [unquote(x) for x in t["Allowed"]]
         base = {"plan": self.plan, "task": n, "title": t["title"], "text": t["text"], "checks": t["checks"],
-                "limit": t["Limit"], "chain": chain, "needs": needs}
+                "limit": t["Limit"], "chain": chain, "needs": needs, "touches": touches_of(t),
+                "writes": t["Writes"] if t.get("Writes") is not None else ["docs/log/*"]}
         total = mins + self.c["margin_minutes"]
         ask = "; ".join(t["Ask"])
         # held, and why: a chain not approved (its approval releases it); an Ask: outside a chain (inside an approved
@@ -776,7 +863,8 @@ def _script_task(self, n, t, mins, after=None, chain=None, approved=False):
     allowed = [unquote(x) for x in t["Allowed"]]
     needs = [x for x in needs_of(t.get("Needs")) if "licence" not in x]
     base = {"plan": self.plan, "task": n, "title": t["title"], "text": t["text"], "checks": t["checks"],
-            "limit": t["Limit"], "chain": chain, "needs": needs}
+            "limit": t["Limit"], "chain": chain, "needs": needs, "touches": touches_of(t),
+                "writes": t["Writes"] if t.get("Writes") is not None else ["docs/log/*"]}
     total = mins + self.c["margin_minutes"]
     jid = after
     for i, cmd in enumerate(allowed):
@@ -863,9 +951,17 @@ def cmd_submit(c, args):
         missing = [n for n in order if n not in tasks]
         if missing:
             raise Refused(2, f"Task {', '.join(missing)} not in {plan} on main")
-        for n in order:                       # every task checked before any job is submitted
-            Submitter(c, lane, repo, clone, plan).check(n, tasks[n])
+        # every task checked before any job is submitted, and every command (the design's parts 1 and 7)
+        refused = chain_refusals(c, order, tasks, Submitter(c, lane, repo, clone, plan).check)
+        if refused:
+            for _, text in refused[1:]:
+                say(text)
+            raise Refused(refused[0][0], refused[0][1] + "; nothing submitted")
         s = Submitter(c, lane, repo, clone, plan, fp.group(1) if fp else None, flag)
+        m = make_manifest(c, clone, name, plan, lane, repo, s.fingerprint, order, tasks)
+        put_root(c, manifest_file(c, lane, name).name, m, folder=c["chains_dir"])
+        s.approval, s.manifest = approval_id(m), manifest_file(c, lane, name).name
+        print(f"chain {name}: approval id {s.approval[:12]} (the manifest {manifest_file(c, lane, name)})")
         last = None
         upto = order.index(cur["through"]) if approved and cur.get("through") in order else len(order) - 1
         for i, n in enumerate(order):
@@ -888,6 +984,75 @@ def cmd_submit(c, args):
     else:
         Submitter(c, lane, repo, clone, plan, credit_flag=flag).task_jobs(pos[1], tasks[pos[1]], after)
     return 0
+
+
+def cmd_preview(c, args):
+    """The chain as `submit --chain` would make it, without submitting: lanex-chain's block, the approval id, the
+    pinned paths, each step, what would be held, and every refusal submit would make (exit 1 with one or more)."""
+    opts, pos, rest = {}, [], list(args)
+    while rest:
+        a = rest.pop(0)
+        if a in ("--lane", "--repo"):
+            if not rest:
+                raise Refused(2, f"{a} needs a value")
+            opts[a[2:]] = rest.pop(0)
+        else:
+            pos.append(a)
+    if not 1 <= len(pos) <= 2:
+        raise Refused(2, "usage: jobx preview <plan> [<chain>] [--lane <lane>]")
+    lane = lane_of(opts)
+    repo, clone = clone_of(c, opts)
+    fetch(clone)
+    plan = repo_path(pos[0])
+    text = on_main(clone, plan)
+    wt = worktree(c, repo, lane, clone)
+    refused = []
+    try:
+        same_plan(wt, plan, text, lane)
+    except Refused as e:
+        refused.append(str(e))
+    show = run(["lanex-chain", "show", plan, *pos[1:2]], cwd=wt, show=True)
+    if show.returncode != 0:
+        say(f"lanex-chain show failed ({show.returncode}): {show.stderr.strip()}")
+        return 1
+    print(show.stdout.rstrip())
+    m_ = re.match(r"^chain (\S+) of ", show.stdout)
+    name = m_.group(1) if m_ else (pos[1] if len(pos) > 1 else "")
+    fp = re.search(r"fingerprint (\S+)", show.stdout.splitlines()[0] if show.stdout else "")
+    order = re.findall(r"^Task (\d+): ", show.stdout, re.M)
+    tasks = tasks_of(text)
+    missing = [n for n in order if n not in tasks]
+    if missing:
+        refused.append(f"Task {', '.join(missing)} not in {plan} on main")
+        order = [n for n in order if n in tasks]
+    refused += [x for _, x in chain_refusals(c, order, tasks, Submitter(c, lane, repo, clone, plan).check)]
+    if not any(x.startswith("Task ") and ("Touches:" in x) for x in refused):
+        try:
+            m = make_manifest(c, clone, name, plan, lane, repo, fp.group(1) if fp else None, order, tasks)
+        except Refused as e:
+            m = None
+            refused.append(str(e))
+    else:
+        m = None
+    if m:
+        print(f"\napproval id {approval_id(m)[:12]} (main at {m['commit'][:12]})")
+        print("pinned: " + (", ".join(sorted(m["pinned"])) or "nothing"))
+        for i, st in enumerate(m["steps"], 1):
+            what = f"claude {st['model']}" if st["kind"] == "claude" else f"script `{st['command']}`"
+            extra = [" ".join(x for x in (e["kind"], e["name"], e["id"], "on " + e["node"] if e["node"] else "")
+                              if x) for e in st["touches"]]
+            print(f"  step {i}: Task {st['task']}, {what}" + (f"; touches {', '.join(extra)}" if extra else "") +
+                  (f"; writes {', '.join(st['writes'])}" if st["kind"] == "claude" else ""))
+        cur = chain_state(lane, wt)
+        if cur is not None and cur["name"] == name and cur["approved"]:
+            print(f"held: none (the lane's chain {name} is approved" +
+                  (f" through Task {cur['through']}" if cur.get("through") else "") + ")")
+        else:
+            print("held: every job, until the owner approves (all, --through <n>, --next)")
+        print("standing rules: none cover a step")
+    for x in refused:
+        print("refused: " + x)
+    return 1 if refused else 0
 
 
 def all_on_main_in(wt, ref):
@@ -1009,7 +1174,195 @@ def _check(self, n, t):
 Submitter.check = _check
 
 
+# -- the manifest (the approvals design's parts 1 and 7) ------------------------------------------------------
+PUNCT = ("&&", "||", ";", "|", "&", ";;", "|&", "(", ")")
+
+
+def segments(cmd):
+    """A command line as its simple commands' words (split at && || ; | and brackets); None when it cannot be read."""
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    out, cur = [], []
+    try:
+        for w in lex:
+            if w in PUNCT:
+                out.append(cur)
+                cur = []
+            else:
+                cur.append(w)
+    except ValueError:
+        return None
+    out.append(cur)
+    return [x for x in out if x]
+
+
+def limit_of(words):
+    """An ansible-playbook's --limit / -l value in a command's words, or None."""
+    for i, w in enumerate(words):
+        if w in ("-l", "--limit") and i + 1 < len(words):
+            return words[i + 1]
+        if w.startswith("--limit="):
+            return w[8:]
+        if w.startswith("-l") and len(w) > 2 and not w.startswith("--"):
+            return w[2:]
+    return None
+
+
+def commands_of(t):
+    return [unquote(x) for x in t["Allowed"]] + [unquote(x) for x in t["Run"]]
+
+
+def command_refusals(c, n, t):
+    """What a chain's task may not run (exit 1 at submit, each named): a command of the settings' `forbidden`
+    list; an ansible-playbook with no --limit, or a --limit naming a host no `Touches: host` line names; the tofu
+    wrapper with a verb not in `tofu_verbs`, or a folder of `tofu_held`. Why: the owner approves what the chain
+    shows, and a playbook with no limit, or a plan made at run time, shows nothing of what it will change."""
+    out = []
+    try:
+        hosts = {e["name"] for e in touches_of(t) if e["kind"] == "host"}
+    except Refused as e:
+        return [f"Task {n}: {e}"]
+    wrapper = c.get("tofu_wrapper") or ""
+    for cmd in commands_of(t):
+        for f in c.get("forbidden") or []:
+            try:
+                hit = re.search(f.get("pattern", "(?!)"), cmd)
+            except re.error:
+                hit = None
+                out.append(f"the setting forbidden has a pattern that is no regular expression: {f.get('pattern')}")
+            if hit:
+                out.append(f"Task {n}: `{cmd}` is forbidden in a chain: {f.get('why', 'the settings say so')}")
+        segs = segments(cmd)
+        if segs is None:
+            out.append(f"Task {n}: `{cmd}` cannot be read as a command line")
+            continue
+        for words in segs:
+            names = [os.path.basename(w) for w in words]
+            if "ansible-playbook" in names:
+                lim = limit_of(words)
+                if lim is None:
+                    out.append(f"Task {n}: `{cmd}` has no --limit: a playbook in a chain names its hosts")
+                    continue
+                for part in re.split(r"[,:]", lim):
+                    part = part.lstrip("&")
+                    if not part or part.startswith("!"):
+                        continue
+                    if part not in hosts:
+                        out.append(f"Task {n}: `{cmd}` limits to {part}, which no `Touches: host` line names")
+            if wrapper and wrapper in words:
+                i = words.index(wrapper)
+                folder = words[i + 1] if i + 1 < len(words) else ""
+                verb = words[i + 2] if i + 2 < len(words) else ""
+                if folder in (c.get("tofu_held") or []):
+                    out.append(f"Task {n}: `{cmd}`: the folder {folder} keeps its own hold, never a chain's step")
+                elif verb not in (c.get("tofu_verbs") or []):
+                    out.append(f"Task {n}: `{cmd}`: {wrapper} in a chain is only "
+                               f"{' or '.join(c.get('tofu_verbs') or ['(nothing)'])}, not '{verb}'")
+    return out
+
+
+def chain_refusals(c, order, tasks, check):
+    """Every refusal a chain's submit would make, as (code, text): the tasks' own (check), then the commands'."""
+    out = []
+    for n in order:
+        try:
+            check(n, tasks[n])
+            touches_of(tasks[n])
+        except Refused as e:
+            out.append((e.code, f"Task {n}: {e}" if not str(e).startswith("Task ") else str(e)))
+            continue
+        out += [(1, x) for x in command_refusals(c, n, tasks[n])]
+    return out
+
+
+def steps_of(order, tasks):
+    """The manifest's steps, in order: a task's claude job (unless Model: none), then a script job per Allowed:."""
+    out = []
+    for n in order:
+        t = tasks[n]
+        model = (t.get("Model") or "").split()[0] if t.get("Model") else ""
+        common = {"task": n, "touches": touches_of(t), "plan": t.get("Plan") or [], "checks": t["checks"],
+                  "writes": t["Writes"] if t.get("Writes") is not None else ["docs/log/*"],
+                  "needs": t.get("Needs") or "", "standing": None}
+        if model != "none":
+            out.append({**common, "kind": "claude", "model": model, "command": None,
+                        "run": [unquote(x) for x in t["Run"]]})
+        for cmd in t["Allowed"]:
+            out.append({**common, "kind": "script", "model": None, "command": unquote(cmd), "run": []})
+    return out
+
+
+def pinned_paths(c, clone, commit, order, tasks, plan=None):
+    """{path: git object id at <commit>}: every path of the tree an Allowed: or Run: line names (after a `cd`),
+    the tofu wrapper's folder, and the settings' `pinned_always` (a project's roles and variables). Not the plan
+    itself: its text is lanex-chain's fingerprint, which a ticked box does not move."""
+    tree = set(run(["git", "ls-tree", "-r", "-t", "--name-only", commit], cwd=clone).stdout.splitlines())
+    paths = {p for p in c.get("pinned_always") or [] if p in tree}
+    wrapper = c.get("tofu_wrapper") or ""
+    for n in order:
+        for cmd in commands_of(tasks[n]):
+            base = ""
+            for words in segments(cmd) or []:
+                if words[0] == "cd" and len(words) > 1:
+                    base = os.path.normpath(os.path.join(base, words[1]))
+                    continue
+                for w in words:
+                    for cand in (w, w.split("=", 1)[1] if w.startswith("-") and "=" in w else None):
+                        if cand:
+                            p = os.path.normpath(os.path.join(base, cand))
+                            if p in tree and p != ".":
+                                paths.add(p)
+                if wrapper and wrapper in words and words.index(wrapper) + 1 < len(words):
+                    p = os.path.normpath(os.path.join(os.path.dirname(wrapper), words[words.index(wrapper) + 1]))
+                    if p in tree:
+                        paths.add(p)
+    paths.discard(plan)
+    if not paths:
+        return {}
+    out = {}
+    ls = run(["git", "ls-tree", commit, "--", *sorted(paths)], cwd=clone)
+    for line in ls.stdout.splitlines():
+        meta, _, path = line.partition("\t")
+        out[path] = meta.split()[2]
+    return out
+
+
+def approval_id(manifest):
+    """The SHA-256 of the manifest in a fixed form (sorted keys, no spaces) without its `commit`: what an approval
+    names. The commit is left out so a later commit that changes nothing pinned (a ticked box, a log entry) does not
+    move it; the pinned paths' object ids carry what the commit means. Step 0 still diffs against the commit."""
+    m = {k: v for k, v in manifest.items() if k != "commit"}
+    return hashlib.sha256(json.dumps(m, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def make_manifest(c, clone, name, plan, lane, repo, fp, order, tasks):
+    commit = run(["git", "rev-parse", "origin/main"], cwd=clone).stdout.strip()
+    if not commit:
+        raise Refused(1, "origin/main cannot be read: nothing submitted")
+    return {"name": name, "plan": plan, "lane": lane, "repo": repo, "print": fp, "commit": commit,
+            "tasks": list(order), "pinned": pinned_paths(c, clone, commit, order, tasks, plan),
+            "steps": steps_of(order, tasks)}
+
+
+def manifest_file(c, lane, name):
+    return pathlib.Path(c["chains_dir"]) / f"{lane}.{name}.json"
+
+
+def pinned_changed(cwd, manifest, against=None):
+    """The pinned paths that differ from the manifest's commit (in the worktree, or at <against>): a list."""
+    paths = sorted(manifest.get("pinned") or {})
+    if not paths:
+        return []
+    r = run(["git", "diff", "--name-only", manifest["commit"], *([against] if against else []), "--", *paths],
+            cwd=cwd)
+    if r.returncode != 0:
+        return [f"(git diff failed: {r.stderr.strip()})"]
+    return r.stdout.split()
+
+
 # -- run -----------------------------------------------------------------------------------------------------
+RECAP = re.compile(r"^(\S+)\s+:\s+ok=\d+\s+changed=\d+\s+unreachable=(\d+)\s+failed=(\d+)")
+
 def worktree(c, repo, lane, clone):
     """The lane's worktree beside the clone, made when missing (jobx's: `git worktree add` of branch <lane>)."""
     wt = pathlib.Path(c["repos_dir"]) / f"{repo}-{lane}"
@@ -1052,6 +1405,8 @@ class Runner:
         self.wt = None
         self.stale_lane = None                # origin/<lane>'s head when it was all on main and the run began there
         self.credit = None                    # the reservation this run holds: {id, budget, ran, settled}
+        self.recap_why = None                 # a playbook's recap that is not what Touches: named
+        self.head0 = None
         self.put_back_to = None               # refused by the API while the plan's usage limit stands: its reset
         self.what = f"{self.lane}:{self.task if self.task is not None else 'script'}#{self.job}"
         self.result = {"job": int(self.job), "key": key, "kind": self.spec["kind"], "lane": self.lane,
@@ -1569,9 +1924,37 @@ class Runner:
         else:
             cmd = ["bash", "-c", s["command"]]
         self.note("script: " + (shlex.join([s["file"], *s.get("args", [])]) if s.get("file") else s["command"]))
-        p = subprocess.run(cmd, cwd=self.wt, stdin=subprocess.DEVNULL)
-        self.result["script_exit"] = p.returncode
-        return p.returncode
+        playbook = bool(s.get("approval") and s.get("command") and any(
+            "ansible-playbook" in [os.path.basename(w) for w in words] for words in segments(s["command"]) or []))
+        if not playbook:
+            p = subprocess.run(cmd, cwd=self.wt, stdin=subprocess.DEVNULL)
+            self.result["script_exit"] = p.returncode
+            return p.returncode
+        # a playbook in an approved chain: its output passes through, its recap is read (the design's part 3)
+        p = subprocess.Popen(cmd, cwd=self.wt, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        rows = []
+        for line in p.stdout:
+            sys.stdout.write(line)
+            m = RECAP.match(line)
+            if m:
+                rows.append((m.group(1), int(m.group(2)), int(m.group(3))))
+        sys.stdout.flush()
+        rc = p.wait()
+        self.result["script_exit"] = rc
+        hosts = {e["name"] for e in s.get("touches") or [] if e["kind"] == "host"}
+        bad = [f"{h} unreachable={u} failed={f}" for h, u, f in rows if u or f]
+        other = sorted({h for h, _, _ in rows} - hosts)
+        if not rows:
+            self.recap_why = "no PLAY RECAP in the playbook's output"
+        elif other:
+            self.recap_why = "the recap names hosts no Touches: host line names: " + ", ".join(other)
+        elif bad:
+            self.recap_why = "the recap: " + "; ".join(bad)
+        if self.recap_why:
+            self.note("the playbook's recap: " + self.recap_why)
+            return rc or 1
+        return rc
 
     def push(self):
         """The run's commits to origin/<lane> (HEAD:<lane>, never forced). After a start from main (from_main) the
@@ -1634,6 +2017,76 @@ class Runner:
                 hook(self.c, f"done {self.job} {name}: exit 0 (standing yes)")
         return code
 
+    # step 0 (the approvals design's part 3): before the claims, the chain is still the one approved
+    def step0(self):
+        """A job of a chain submitted with a manifest: the manifest is the one approved (its id), this job's step
+        worked out again from the plan in the worktree is the manifest's, the pinned paths are the commit's, and
+        each `Touches: guest` is that guest (the settings' guest_check, the project's: exit 0 it is, or it does
+        not exist). Any failure: exit 7, a stop before anything ran (no claim, no gate)."""
+        s = self.spec
+        if not s.get("approval"):
+            return None
+        what = []
+        try:
+            m = json.loads((pathlib.Path(self.c["chains_dir"]) / s["manifest"]).read_text())
+        except (OSError, ValueError, KeyError) as e:
+            m = None
+            what.append(f"the manifest cannot be read ({e})")
+        if m is not None and approval_id(m) != s["approval"]:
+            what.append(f"the manifest is {approval_id(m)[:12]}, the approval was for {s['approval'][:12]} "
+                        "(the chain was submitted again)")
+        elif m is not None:
+            i = s.get("step", -1)
+            try:
+                now = steps_of(m["tasks"], tasks_of((self.wt / m["plan"]).read_text()))
+            except (OSError, KeyError, Refused) as e:
+                now = None
+                what.append(f"the plan cannot be read again ({e})")
+            if now is not None:
+                was = m["steps"][i] if 0 <= i < len(m["steps"]) else None
+                cur = now[i] if 0 <= i < len(now) else None
+                if was != cur:
+                    keys = sorted(k for k in set(was or {}) | set(cur or {})
+                                  if (was or {}).get(k) != (cur or {}).get(k))
+                    what.append(f"Task {s.get('task')}'s step differs from the approved one in: {', '.join(keys)}")
+            changed = pinned_changed(self.wt, m)
+            if changed:
+                what.append("pinned files changed since the approved commit " + m["commit"][:12] + ": " +
+                            ", ".join(changed))
+            if not what and self.c.get("guest_check"):
+                for g in [e for e in (was or {}).get("touches", []) if e["kind"] == "guest"]:
+                    r = run([*self.c["guest_check"], g["name"], g["id"] or "", g["node"] or ""], cwd=self.wt)
+                    if r.returncode != 0:
+                        what.append(f"the guest {g['name']} {g['id']} is not the one named "
+                                    f"({(r.stdout + r.stderr).strip()[:300]})")
+        if not what:
+            self.note(f"step 0: the approved chain ({s['approval'][:12]}) unchanged")
+            return None
+        text = "the chain changed since it was approved: " + "; ".join(what)
+        self.note("a stop: " + text)
+        r = run(["lanex", "state", self.lane, "waiting", oneline(text)[:300]])
+        self.note(f"lanex state waiting: exit {r.returncode}")
+        self.result["exit"] = 7
+        return 7
+
+    # the gate out of a claude job of an approved chain (the design's part 3 and question 4)
+    def gate_out(self):
+        """-> (why, push): a denial in the run is a stop (the commands quoted); a commit outside `Writes:` (the
+        task's, default docs/log/*; the plan itself for its boxes) is a stop, and the commits are not pushed."""
+        denied = self.result.get("permission_denials") or []
+        if denied:
+            cmds = [str((d.get("tool_input") or {}).get("command") or d.get("tool_name")) for d in denied
+                    if isinstance(d, dict)]
+            return "denied in the run: " + "; ".join(f"`{x}`" for x in cmds), True
+        writes = self.spec.get("writes") or []
+        r = run(["git", "diff", "--name-only", f"{self.head0}..HEAD"], cwd=self.wt)
+        outside = [x for x in r.stdout.split() if x != self.spec.get("plan")
+                   and not any(fnmatch.fnmatch(x, g) for g in writes)]
+        if outside:
+            return ("committed outside Writes: (" + ", ".join(writes) + "): " + ", ".join(outside) +
+                    "; not pushed, the commits stay in the worktree"), False
+        return None, True
+
     def range_end(self):
         """A pass that ends the approved range (`through` is this task, not the chain's last): the next task's
         first job waits for the owner's next approval. Its index says so, the hooks get `held ...`, the lane is
@@ -1661,6 +2114,10 @@ class Runner:
 
     def steps(self):
         self.place()                                          # 1
+        self.head0 = run(["git", "rev-parse", "HEAD"], cwd=self.wt).stdout.strip()
+        code = self.step0()                                   # 0: the chain is the one approved
+        if code is not None:
+            return code
         claude = self.spec["kind"] == "claude"
         tries = claude and self.credit_wanted()
         if claude and not tries:                              # on the plan: the pause and the usage limit, not begun
@@ -1689,11 +2146,16 @@ class Runner:
                 self.result["exit"] = rc
                 return rc
         self.begun = bool(self.spec.get("chain"))
+        out_why, out_push = None, True
         if self.spec["kind"] == "claude":                     # 4
             ok = self.work_claude()
             work_rc = 0 if ok else 1
+            if self.spec.get("approval") and not self.put_back_to:
+                out_why, out_push = self.gate_out()
         else:
             work_rc = self.work_script()
+            if self.spec.get("approval") and work_rc != 0:
+                out_why = f"the command exited {work_rc}" + (f": {self.recap_why}" if self.recap_why else "")
         if self.put_back_to:                                  # refused by the API, the plan at its usage limit
             code = self.defer(local_stamp(self.put_back_to[0]), self.put_back_to[1])
             self.result["exit"] = code
@@ -1705,6 +2167,13 @@ class Runner:
             self.note("a stop: " + why)
             self.result["exit"] = 1
             self.push()
+            return 1
+        if out_why:                                           # the gate out: a stop before the chain's end
+            self.chain("stop", out_why)
+            self.note("a stop: " + out_why)
+            self.result["exit"] = 1
+            if out_push and self.spec["kind"] == "claude":
+                self.push()
             return 1
         if self.limit:                                        # a usage limit: a stop, not a verdict
             if self.spec.get("chain"):
@@ -2102,6 +2571,21 @@ def cmd_approve(c, args, src=None):
         raise Refused(1, f"the chain {target} changed since it was submitted (fingerprint {fp.group(1)}, submitted "
                          f"{seen}): nothing released; cancel it and submit it again")
     order = re.findall(r"^Task (\d+): ", show.stdout, re.M)
+    if spec0.get("approval"):
+        # the manifest is still the one submitted, and main has not changed a pinned file since (the approval
+        # names the manifest: what the owner saw is what will run)
+        try:
+            m = json.loads(manifest_file(c, lane, target).read_text())
+        except (OSError, ValueError) as e:
+            raise Refused(1, f"the chain {target}'s manifest cannot be read ({e}): nothing released")
+        if approval_id(m) != spec0["approval"]:
+            raise Refused(1, f"the chain {target}'s manifest is {approval_id(m)[:12]}, its held jobs were submitted "
+                             f"under {spec0['approval'][:12]}: nothing released; cancel and submit it again")
+        changed = pinned_changed(clone, m, "origin/main")
+        if changed:
+            raise Refused(1, f"main changed pinned files of the chain {target} since it was submitted: "
+                             f"{', '.join(changed)}; nothing released; cancel it and submit it again")
+        seen = spec0["approval"]
     # how far: --through N, --next (the task of the first job still waiting), or all
     if opts.get("through"):
         wanted = opts["through"]
@@ -2256,7 +2740,8 @@ def cmd_cancel(c, args, src=None):
     idxs = [index(c, j) for j in jobs]
     entry = {"via": opts["via"], "action": "cancel", "lane": idxs[0].get("lane") if target.isdigit() and idxs and
              idxs[0] else (None if target.isdigit() else lane), "chain": None if target.isdigit() else target,
-             "print": None if target.isdigit() else next((str(spec_of(c, i).get("print"))[:12] for i in idxs
+             "print": None if target.isdigit() else next((str(spec_of(c, i).get("approval") or
+                                                              spec_of(c, i).get("print"))[:12] for i in idxs
                                                           if i and spec_of(c, i).get("print")), None),
              "tasks": [] if target.isdigit() else sorted({task_of(c, i) for i in idxs if i} - {""},
                                                          key=lambda n: int(n) if n.isdigit() else 0),
@@ -2622,7 +3107,8 @@ def gate_board(c):
                          why="not approved" if first else
                          f"approved through Task {names[names.index(held_tasks[0]) - 1]}: Task {held_tasks[0]} waits",
                          actions=["approve", "cancel"],
-                         id=gate_id("chain", lane, name, spec0.get("print"), sorted(held_jobs)))
+                         id=gate_id("chain", lane, name, spec0.get("approval") or spec0.get("print"),
+                                     sorted(held_jobs)))
             entry["sizes"] = gate_sizes(name, tlist, held_tasks, held_jobs)
         else:
             entry.update(state="running", why="running")
@@ -2892,7 +3378,7 @@ def cmd_gate(c, args):
 
 COMMANDS = {"submit": cmd_submit, "run": cmd_run, "queue": cmd_queue, "show": cmd_show, "approve": cmd_approve,
             "answer": cmd_answer, "cancel": cmd_cancel, "history": cmd_history, "pause": cmd_pause,
-            "resume": cmd_resume, "gate": cmd_gate}
+            "resume": cmd_resume, "gate": cmd_gate, "preview": cmd_preview}
 
 
 def main(argv):

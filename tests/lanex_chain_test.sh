@@ -309,6 +309,11 @@ c begin 4
 calls | tail -1 | grep -q '^state|chains|waiting|' || miss "begin past it: lane not waiting: '$(calls | tail -1)'"
 c answer 4 --words "go on"; c begin 4
 [ "$rc" = 0 ] && [ "$(rec through)" = 4 ] || miss "the owner's answer covers one task: $rc '$(rec through)' '$err'"
+# an approve right after an answer keeps the answer (found 2026-12-14: the answered task met its Ask: again)
+fresh; c approve "$plan" --words yes --through 3; passes
+c begin 2; c end 2; rm -f "$CHAIN_T/old"; c begin 3; c end 3; c begin 4
+c answer 4 --words "go on"; c approve "$plan" --words "the next" --through 4; c begin 4
+[ "$rc" = 0 ] && [ "$(rec through)" = 4 ] || miss "approve after an answer dropped it: $rc '$(rec answered.4)' '$err'"
 # extend a running chain
 fresh; c approve "$plan" --words yes --through 3; passes; c begin 2; c end 2
 c approve "$plan" --words "the rest" --through 4
