@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # lanex-watch: waits until a lane needs the coordinator, then prints one line and exits.
 #
-# Usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] [--carry <file>] [--log <file>]
-#   defaults 7200, 60, 180, 1800, 2. Run it as a background command; restart it after each wake.
+# Usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] [--unread <s>] [--carry <file>] [--log <file>]
+#   defaults 7200, 60, 180, 1800, 2, 120. Run it as a background command; restart it after each wake.
 #        lanex-watch --once --state <file> [--pending <s>] [--quiet <s>] [--spare <n>] [--log <file>]     (for a host timer)
 #   One round, no sleep. Prints every line that stands now and was not in <file> at the last round (a line's key is
 #   its first two words, `FULL:` alone for FULL), then `CLEAR <key>` for each that stood and is gone, and writes
 #   <file> (the standing lines, and server=<start>) through a temporary file and mv. Standing lines are WAITING,
-#   PENDING, QUIET, OVER and FULL (FULL whenever it is true); LEFT and DEADLINE belong to the waiting mode. Adds
+#   PENDING, QUIET, OVER, WATCHER and FULL (FULL whenever it is true); LEFT, MESSAGE, UNREAD and DEADLINE belong to
+#   the waiting mode (a message is the coordinator's to read, not a timer's to send on). Adds
 #   `RESTARTED: the session server started <UTC time>` when the server's start time (the change time of its
 #   /proc/<pid> folder) differs from the one in <file>; the first round only records it. Meant for a timer that
 #   passes later thresholds (--pending 600 --quiet 2700) and hands each line to an alert sender (template/lanex-watch.*).
@@ -24,14 +25,33 @@
 #                                           `until.<segment>=` time has passed: a segment that hangs never reaches
 #                                           its `end`, so the watch is the only one to see its limit. No record or
 #                                           segment, or one that cannot be read: nothing. Rule: rules/chains.md
+#   MESSAGE coordinator: <n> unread         the coordinator's own box holds <n> unshown messages. The coordinator:
+#                                           `lanex msg read`
+#   UNREAD <lane>: <id> <n> min             the oldest unread message for a lane running or waiting (unshown, or
+#                                           wanting an acknowledgement and not acked) is older than --unread s
+#                                           (its time is whole minutes: counted from the minute's end, so it is
+#                                           up to 59 s late, never early). The coordinator: the
+#                                           nudge, one line with no content, by the built-in SendMessage to the
+#                                           session's local name, else the session tools' send_message
+#   WATCHER <host>: <n> min                 `lanex msg status` says this host's watcher (`lanex msg watch`) has not
+#                                           written its time for 3 minutes: nothing flags a message here. The
+#                                           coordinator: tell the owner
+#                                           MESSAGE, UNREAD, WATCHER read the box only through `lanex-msg list
+#                                           <lane> --unread` and `lanex-msg status` (on the PATH, under timeout 10);
+#                                           missing, or any exit but 0 (3: no box): no line, the watch as before
 #   FULL: <n> of <N> places                 the session processes are within --spare of the server's --capacity;
 #                                           reported when it becomes true during the run, not if true at the start
 #   DEADLINE                                nothing happened in time
-# Order within a round: LEFT, WAITING, PENDING, QUIET, OVER, FULL; the first line found is printed and the script exits.
+# Order within a round: LEFT, WAITING, MESSAGE, UNREAD, PENDING, QUIET, OVER, WATCHER, FULL; the first line found is
+# printed and the script exits.
 # --carry <file> (the waiting mode): "the start" is what the last watcher saw, not this one's first look. The file
 #   holds the lanes running or waiting ("<lane> <state>" each), read at the start when it is there and written after
 #   every round (temporary file and mv; a failed write is only logged). So a lane that left or began to wait while
 #   no watcher ran is reported by the next one's first round, one line per run. Without it, as before.
+#   It also holds what was told of the box ("told MESSAGE <n>", "told UNREAD <lane> <id>", "told WATCHER"): a
+#   later run prints no MESSAGE for the same count or a lower one, no UNREAD for the same id and no WATCHER while it
+#   stands, so a restart after each wake is not woken again by the same thing; a higher count, a new id, or a
+#   WATCHER that cleared and came back is told again. Without --carry every run tells them, as QUIET.
 # --log <file>, or LANEX_WATCH_LOG: appends "<UTC time> <pid> <what>" for the start (with the flags), every round
 #   (each lane's state, then the standing lines), a failed `lanex`, and the line printed: a miss can be read afterwards,
 #   the start line first (is it when the watcher was asked for?). It only grows: the caller removes it.
@@ -60,6 +80,7 @@ interval=60
 pending=180
 quiet=1800
 spare=2
+unread=120
 transcripts=${LANEX_WATCH_TRANSCRIPTS:-$HOME/.claude/projects}
 proc=${LANEX_WATCH_PROC:-/proc}
 chains=${LANEX_WATCH_CHAINS:-${LANEX_HOME:-$HOME/.local/state/lanex}/chains}
@@ -68,7 +89,7 @@ state=""
 carry=""
 logfile=${LANEX_WATCH_LOG:-}
 flags=$*
-usage="usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] [--carry <file>] [--log <file>] | --once --state <file>"
+usage="usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] [--unread <s>] [--carry <file>] [--log <file>] | --once --state <file>"
 while [ $# -gt 0 ]; do
   case $1 in
     --deadline) deadline=${2:-}; shift 2 ;;
@@ -76,6 +97,7 @@ while [ $# -gt 0 ]; do
     --pending) pending=${2:-}; shift 2 ;;
     --quiet) quiet=${2:-}; shift 2 ;;
     --spare) spare=${2:-}; shift 2 ;;
+    --unread) unread=${2:-}; shift 2 ;;
     --once) once=1; shift ;;
     --state) state=${2:-}; shift 2 ;;
     --carry) carry=${2:-}; [ -n "$carry" ] || { echo "$usage" >&2; exit 2; }; shift 2 ;;
@@ -83,7 +105,7 @@ while [ $# -gt 0 ]; do
     *) echo "$usage" >&2; exit 2 ;;
   esac
 done
-case $deadline$interval$pending$quiet$spare in *[!0-9]* | "") echo "$usage" >&2; exit 2 ;; esac
+case $deadline$interval$pending$quiet$spare$unread in *[!0-9]* | "") echo "$usage" >&2; exit 2 ;; esac
 if [ "$once" = 1 ] && [ -z "$state" ]; then echo "$usage" >&2; exit 2; fi
 
 # log <what>: one line to the --log file, when there is one (a failed write is nothing)
@@ -166,12 +188,56 @@ over_by() {
   [ "$now" -gt "$until_s" ] && echo "OVER $1: $(((now - until_s) / 60)) min past its limit"
   return 0
 }
-# standing <board>: every line that stands now, in the order WAITING, PENDING, QUIET, OVER, FULL (both modes use it)
+# box <args>: `lanex-msg <args>` under timeout 10, its output only when it exits 0; missing or failing: nothing, 1
+box() {
+  local out
+  command -v lanex-msg > /dev/null 2>&1 || return 1
+  out=$(timeout 10 lanex-msg "$@" 2> /dev/null) || return 1
+  printf '%s' "$out"
+}
+# message_line: "MESSAGE coordinator: <n> unread" when the coordinator's box holds unshown messages. A line of
+# `lanex msg list` is "<id> <date> <time> <from> -> <to> <kind> <urgency> <state> <body...>"
+message_line() {
+  local out n
+  out=$(box list coordinator --unread) || return 0
+  n=$(awk '$9=="unshown"' <<< "$out" | grep -c .)
+  [ "$n" -gt 0 ] && echo "MESSAGE coordinator: $n unread"
+  return 0
+}
+# unread_lines <board>: "UNREAD <lane>: <id> <n> min" for each lane running or waiting whose oldest unread message
+# is older than --unread s
+unread_lines() {
+  local lane st si wt note out id d t at age
+  while IFS='|' read -r lane st si wt note; do
+    [ "$st" = running ] || [ "$st" = waiting ] || continue
+    out=$(box list "$lane" --unread) || continue
+    read -r id d t _ <<< "$out"
+    [[ $id =~ ^[0-9]+$ ]] || continue
+    at=$(date -u -d "$d $t UTC" +%s 2> /dev/null) || continue
+    age=$((EPOCHSECONDS - at - 59)) # the time is a whole minute: counted from its end, so never early
+    [ "$age" -gt "$unread" ] && echo "UNREAD $lane: $id $((age / 60)) min"
+  done <<< "$1"
+  return 0
+}
+# watcher_line: "WATCHER <host>: <n> min" when `lanex msg status` says the host's watcher is dead
+watcher_line() {
+  local out w
+  out=$(box status) || return 0
+  w=$(sed -n 's/^watcher: dead (\([0-9]*\) min)$/\1/p' <<< "$out")
+  [ -n "$w" ] && echo "WATCHER $(hostname): $w min"
+  return 0
+}
+# standing <board>: every line that stands now, in the order WAITING, MESSAGE, UNREAD, PENDING, QUIET, OVER,
+# WATCHER, FULL (both modes use it; --once leaves MESSAGE and UNREAD out)
 standing() {
   local lane st si wt note t now=$EPOCHSECONDS
   while IFS='|' read -r lane st si wt note; do
     [ "$st" = waiting ] && echo "WAITING $lane: $note"
   done <<< "$1"
+  if [ "$once" = 0 ]; then
+    message_line
+    unread_lines "$1"
+  fi
   while IFS='|' read -r lane st si wt note; do
     [ "$st:${note:0:8}" = open:starting ] && [ $((now - si)) -gt "$pending" ] && echo "PENDING $lane: $(((now - si) / 60)) min"
   done <<< "$1"
@@ -184,6 +250,7 @@ standing() {
     [ "$st" = running ] || continue
     over_by "$lane"
   done <<< "$1"
+  watcher_line
   full
   return 0
 }
@@ -227,10 +294,10 @@ if [ "$once" = 1 ]; then
   exit 3
 fi
 
-# keep <active lines>: writes the --carry file, when there is one
+# keep <active lines>: writes the --carry file, when there is one: the lanes, then what was told of the box ($newtold)
 keep() {
   [ -n "$carry" ] || return 0
-  if { [ -z "$1" ] || printf '%s\n' "$1"; } 2> /dev/null > "$carry.tmp.$$" && mv -f "$carry.tmp.$$" "$carry" 2> /dev/null; then return 0; fi
+  if { [ -z "$1" ] || printf '%s\n' "$1"; [ -z "$newtold" ] || printf 'told %s\n' "${newtold//$'\n'/$'\ntold '}"; } 2> /dev/null > "$carry.tmp.$$" && mv -f "$carry.tmp.$$" "$carry" 2> /dev/null; then return 0; fi
   rm -f "$carry.tmp.$$" 2> /dev/null
   log "the --carry file $carry could not be written"
 }
@@ -242,14 +309,63 @@ carried() {
     awk 'NR==FNR {seen[$1]; next} NF && !($1 in seen)' <(echo "$prev") <(echo "$cur")
   } | grep . | sort
 }
+# tell_key <line>: what "told" records for a box line (MESSAGE <n>, UNREAD <lane> <id>, WATCHER); nothing for others
+tell_key() {
+  case $1 in
+    "MESSAGE "*) awk '{print "MESSAGE", $3}' <<< "$1" ;;
+    "UNREAD "*) awk '{sub(":", "", $2); print "UNREAD", $2, $3}' <<< "$1" ;;
+    "WATCHER "*) echo WATCHER ;;
+  esac
+}
+# is_told <line>: 0 when the box line was told before ($told) and nothing in it grew since
+is_told() {
+  local k m
+  k=$(tell_key "$1")
+  case $k in
+    MESSAGE*) m=$(sed -n 's/^MESSAGE //p' <<< "$told"); [ -n "$m" ] && [ "${k#MESSAGE }" -le "$m" ] ;;
+    *) grep -qxF "$k" <<< "$told" ;;
+  esac
+}
+# told_now <standing lines>: what stays told after this round: each box line still standing that was told (a
+# MESSAGE count that grew keeps the old count, so it is told when its turn comes)
+told_now() {
+  local l m
+  while IFS= read -r l; do
+    case $l in
+      "MESSAGE "* | "UNREAD "* | "WATCHER "*) ;;
+      *) continue ;;
+    esac
+    if is_told "$l"; then
+      tell_key "$l"
+    elif [ "${l%% *}" = MESSAGE ]; then
+      m=$(sed -n 's/^MESSAGE //p' <<< "$told")
+      [ -n "$m" ] && echo "MESSAGE $m"
+    fi
+  done <<< "$1"
+  return 0
+}
+# add_told <line>: $newtold with the box line told: a MESSAGE replaces the last count, an UNREAD its lane's id
+add_told() {
+  local k
+  k=$(tell_key "$1")
+  case $k in
+    MESSAGE*) grep -v '^MESSAGE ' <<< "$newtold" ;;
+    UNREAD*) awk -v l="$(cut -d' ' -f2 <<< "$k")" '!($1=="UNREAD" && $2==l)' <<< "$newtold" ;;
+    *) grep -vxF "$k" <<< "$newtold" ;;
+  esac | grep .
+  echo "$k"
+}
 # say <line>: the one line, on the output and in the log; the script ends after it
 say() { echo "$1"; log "printed: $1"; }
 log "start ${flags:-(no flags)}"
 b=$(board)
 prev=$(active "$b")
+told=""
+newtold=""
 if [ -n "$carry" ] && [ -r "$carry" ]; then
-  prev=$(cat "$carry")
-  log "carried: ${prev//$'\n'/, }"
+  prev=$(grep -v '^told ' "$carry")
+  told=$(sed -n 's/^told //p' "$carry")
+  log "carried: ${prev//$'\n'/, }${told:+ | told: ${told//$'\n'/, }}"
 fi
 wasfull=$(full)
 first=1
@@ -261,6 +377,7 @@ while [ "$SECONDS" -lt "$end" ]; do
   round=$((round + 1))
   cur=$(active "$b")
   st=$(standing "$b")
+  newtold=$(told_now "$st")
   log "round $round: $(states "$b") | ${st//$'\n'/; }"
   while read -r lane was; do
     [ -n "$lane" ] || continue
@@ -283,6 +400,10 @@ while [ "$SECONDS" -lt "$end" ]; do
         exit 0
         ;;
       FULL:*) [ -n "$wasfull" ] && continue ;;
+      "MESSAGE "* | "UNREAD "* | "WATCHER "*)
+        is_told "$line" && continue
+        newtold=$(add_told "$line")
+        ;;
       "") continue ;;
     esac
     say "$line"
@@ -291,6 +412,7 @@ while [ "$SECONDS" -lt "$end" ]; do
   done <<< "$st"
   wasfull=$f
   prev=$cur
+  told=$newtold
   keep "$cur"
 done
 say DEADLINE

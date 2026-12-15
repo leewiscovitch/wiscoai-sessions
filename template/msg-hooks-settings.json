@@ -5,6 +5,7 @@
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "lanex-msg hook UserPromptSubmit", "timeout": 5}]}],
     "PostToolUse": [{"hooks": [{"type": "command", "command": "lanex-msg hook PostToolUse", "timeout": 5}]}],
     "PostToolUseFailure": [{"hooks": [{"type": "command", "command": "lanex-msg hook PostToolUseFailure", "timeout": 5}]}],
-    "Stop": [{"hooks": [{"type": "command", "command": "lanex-msg hook Stop", "timeout": 5}]}]
+    "Stop": [{"hooks": [{"type": "command", "command": "lanex-msg hook Stop", "timeout": 5}]},
+             {"hooks": [{"type": "command", "command": "lanex-msg hook Stop-wait", "timeout": 7300, "asyncRewake": true}]}]
   }
 }

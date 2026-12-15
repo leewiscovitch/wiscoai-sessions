@@ -55,7 +55,7 @@ read-only; this repo follows its own rules.
   contract is `docs/docsx/commands.md` (each command, exit codes, `.docsx.toml`, `.docsx-known`, references). Its
   plan is in the owner's lab repo (Part 1 of the docs plan, Tasks 1 to 3 done)
 - **`bin/lanex-msg`** (reached as `lanex msg`) is the message box between sessions in a PostgreSQL database: `init`,
-  `status`, `send`, `read`, `ack`, `list`, `coordinator`, `watch` (its unit `template/lanex-msg-watch.service`), `hook <event>` (its lines `template/msg-hooks-settings.json`) so far (plan `docs/superpowers/plans/2026-12-14-msgbus.md`; Python,
+  `status`, `send`, `read`, `ack`, `list`, `coordinator`, `watch` (its unit `template/lanex-msg-watch.service`), `hook <event>` (its lines `template/msg-hooks-settings.json`), `wait` and the hook `Stop-wait` (the idle session's waiter, `asyncRewake`), `send --wait` so far; `bin/lanex-watch` reads it for `MESSAGE`, `UNREAD`, `WATCHER` (plan `docs/superpowers/plans/2026-12-14-msgbus.md`; Python,
   standard library, its head the rules it carries). Its contract is `docs/lanex/msg.md`; its tests
   `tests/lanex_msg_test.py` (a throwaway cluster by `initdb`), run by `tests/lanex_msg_test.sh`. With no `msg.conf` it
   changes nothing

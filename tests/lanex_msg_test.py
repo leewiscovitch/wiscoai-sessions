@@ -278,10 +278,26 @@ class TestMessages(Box):
         self.assertIn("stop is not built yet (step 5)", err)
         self.assertEqual(self.rows("select count(*) from messages"), [["0"]])
 
-    def test_send_wait_is_not_built(self):
-        code, out, err = self.send("lane-b", "x", "--wait")
-        self.assertEqual(code, 2)
-        self.assertIn("not built yet", err)
+    def test_send_wait_shown_in_time(self):
+        p = subprocess.Popen([TOOL, "send", "--wait", "6", "lane-b", "x"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=self.env(LANEX_LANE="lane-a"))
+        time.sleep(1)
+        code, out, _ = self.run_tool("read", env=self.as_lane("lane-b"))
+        self.assertEqual(code, 0)
+        self.assertIn("[1] from lane-a", out)
+        out, err = p.communicate(timeout=10)
+        self.assertEqual((p.returncode, out), (0, "1\n"), err)
+
+    def test_send_wait_not_shown_is_4(self):
+        t0 = time.monotonic()
+        code, out, err = self.send("lane-b", "x", "--wait", "2")
+        self.assertEqual((code, out), (4, "1\n"), err)
+        self.assertGreaterEqual(time.monotonic() - t0, 2)
+        self.assertEqual(self.rows("select shown is null from messages"), [["t"]])
+
+    def test_send_wait_needs_seconds(self):
+        self.assertEqual(self.send("lane-b", "x", "--wait", "soon")[0], 2)
+        self.assertEqual(self.rows("select count(*) from messages"), [["0"]])
 
     def test_send_as_owner_or_to_owner_is_refused(self):
         self.assertEqual(self.send("lane-b", "x", lane="owner")[0], 1)
@@ -1050,6 +1066,233 @@ class TestHooks(Box):
             lines = f.read().splitlines()
         self.assertLessEqual(len(lines), 201)
         self.assertIn("CwdChanged", lines[-1])
+
+
+class TestWait(Box):
+    """lanex msg wait, and the hook Stop-wait that runs it for an idle session (Task 5). Each test has its own
+    LANEX_HOME; its .lanes names a temporary worktree as lane-a."""
+
+    def setUp(self):
+        self.run_tool("init")
+        self.rows("truncate messages restart identity cascade")
+        self.h = tempfile.mkdtemp(prefix="w.", dir=self.dir)
+        self.wt = tempfile.mkdtemp(prefix="wt.", dir=self.dir)
+        for name in ("sessions", "inbox"):
+            os.makedirs(os.path.join(self.h, name))
+        with open(os.path.join(self.h, "msg.conf"), "w") as f:
+            f.write("service=box\n")
+        with open(os.path.join(self.h, "inbox", ".lanes"), "w") as f:
+            f.write(f"lane-a\t{self.wt}\trunning\n")
+        self.alive()
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            for f in (p.stdout, p.stderr):
+                f.close()
+
+    def wenv(self, **extra):
+        return self.env(LANEX_HOME=self.h, **extra)
+
+    def alive(self, age=0):
+        """The watcher's time, `age` seconds old."""
+        with open(os.path.join(self.h, "inbox", ".watch"), "w") as f:
+            f.write(f"{int(time.time()) - age}\n")
+
+    def flag(self, lane="lane-a"):
+        return os.path.join(self.h, "inbox", lane)
+
+    def touch(self, path):
+        open(path, "a").close()
+        os.utime(path)
+
+    def put(self, to="lane-a", urgency="next"):
+        return self.rows(f"insert into messages (from_lane, from_host, to_lane, urgency, body)"
+                         f" values ('lane-x', 'host-a', '{to}', '{urgency}', 'hello') returning id")[0][0]
+
+    def start(self, *args, env=None):
+        p = subprocess.Popen([TOOL, "wait", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             env=env or self.wenv())
+        self.procs.append(p)
+        return p
+
+    def ends(self, p, seconds):
+        """(code, out, err, seconds taken) of a process that must end within `seconds`."""
+        t0 = time.monotonic()
+        out, err = p.communicate(timeout=seconds)
+        return p.returncode, out, err, time.monotonic() - t0
+
+    def still(self, p, seconds):
+        time.sleep(seconds)
+        self.assertIsNone(p.poll(), "it ended: " + (p.stderr.read() if p.poll() is not None else ""))
+
+    LINE = "lanex msg: 1 for lane lane-a: lanex msg read\n"
+
+    # -- wait --
+
+    def test_wait_ends_on_the_flag(self):
+        self.put()
+        p = self.start("lane-a", "--deadline", "30")
+        self.still(p, 1.5)
+        self.touch(self.flag())
+        code, out, err, took = self.ends(p, 3)
+        self.assertEqual((code, out, err), (0, self.LINE, ""))
+
+    def test_wait_ends_at_once_when_the_flag_is_there(self):
+        self.put()
+        self.touch(self.flag())
+        code, out, err, took = self.ends(self.start("lane-a", "--deadline", "30"), 3)
+        self.assertEqual((code, out, err), (0, self.LINE, ""))
+
+    def test_wait_lane_of_the_command(self):
+        self.put()
+        self.touch(self.flag())
+        code, out, _, _ = self.ends(self.start("--deadline", "30", env=self.wenv(LANEX_LANE="lane-a")), 3)
+        self.assertEqual((code, out), (0, self.LINE))
+
+    def test_wait_deadline_is_4(self):
+        t0 = time.monotonic()
+        code, out, err, _ = self.ends(self.start("lane-a", "--deadline", "2"), 6)
+        self.assertEqual((code, out), (4, ""))
+        self.assertGreaterEqual(time.monotonic() - t0, 2)
+
+    def test_wait_bad_deadline_is_usage(self):
+        code, _, _, _ = self.ends(self.start("lane-a", "--deadline", "x"), 5)
+        self.assertEqual(code, 2)
+
+    def test_wait_second_one_ends(self):
+        first = self.start("lane-a", "--deadline", "30")
+        self.still(first, 1)
+        code, out, err, _ = self.ends(self.start("lane-a", "--deadline", "30"), 3)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("a waiter runs for lane lane-a", err)
+        self.assertIsNone(first.poll())
+
+    def test_wait_ignores_a_stale_flag(self):
+        self.touch(self.flag())
+        p = self.start("lane-a", "--deadline", "30")
+        self.still(p, 3)
+        self.assertFalse(os.path.exists(self.flag()))
+
+    def test_wait_wakes_for_a_later_message(self):
+        self.put(urgency="later")
+        self.touch(self.flag())
+        code, out, _, _ = self.ends(self.start("lane-a", "--deadline", "30"), 3)
+        self.assertEqual((code, out), (0, self.LINE))
+
+    def test_wait_ends_when_its_parent_is_gone(self):
+        p = subprocess.run(["bash", "-c", '"$0" wait lane-a --deadline 60 > /dev/null 2>&1 & echo $!; sleep 1', TOOL],
+                           capture_output=True, text=True, env=self.wenv(), timeout=10)
+        pid = int(p.stdout.strip())
+        end = time.monotonic() + 4
+        while time.monotonic() < end and os.path.exists(f"/proc/{pid}"):
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        break
+            except OSError:
+                break
+            time.sleep(0.1)
+        gone = not os.path.exists(f"/proc/{pid}")
+        if not gone:
+            with open(f"/proc/{pid}/stat") as f:
+                gone = f.read().rsplit(")", 1)[1].split()[0] == "Z"
+        if not gone:
+            os.kill(pid, signal.SIGKILL)
+        self.assertTrue(gone, "the waiter outlived its parent by 4 s")
+
+    def test_wait_with_a_dead_watcher_asks_the_database(self):
+        self.alive(age=600)
+        self.put()
+        code, out, _, _ = self.ends(self.start("lane-a", "--deadline", "30"), 3)
+        self.assertEqual((code, out), (0, self.LINE))
+
+    def test_wait_with_no_watcher_asks_the_database(self):
+        os.remove(os.path.join(self.h, "inbox", ".watch"))
+        self.put()
+        code, out, _, _ = self.ends(self.start("lane-a", "--deadline", "30"), 3)
+        self.assertEqual((code, out), (0, self.LINE))
+
+    def test_wait_trusts_a_live_watcher(self):
+        self.put()
+        p = self.start("lane-a", "--deadline", "30")
+        self.still(p, 2)
+
+    def test_wait_no_box_is_3(self):
+        os.remove(os.path.join(self.h, "msg.conf"))
+        code, out, err, _ = self.ends(self.start("lane-a"), 3)
+        self.assertEqual((code, out, err.strip()), (3, "", "lanex msg: no box here"))
+
+    def test_wait_marks_nothing(self):
+        mid = self.put()
+        self.touch(self.flag())
+        code, _, _, _ = self.ends(self.start("lane-a", "--deadline", "30"), 3)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rows(f"select shown is null, reshown is null from messages where id = {mid}"),
+                         [["t", "t"]])
+
+    # -- the hook Stop-wait --
+
+    def stop_wait(self, env=None, **fields):
+        data = {"session_id": "sess-1", "transcript_path": "/x", "cwd": self.wt, "hook_event_name": "Stop",
+                "stop_hook_active": False}
+        data.update(fields)
+        p = subprocess.Popen([TOOL, "hook", "Stop-wait"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env or self.wenv())
+        self.procs.append(p)
+        p.stdin.write(json.dumps(data))
+        p.stdin.close()
+        return p
+
+    def assert_gone_at_once(self, p):
+        code, out, err, took = self.ends(p, 3)
+        self.assertEqual((code, out, err), (0, "", ""))
+        self.assertLess(took, 2)
+
+    def test_stop_wait_exits_2_with_the_line_on_a_flag(self):
+        self.put()
+        p = self.stop_wait()
+        self.still(p, 1)
+        self.touch(self.flag())
+        code, out, err, _ = self.ends(p, 3)
+        self.assertEqual((code, out, err), (2, "", self.LINE))
+
+    def test_stop_wait_also_when_stop_hook_active(self):
+        self.put()
+        self.touch(self.flag())
+        code, _, err, _ = self.ends(self.stop_wait(stop_hook_active=True), 3)
+        self.assertEqual((code, err), (2, self.LINE))
+
+    def test_stop_wait_in_a_job_is_silent(self):
+        self.put()
+        self.touch(self.flag())
+        self.assert_gone_at_once(self.stop_wait(env=self.wenv(SLURM_JOB_ID="1")))
+
+    def test_stop_wait_subagent_is_silent(self):
+        self.put()
+        self.touch(self.flag())
+        self.assert_gone_at_once(self.stop_wait(agent_id="agent-1"))
+
+    def test_stop_wait_no_lane_is_silent(self):
+        self.assert_gone_at_once(self.stop_wait(cwd="/"))
+
+    def test_stop_wait_no_box_is_silent(self):
+        os.remove(os.path.join(self.h, "msg.conf"))
+        self.assert_gone_at_once(self.stop_wait())
+
+    def test_stop_wait_outside_lanes_setting_is_silent(self):
+        with open(os.path.join(self.h, "msg.conf"), "w") as f:
+            f.write("service=box\nlanes=lane-z\n")
+        self.assert_gone_at_once(self.stop_wait())
+
+    def test_stop_wait_when_the_lanes_waiter_lives_is_silent(self):
+        first = self.start("lane-a", "--deadline", "30")
+        self.still(first, 1)
+        self.assert_gone_at_once(self.stop_wait())
+        self.assertIsNone(first.poll())
 
 
 if __name__ == "__main__":

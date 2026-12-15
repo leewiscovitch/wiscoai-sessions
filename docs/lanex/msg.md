@@ -6,14 +6,14 @@ each command, the exit codes, the table. Design `docs/superpowers/specs/2026-12-
 checks it. A change to a command changes this document in the same commit. Names are neutral (`lane-a`,
 `host-a`, the service `box`).
 
-Built so far: `init`, `status` (the plan's Task 1), `send`, `read`, `ack`, `list` and `coordinator` (Task 2).
-`watch`, `hook` and `wait` come in its Tasks 3 to 5, and this document with them.
+Built: `init`, `status` (the plan's Task 1), `send`, `read`, `ack`, `list` and `coordinator` (Task 2), `watch`
+(Task 3), `hook` (Task 4), `wait`, `send --wait`, the hook `Stop-wait` and `lanex-watch`'s lines (Task 5).
 
 ## For every command
 
 - **Exit codes** (as `lanex`): 0 done; 1 refused; 2 usage (an unknown command, a wrong argument); 3 its own state
   (no box here, `msg.conf` without `service=`, the database cannot be reached or refused a statement); 4 not shown
-  in time (`send --wait`, Task 5)
+  in time (`send --wait`), or `wait`'s deadline
 - **An error is one line** on stderr, `lanex msg: <what>`, never a traceback. One that is about the database names
   the service: `lanex msg: the database cannot be reached (service box): <psql's last line>`
 - **No box here.** With no `$LANEX_HOME/msg.conf` every command prints `lanex msg: no box here` and exits 3 (every
@@ -86,7 +86,7 @@ else `sessions/$CLAUDE_CODE_SESSION_ID` (`lane=<lane>`); else the lane of `inbox
 - *unshown:* not shown yet and not expired (`expires` empty or in the future)
 - *unread:* unshown, or wants an acknowledgement and `acked` is empty
 
-## `lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] <lane> <body|->`
+## `lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] [--wait <s>] <lane> <body|->`
 
 Stores a message and prints its id. `<lane>` is a lane's name or `coordinator`; the body `-` is read from stdin.
 `--kind` is `note` (default), `question`, `answer`, `task` or `nudge`; `--urgency` is `next` (default) or `later`.
@@ -94,7 +94,10 @@ Stores a message and prints its id. `<lane>` is a lane's name or `coordinator`; 
 - A body is 1 to 4,000 characters (exit 2 otherwise, no row); `--owner-words` at most 1,000, the words the owner
   said to the sending session, quoted, never anyone else's
 - Refused (exit 1, no row): sending as `owner`, to `owner`, `--urgency stop` (`stop is not built yet (step 5)`),
-  `--reply-to` an id that does not exist. `--wait` is exit 2 `not built yet` until Task 5
+  `--reply-to` an id that does not exist
+- `--wait <s>` (whole seconds): after the id is printed, it asks twice a second whether the message is shown; exit 0
+  when it is within `<s>`, 4 when not (the id printed either way). Shown, not acknowledged: a question's answer is
+  a message of its own
 - Not a known lane (when `inbox/.lanes` lists any): the message is stored and one stderr line says
   `<lane> is not a lane here: the message waits`; a stopped lane: `<lane> is stopped: the message waits for its next
   session`. Exit 0 both
@@ -241,6 +244,70 @@ What goes wrong: nothing shown in a lane's session: `lanex msg list --unread` fr
 message is there; then `sessions/<id>` or `.lanes` does not name the lane (`lanex msg watch --once` writes
 `.lanes`), or `lanes=` fences it out, or the hooks' lines are not in the settings. Shown in a tool call's text only
 at the turn's end: the watcher is dead (`lanex msg status`), so the flag never came.
+
+## An idle session: `lanex msg wait [<lane>] [--deadline <s>]` and the hook `Stop-wait`
+
+A session that ended its turn calls no hook until something starts a turn. The **waiter** is that something:
+
+- **`lanex msg wait [<lane>] [--deadline <s>]`** (the lane: the argument, else the lane of the command; the
+  deadline 7200 s by default) blocks until the lane has an unshown message (any urgency, `later` too), then prints
+  one line, `lanex msg: <n> for lane <lane>: lanex msg read`, and exits 0. It **marks nothing**: the woken
+  session's own hooks (`UserPromptSubmit` at a wake) show the messages. Exit 4 at the deadline, no line; exit 1 at
+  once, `lanex msg: a waiter runs for lane <lane>`, when another waiter holds the lock `inbox/.waiter.<lane>`
+  (`flock`, held while it lives: one waiter a lane); exit 0 with no line when its parent process is gone (looked
+  at every round: the waiter of a session that ended must not keep the next session's waiter out); exit 3 with
+  no box
+- **How it looks:** at the flag `inbox/<lane>` twice a second (a file's existence: no `psql`). The flag there, it
+  asks the database for the lane's unshown count: more than none is the wake; none, the flag is stale, and it is
+  removed (only when older than the question) and waited past, so a stale flag never wakes a session in a loop.
+  With the watcher dead or never run (`inbox/.watch` missing or older than 180 s) it asks the database at its
+  start and every 30 s. A database that cannot be reached is asked again 30 s later
+- **The hook `Stop-wait`** (Task 0's form: `asyncRewake`): a second `Stop` entry in
+  `template/msg-hooks-settings.json`, `"asyncRewake": true`, `"timeout": 7300`. The session program runs it in the
+  background at every `Stop` (also when `stop_hook_active` is true: the turn a wake started ends with a `Stop` too,
+  and needs the next waiter). It is silent and gone at once (exit 0) in a job, for a subagent, with no box, no
+  lane, a lane `lanes=` leaves out, or when the lane's waiter lives (the lock decides: every `Stop` starts one).
+  Else it runs `wait`'s loop for the lane and, on a message, prints the `wait` line on **stderr** and exits **2**:
+  the program then starts a turn with that line. At 7200 s it ends with exit 0 (before the program's own
+  `timeout`); a session that is archived takes its waiter with it (Task 0)
+- **A waiter of a working session.** The waiter started at a turn's end lives on when the owner starts the next
+  turn. A message then is usually shown by that turn's hooks first (the waiter then finds nothing and waits on);
+  when the waiter is quicker, the wake comes while the session works, and `lanex msg read` shows nothing new.
+  A wasted line, never a lost message
+- **The fallback by rule** (no `asyncRewake`): a session that ends its turn to wait first starts `lanex msg wait`
+  as a background command; a background command's end wakes the session but shows nothing of its output, so the
+  rule says: at its end, `lanex msg read` (Task 6)
+
+By hand:
+
+```sh
+lanex msg wait lane-a --deadline 60; echo "exit $?"   # 0 and the line when lane-a has an unshown message, 4 at 60 s
+lanex msg send --wait 120 lane-a "is the host free?"   # the id; exit 0 once lane-a's session was shown it
+```
+
+What goes wrong: an idle session never wakes: no `Stop-wait` line in the settings (the template's two `Stop`
+entries), or the watcher is dead and the message came less than 30 s ago, or a waiter of an ended session still
+holds the lock (its parent is gone, so it ends within a second; `ls -l ~/.local/state/lanex/inbox/.waiter.*` and
+`fuser` on it show who holds it). A session woken again and again: a flag that keeps coming back with something
+unshown behind it that the session's hooks do not show (its lane by `sessions/<id>` differs from the waiter's):
+`lanex msg list --unread` from its worktree.
+
+## `lanex-watch`'s lines for the box
+
+The coordinator's watch (`bin/lanex-watch`) reads the box through `lanex-msg list <lane> --unread` and `lanex-msg
+status` (on the `PATH`, under `timeout 10`; missing or any exit but 0: no line, the watch as before), every round:
+
+| Line | When | The coordinator |
+|---|---|---|
+| `MESSAGE coordinator: <n> unread` | its own box holds unshown messages | `lanex msg read` |
+| `UNREAD <lane>: <id> <n> min` | the oldest unread message (unshown, or wanting an acknowledgement and not acked) for a lane running or waiting is older than `--unread` s (120; its time is a whole minute, counted from its end: up to 59 s late, never early) | the nudge: one line with no content, by the built-in `SendMessage` to the session's local name, else the session tools' `send_message` |
+| `WATCHER <host>: <n> min` | `status` says the host's watcher is dead (180 s) | tell the owner |
+
+The order of a round: `LEFT, WAITING, MESSAGE, UNREAD, PENDING, QUIET, OVER, WATCHER, FULL`. With `--carry`, the
+carry file also keeps what was told (`told MESSAGE <n>`, `told UNREAD <lane> <id>`, `told WATCHER`): no `MESSAGE`
+for the same or a lower count, no `UNREAD` for the same id, no `WATCHER` while it stands; a higher count, a new
+id, or a `WATCHER` that cleared and came back is told again, and a line behind them (`QUIET`) is printed. `--once`
+(a host's timer) has `WATCHER` as a standing line and never `MESSAGE` or `UNREAD`.
 
 ## The table
 

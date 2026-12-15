@@ -26,6 +26,20 @@ else
 fi
 F
 chmod +x "$dir/bin/lanex"
+cat > "$dir/bin/lanex-msg" <<'F'
+#!/usr/bin/env bash
+# fake: with no $FAKE/msg folder, no box (exit 3); `list <lane> --unread` prints $FAKE/msg/list-<lane>, `status`
+# prints $FAKE/msg/status; $FAKE/msg/rc, when there, is the exit code of every call
+[ -d "$FAKE/msg" ] || { echo "lanex msg: no box here" >&2; exit 3; }
+echo "$*" >> "$FAKE/msg/calls"
+case ${1:-} in
+  list) [ "${3:-}" = --unread ] && cat "$FAKE/msg/list-$2" 2> /dev/null ;;
+  status) cat "$FAKE/msg/status" 2> /dev/null ;;
+esac
+[ -e "$FAKE/msg/rc" ] && exit "$(cat "$FAKE/msg/rc")"
+exit 0
+F
+chmod +x "$dir/bin/lanex-msg"
 export FAKE=$dir PATH="$dir/bin:$PATH"
 export LANEX_WATCH_TRANSCRIPTS=$dir/tr LANEX_WATCH_PROC=$dir/proc
 mkdir -p "$dir/tr/p" "$dir/proc"
@@ -236,4 +250,108 @@ out=$(quick); [ "$out" = DEADLINE ] || miss "a record that cannot be read: '$out
 head -c 100 /dev/urandom > "$dir/chains/a"
 out=$(quick); [ "$out" = DEADLINE ] || miss "a binary record: '$out'"
 rm -f "$dir/chains/a"
+# ---- MESSAGE, UNREAD, WATCHER (the message box, through the stand-in lanex-msg)
+rm -rf "$dir"/lanes/* "$dir"/chains/* "$dir"/tr/p/* "$dir"/proc/* "$st" "$dir/msg"
+mkdir "$dir/msg"
+msgline() { # <id> <seconds ago> <to> [<state>]: a line as `lanex msg list` prints it
+  echo "$1 $(date -u -d "$2 seconds ago" '+%F %H:%M') lane-x -> $3 note next ${4:-unshown} hello"
+}
+status_ok() { printf 'service: box\ndatabase: reachable\nschema: 1\nwatcher: %s\nunread: 0\n' "$1" > "$dir/msg/status"; }
+status_ok "12 s ago"
+set_lane a running x 0 /w/r-a; transcript sa /w/r-a 1
+out=$(quick); [ "$out" = DEADLINE ] || miss "box, nothing: '$out'"
+msgline 7 10 coordinator > "$dir/msg/list-coordinator"; msgline 8 5 coordinator >> "$dir/msg/list-coordinator"
+msgline 6 10 coordinator shown >> "$dir/msg/list-coordinator"
+out=$(quick); [ "$out" = "MESSAGE coordinator: 2 unread" ] || miss "message: '$out'"
+rm -f "$dir/msg/list-coordinator"
+msgline 3 200 a > "$dir/msg/list-a"
+out=$(quick); case $out in "UNREAD a: 3 "[23]" min") ;; *) miss "unread 200 s: '$out'" ;; esac
+msgline 3 60 a > "$dir/msg/list-a"
+out=$(quick); [ "$out" = DEADLINE ] || miss "unread 60 s: '$out'"
+msgline 3 150 a > "$dir/msg/list-a"
+out=$(quick --unread 30); case $out in "UNREAD a: 3 "[12]" min") ;; *) miss "--unread 30: '$out'" ;; esac
+msgline 3 200 a shown > "$dir/msg/list-a"
+out=$(quick); case $out in "UNREAD a: 3 "[23]" min") ;; *) miss "unread, shown not acked: '$out'" ;; esac
+set_lane a stopped x 0 /w/r-a
+out=$(quick); [ "$out" = DEADLINE ] || miss "unread for a stopped lane: '$out'"
+set_lane a running x 0 /w/r-a; rm -f "$dir/msg/list-a"
+status_ok "dead (5 min)"
+out=$(quick); [ "$out" = "WATCHER $(hostname): 5 min" ] || miss "watcher: '$out'"
+status_ok "none"
+out=$(quick); [ "$out" = DEADLINE ] || miss "watcher none: '$out'"
+# the order: WAITING, MESSAGE, UNREAD, PENDING, QUIET, OVER, WATCHER, FULL
+status_ok "2 s ago"; msgline 3 200 a > "$dir/msg/list-a"
+set_lane b running x 0 /w/r-b; transcript sb /w/r-b 1
+mv "$dir/msg/list-a" "$dir/msg/list-a.away"
+( sleep 1; echo "waiting 2026-01-01T00:00:00Z /w/r-b q?" > "$dir/lanes/b"; msgline 7 10 coordinator > "$dir/msg/list-coordinator" ) &
+out=$(timeout 30 "$watch" --interval 1 --deadline 10); wait
+[ "$out" = "WAITING b: q?" ] || miss "order, waiting first: '$out'"
+mv "$dir/msg/list-a.away" "$dir/msg/list-a"
+status_ok "dead (5 min)"
+rm -f "$dir/lanes/b"
+out=$(quick); [ "$out" = "MESSAGE coordinator: 1 unread" ] || miss "order, message: '$out'"
+rm -f "$dir/msg/list-coordinator"
+set_lane p open starting 4
+out=$(quick); case $out in "UNREAD a: 3 "[23]" min") ;; *) miss "order, unread before pending: '$out'" ;; esac
+rm -f "$dir/msg/list-a"
+out=$(quick); [ "$out" = "PENDING p: 4 min" ] || miss "order, pending before watcher: '$out'"
+rm -f "$dir/lanes/p"
+over_rec a 2 7
+out=$(quick); [ "$out" = "OVER a: 7 min past its limit" ] || miss "order, over before watcher: '$out'"
+rm -f "$dir/chains/a"
+proc 100 claude remote-control --capacity 2
+( sleep 1; proc 201 claude --sdk-url x --session-id y1 ) &
+out=$(timeout 30 "$watch" --interval 1 --deadline 4); wait
+[ "$out" = "WATCHER $(hostname): 5 min" ] || miss "order, watcher before full: '$out'"
+rm -rf "$dir"/proc/*
+# --once: WATCHER stands, MESSAGE and UNREAD never
+rm -f "$st"
+msgline 7 10 coordinator > "$dir/msg/list-coordinator"; msgline 3 200 a > "$dir/msg/list-a"
+out=$(once); [ "$out" = "WATCHER $(hostname): 5 min" ] || miss "once, watcher: '$out'"
+out=$(once); [ -z "$out" ] || miss "once, watcher again: '$out'"
+status_ok "3 s ago"
+out=$(once); [ "$out" = "CLEAR WATCHER $(hostname):" ] || miss "once, watcher cleared: '$out'"
+# --carry: told once
+rm -f "$cy" "$dir/msg/list-a" "$dir/msg/list-coordinator"; status_ok "3 s ago"
+msgline 7 10 coordinator > "$dir/msg/list-coordinator"
+out=$(quick --carry "$cy"); [ "$out" = "MESSAGE coordinator: 1 unread" ] || miss "carry, message: '$out'"
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry, the same count: '$out'"
+grep -qx 'a running' "$cy" || miss "carry, the lanes kept: '$(cat "$cy")'"
+msgline 8 5 coordinator >> "$dir/msg/list-coordinator"
+out=$(quick --carry "$cy"); [ "$out" = "MESSAGE coordinator: 2 unread" ] || miss "carry, a higher count: '$out'"
+rm -f "$dir/msg/list-coordinator"
+msgline 3 200 a > "$dir/msg/list-a"
+out=$(quick --carry "$cy"); case $out in "UNREAD a: 3 "[23]" min") ;; *) miss "carry, unread: '$out'" ;; esac
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry, the same id: '$out'"
+msgline 4 200 a > "$dir/msg/list-a"
+out=$(quick --carry "$cy"); case $out in "UNREAD a: 4 "[23]" min") ;; *) miss "carry, a new id: '$out'" ;; esac
+status_ok "dead (4 min)"
+out=$(quick --carry "$cy"); [ "$out" = "WATCHER $(hostname): 4 min" ] || miss "carry, watcher: '$out'"
+status_ok "dead (5 min)"
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry, watcher standing: '$out'"
+transcript sa /w/r-a 40; set_lane a running x 50 /w/r-a
+out=$(quick --carry "$cy"); [ "$out" = "QUIET a: 40 min" ] || miss "carry, quiet behind them: '$out'"
+transcript sa /w/r-a 1; set_lane a running x 0 /w/r-a
+status_ok "2 s ago"
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry, watcher cleared: '$out'"
+status_ok "dead (6 min)"
+out=$(quick --carry "$cy"); [ "$out" = "WATCHER $(hostname): 6 min" ] || miss "carry, watcher back: '$out'"
+# a message told while a lane's LEFT was printed first is still told by the next run
+rm -f "$cy" "$dir/msg/list-a"; status_ok "2 s ago"
+set_lane b running x 0 /w/r-b; transcript sb /w/r-b 1
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry, start: '$out'"
+set_lane b stopped; msgline 9 10 coordinator > "$dir/msg/list-coordinator"
+out=$(quick --carry "$cy"); [ "$out" = "LEFT b: running -> stopped" ] || miss "carry, left first: '$out'"
+out=$(quick --carry "$cy"); [ "$out" = "MESSAGE coordinator: 1 unread" ] || miss "carry, the message after: '$out'"
+rm -f "$dir/lanes/b" "$dir/msg/list-coordinator"
+# no box: exit 3, or lanex-msg missing; nothing said
+msgline 3 200 a > "$dir/msg/list-a"; status_ok "dead (5 min)"
+echo 3 > "$dir/msg/rc"
+out=$(quick 2>&1); [ "$out" = DEADLINE ] || miss "box exit 3: '$out'"
+rm -f "$dir/msg/rc"
+mv "$dir/bin/lanex-msg" "$dir/lanex-msg.away"
+out=$(PATH="$dir/bin:/usr/bin:/bin" quick 2>&1); [ "$out" = DEADLINE ] || miss "no lanex-msg: '$out'"
+mv "$dir/lanex-msg.away" "$dir/bin/lanex-msg"
+rm -rf "$dir/msg"
+"$watch" --unread x 2> /dev/null; [ $? -eq 2 ] || miss "bad --unread exit"
 exit $fail

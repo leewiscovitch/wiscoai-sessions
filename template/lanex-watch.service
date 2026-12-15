@@ -9,7 +9,7 @@ Description=lanex-watch: one round of the lanes' watch
 
 [Service]
 Type=oneshot
-# lanex and lanex-watch must be on this PATH
+# lanex and lanex-watch must be on this PATH; lanex-msg too for the WATCHER line (none: no such line)
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 StateDirectory=lanex-watch
 ExecStart=/bin/bash -c 'lanex-watch --once --state "$STATE_DIRECTORY/state" --pending 600 --quiet 2700 | while IFS= read -r l; do if [ -n "$LANEX_WATCH_SEND" ]; then "$LANEX_WATCH_SEND" "$l"; else echo "$l"; fi; done'

@@ -5,8 +5,9 @@
   lanex msg init      make the box's tables and trigger in the database msg.conf names (idempotent); prints
                       `schema <n>`
   lanex msg status    can the database be reached, the schema, the watcher's age, the unread count
-  lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] <lane> <body|->
-                      store a message for a lane (or `coordinator`); prints its id
+  lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] [--wait <s>] <lane> <body|->
+                      store a message for a lane (or `coordinator`); prints its id. --wait <s>: then wait until it
+                      is shown: exit 0 when it is within <s> seconds, 4 when not
   lanex msg read [--all]
                       show this lane's unshown messages (--all: also the shown ones still unacknowledged), once
   lanex msg ack <id> [note]
@@ -18,14 +19,20 @@
   lanex msg watch [--once] [--sweep <s>]
                       the host's watcher: a new message becomes the flag inbox/<lane> within about a second;
                       --once: one sweep, then exit (the tests, a look by hand)
+  lanex msg wait [<lane>] [--deadline <s>]
+                      the idle session's waiter: block until the lane has an unshown message, then print
+                      `lanex msg: <n> for lane <lane>: lanex msg read` and exit 0; exit 4 at the deadline (default
+                      7200), 1 at once when another waiter of the lane lives, 0 with no line when its parent process
+                      is gone. Marks nothing shown
   lanex msg --help    this text
 
   lanex-msg hook <event>
                       the session program's hooks (SessionStart, CwdChanged, UserPromptSubmit, PostToolUse,
                       PostToolUseFailure, Stop): the input on stdin, the answer as JSON on stdout, always exit 0
-
-Built so far: init, status (Task 1), send, read, ack, list, coordinator (Task 2), watch (Task 3), hook (Task 4).
-wait comes in the plan's Task 5.
+  lanex-msg hook Stop-wait
+                      the second Stop hook, run with asyncRewake: silent and exit 0 at once in a job, for a subagent,
+                      with no box, no lane, a lane msg.conf's lanes= leaves out, or when the lane's waiter lives;
+                      else wait's loop, and on a message its line on stderr and exit 2 (the wake)
 
 Who is who (the lane of a command): `coordinator` when sessions/coordinator names $CLAUDE_CODE_SESSION_ID; else
 $LANEX_LANE (`coordinator` there without the mark is refused); else sessions/<session id>; else the lane of
@@ -36,8 +43,8 @@ Settings: $LANEX_HOME/msg.conf (LANEX_HOME defaults to ~/.local/state/lanex), `k
                                         certificate) hold the host, the check and the password
   lanes=<lane>,<lane>                   optional: the hooks act for these lanes only (a trial on one lane)
 
-Exit codes (as lanex): 0 done, 1 refused, 2 usage, 3 its own state (no box here, the database cannot be
-reached, msg.conf without service=), 4 not shown in time.
+Exit codes (as lanex): 0 done, 1 refused (a waiter of the lane runs), 2 usage, 3 its own state (no box here, the
+database cannot be reached, msg.conf without service=), 4 not shown in time (send --wait, wait's deadline).
 
 What it carries and why:
 - With no msg.conf every command says `lanex msg: no box here` and exits 3 (and every hook is silent): a project
@@ -60,6 +67,12 @@ What it carries and why:
   commits, so a message may be shown twice, never marked shown and lost. It never exits but 0 and never writes
   on stderr: a failure is a line in $LANEX_HOME/msg.log. Silent in a job (SLURM_JOB_ID), for a subagent
   (agent_id), with no msg.conf, for a lane msg.conf's lanes= leaves out
+- An idle session is woken by a waiter (wait, or the hook Stop-wait): it watches the lane's flag inbox/<lane>
+  twice a second, and asks the database only when the flag is there (a flag with nothing unshown behind it is
+  removed and waited past, so a stale flag never wakes a session in a loop) or, with the watcher dead or never
+  run, every 30 s. One waiter a lane, by flock on inbox/.waiter.<lane>, never by a look at processes. A waiter
+  whose parent is gone ends (it would keep the next session's waiter out); it never marks anything shown: the
+  woken session's own hooks show the messages
 - Python with the standard library only, as bin/jobx and bin/docsx: quoting text into SQL and reading a hook's JSON
   are both unsafe in bash
 """
@@ -76,7 +89,8 @@ import threading
 import time
 
 USAGE = ("usage: lanex msg init | status | send [opts] <lane> <body> | read [--all] | ack <id> [note] |"
-         " list [<lane>] [--unread] [--since <time>] [--sent] | coordinator | watch [--once] [--sweep <s>] | --help")
+         " list [<lane>] [--unread] [--since <time>] [--sent] | coordinator | watch [--once] [--sweep <s>] |"
+         " wait [<lane>] [--deadline <s>] | --help")
 
 SCHEMA = 1
 
@@ -545,12 +559,16 @@ def take_value(args, i, name):
 def cmd_send(args):
     opts = {"kind": "note", "urgency": "next", "reply": "", "words": ""}
     pos = []
-    wait = False
+    wait = None
     i = 0
     while i < len(args):
         a = args[i]
         if a == "--wait":
-            wait = True
+            wait = take_value(args, i, a)
+            if not wait.isdigit():
+                die(2, "--wait takes whole seconds")
+            wait = int(wait)
+            i += 1
         elif a in ("--kind", "--urgency", "--reply-to", "--owner-words"):
             key = {"--kind": "kind", "--urgency": "urgency", "--reply-to": "reply", "--owner-words": "words"}[a]
             opts[key] = take_value(args, i, a)
@@ -564,8 +582,6 @@ def cmd_send(args):
         die(2, USAGE)
     to, body = pos
     settings = conf()
-    if wait:
-        die(2, "--wait is not built yet (Task 5)")
     if opts["kind"] not in KINDS:
         die(2, f"--kind is one of {', '.join(KINDS)}")
     if opts["urgency"] not in URGENCIES:
@@ -590,7 +606,8 @@ def cmd_send(args):
                                         "reply": opts["reply"], "words": opts["words"]})
     if not rows:
         die(1, f"no message {opts['reply']} to reply to")
-    print(rows[0]["id"])
+    mid = rows[0]["id"]
+    print(mid, flush=True)
     if to != "coordinator":
         known = {name: state for name, _, state in read_lanes()}
         if known:
@@ -598,7 +615,27 @@ def cmd_send(args):
                 print(f"{to} is not a lane here: the message waits", file=sys.stderr)
             elif known[to] == "stopped":
                 print(f"{to} is stopped: the message waits for its next session", file=sys.stderr)
+    if wait is not None:
+        return 0 if shown_within(settings, mid, wait) else 4
     return 0
+
+
+SHOWN_SQL = "select json_build_object('shown', shown is not null) from messages where id = :'id'::bigint;"
+
+
+def shown_within(settings, mid, seconds):
+    """True when message `mid` is shown within `seconds` (asked twice a second; a failed look is no answer)."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            rows = sql(SHOWN_SQL, {"id": mid}, 5, settings=settings)
+            if rows and rows[0]["shown"]:
+                return True
+        except (BoxDown, BoxError):
+            pass
+        if time.monotonic() >= end:
+            return False
+        time.sleep(min(0.5, max(0.0, end - time.monotonic())))
 
 
 def cmd_read(args):
@@ -970,6 +1007,109 @@ def cmd_watch(args):
     return 0
 
 
+# ---- the waiter ----------------------------------------------------------------------------------------------
+
+WAIT_DEADLINE = 7200      # seconds a waiter waits by default
+WAIT_TICK = 0.5           # seconds between two looks at the flag
+WAIT_ASK = 30             # seconds between two looks at the database with the watcher dead (or after a failed one)
+
+COUNT_SQL = r"""
+select json_build_object('n', count(*)) from messages where to_lane = :'lane' and @UNSHOWN@;
+""".replace("@UNSHOWN@", UNSHOWN)
+
+
+def take_waiter(lane):
+    """The lane's waiter lock (an open file holding flock on inbox/.waiter.<lane>), or None when another holds it."""
+    inbox = os.path.join(lanex_home(), "inbox")
+    os.makedirs(inbox, exist_ok=True)
+    lock = open(os.path.join(inbox, f".waiter.{lane}"), "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        return None
+    return lock
+
+
+def watcher_alive():
+    try:
+        with open(os.path.join(lanex_home(), "inbox", ".watch"), encoding="utf-8") as f:
+            return time.time() - int(f.read().strip()) <= WATCH_DEAD
+    except (OSError, ValueError):
+        return False
+
+
+def wait_loop(lane, settings, deadline):
+    """Wait for an unshown message for `lane`: its count (> 0), None at the deadline, 0 when the parent is gone."""
+    parent = os.getppid()
+    flag = os.path.join(lanex_home(), "inbox", lane)
+    end = time.monotonic() + deadline
+    next_ask = 0.0              # a look at the database at the start when the watcher is dead
+    while True:
+        if os.getppid() != parent:
+            return 0
+        now = time.monotonic()
+        if now >= end:
+            return None
+        flagged = os.path.exists(flag)
+        if flagged or (now >= next_ask and not watcher_alive()):
+            asked = time.time()
+            try:
+                rows = sql(COUNT_SQL, {"lane": lane}, 5, settings=settings)
+                n = rows[0]["n"] if rows else 0
+                next_ask = time.monotonic() + WAIT_ASK
+            except (BoxDown, BoxError):
+                n = 0
+                next_ask = time.monotonic() + WAIT_ASK
+                if flagged:     # the flag cannot be checked: look again in WAIT_ASK s, not twice a second
+                    time.sleep(max(0.0, min(WAIT_ASK, end - time.monotonic())))
+                    continue
+            if n > 0:
+                return n
+            if flagged:
+                remove_flag(lane, older_than=asked)
+        time.sleep(max(0.0, min(WAIT_TICK, end - time.monotonic())))
+
+
+def wait_line(lane, n):
+    return f"lanex msg: {n} for lane {lane}: lanex msg read\n"
+
+
+def cmd_wait(args):
+    lane = ""
+    deadline = WAIT_DEADLINE
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--deadline":
+            value = take_value(args, i, a)
+            if not value.isdigit():
+                die(2, "--deadline takes whole seconds")
+            deadline = int(value)
+            i += 1
+        elif a.startswith("--") or lane:
+            die(2, USAGE)
+        else:
+            lane = a
+        i += 1
+    settings = conf()
+    lane = lane or my_lane()
+    if not LANE_NAME.match(lane):
+        die(2, f"{lane!r} is not a lane's name")
+    try:
+        lock = take_waiter(lane)
+    except OSError as e:
+        die(3, f"cannot write in the inbox: {e.strerror}")
+    if lock is None:
+        die(1, f"a waiter runs for lane {lane}")
+    n = wait_loop(lane, settings, deadline)
+    if n is None:
+        return 4
+    if n:
+        sys.stdout.write(wait_line(lane, n))
+    return 0
+
+
 # ---- the hooks -----------------------------------------------------------------------------------------------
 
 HOOK_ANSWER = 0.85        # seconds from the process's own start (Python's start counts: under load it alone can
@@ -1124,11 +1264,52 @@ def process_age():
         return 0.0
 
 
+def stop_wait():
+    """The hook Stop-wait (asyncRewake): the lane's waiter for an idle session. 2 and the wait line on stderr on a
+    message (the wake); else 0, silent."""
+    if os.environ.get("SLURM_JOB_ID"):
+        return 0
+    settings = hook_conf()
+    if settings is None:
+        return 0
+    try:
+        data = json.loads(sys.stdin.read() or "null")
+    except ValueError:
+        return 0
+    if not isinstance(data, dict) or data.get("agent_id"):
+        return 0
+    session = data.get("session_id")
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    if not isinstance(session, str) or not safe_id(session):
+        return 0
+    lane = hook_lane(session, cwd)
+    if not lane or not LANE_NAME.match(lane):
+        return 0
+    fence = {x.strip() for x in settings.get("lanes", "").split(",") if x.strip()}
+    if fence and lane not in fence:
+        return 0
+    lock = take_waiter(lane)
+    if lock is None:
+        return 0
+    n = wait_loop(lane, settings, WAIT_DEADLINE)
+    if not n:
+        return 0
+    sys.stderr.write(wait_line(lane, n))
+    return 2
+
+
 def cmd_hook(args):
     """The session program's hooks: never more than about a second, never exit 2, never a word on stderr. Any
-    failure is one line in $LANEX_HOME/msg.log and exit 0."""
+    failure is one line in $LANEX_HOME/msg.log and exit 0. Stop-wait is the exception: it waits, and exits 2 with
+    a line on stderr to wake its session."""
     start = time.monotonic() - process_age()
     event = args[0] if args else ""
+    if event == "Stop-wait":
+        try:
+            return stop_wait()
+        except BaseException as e:
+            hook_log(event, f"{type(e).__name__}: {e}")
+            return 0
     try:
         hook_body(event, start)
     except BaseException as e:      # SystemExit too: a hook never exits but 0
@@ -1138,7 +1319,7 @@ def cmd_hook(args):
 
 COMMANDS = {"init": cmd_init, "status": cmd_status, "send": cmd_send, "read": cmd_read, "ack": cmd_ack,
             "list": cmd_list, "coordinator": cmd_coordinator, "watch": cmd_watch,
-            "hook": cmd_hook}
+            "hook": cmd_hook, "wait": cmd_wait}
 
 
 def main(argv):
