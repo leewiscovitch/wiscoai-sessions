@@ -5,7 +5,7 @@ The session the owner drives lanes through, named by `lanex coordinator name` (d
 ## What it is
 
 - **One coordinator** on the main host drives the lanes: opens, starts, reports, tidies. 
-- **A new coordinator** runs `lanex coordinator set <its own session id>`.
+- **A new coordinator** runs `lanex coordinator set <its own session id>` and `lanex msg coordinator`.
 - **The board.** "Update?" and "what needs me?": read `lanex` and the sessions it started (`list_sessions`, its
   children), not transcripts.
 - **Starting a lane:** `lanex open <lane> --repo <path>`, then `create_session` at the lane's place, on the task's
@@ -19,9 +19,9 @@ The session the owner drives lanes through, named by `lanex coordinator name` (d
   the model is the same and it has done fewer than three tasks; else a fresh one. A restarted or re-sent task refreshes the lane's state (`lanex state <lane> running "..."`), or `QUIET` fires on the old time.
 - **Queued work:** `lanex state <lane> open "<condition>"`; start it when it holds.
 - **Reports** are the board and the log. `bin/lanex-watch --carry <file>` runs in the background, restarted first after each wake (behind a call that asks the owner it starts at his answer), and
-  wakes the coordinator when a lane stops, disappears, starts waiting, never attached (`PENDING`), went quiet (`QUIET`: look with `get_session`, then one `send_message` or tell the owner) or the places run out (`FULL`); pass on that lane's newest log entry in a line. A handled `PENDING` or `QUIET` changes the board (`open "starting"` anew or another note; a quiet lane answers or is set `waiting`), else the watch repeats it. **A waiting lane is addressed at once:** if its question is the owner's (the six reasons a session waits for him: irreversible, his hands or eyes, a choice its plan leaves open, outside its plan, money or credit, starting the next session), put it to him in the coordinator's own session as approve / edit / cancel and
-  relay the answer quoted, after `interrupt_session` (it closes a stray question box); otherwise answer the lane (`send_message`, the reason in a line) and tell him.
-- **Messages to running lanes:** safety or the owner's decision only.
+  wakes the coordinator with a line its head explains; pass on that lane's newest log entry in a line. `QUIET`: look with `get_session`, then one `lanex msg send` or tell the owner; it and `PENDING` repeat until the board changes. **A waiting lane is addressed at once:** if its question is the owner's (the six reasons a session waits for him: irreversible, his hands or eyes, a choice its plan leaves open, outside its plan, money or credit, starting the next session), put it to him in the coordinator's own session as approve / edit / cancel and
+  relay the answer: `lanex msg send <lane> --kind answer --owner-words "<his words>"` (only if said to you); otherwise answer the lane (`lanex msg send`, with the reason) and tell him.
+- **Messages to lanes:** `lanex msg send` (`--urgency later`: after the step). Session tools: on `UNREAD` an empty nudge; `interrupt_session` for safety only, a message first; box down: `send_message`, saying why.
 - **Tidying:** a finished session is archived when its lane stops or closes; while the owner is away (a call asking him holds the turn), at his next message, all at once. Conditions: nothing unpushed, its end on the board, its children reported; `lanex close <lane>` from the main checkout only when its
   session did not.
 - **Its own hand-over:** a fresh coordinator daily or past about 300k tokens. A log entry: the board as a table, what is queued and on what, running lanes, faults; the block says "the coordinator in a fresh

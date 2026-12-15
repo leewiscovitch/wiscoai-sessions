@@ -9,12 +9,12 @@ read-only; this repo follows its own rules.
 - **No value of any lab.** The repo is public and shared by every project that adopts it: no host name, address,
   user or repo name of the owner's but this repo's own. "The owner", not a name; neutral examples.
   `tests/no_lab_values_test.sh` guards it; `tests/rules_test.sh` guards the rule files and `template/` (their key
-  phrases, the six rule files at most 1625 words, nothing of one project). `rules/handover-start.md` is a seventh
+  phrases, the six rule files at most 1653 words, nothing of one project). `rules/handover-start.md` is a seventh
   file, not imported (a closing session that can start sessions reads it): at most 560 words, counted apart;
   `rules/coordinator.md` an eighth, not imported (the coordinator session reads it): at most 860, apart;
   `rules/chains.md` a ninth, not imported (a session that writes, approves or runs a chain reads it, and the
   coordinator): at most 600, apart. `rules/docs.md` is imported by a project that uses `docsx` (the seventh
-  imported file): at most 200 words, counted apart, so the six stay at 1625. `bin/lanex-chain` (beside
+  imported file): at most 200 words, counted apart, so the six stay at 1653. `bin/lanex-chain` (beside
   `bin/lanex-watch`, which gains `OVER` for it) checks a chain: `show`, `approve`, `begin`, `end`, `stop`, `answer`, `cancel`, `status`; its tests are
   `tests/lanex_chain_test.sh`, plan `docs/superpowers/plans/2026-12-10-chains.md`. `bin/jobx` (the chains design's
   engine 5: tasks, chains and scripts as Slurm jobs; Python, standard library, its head the rules it carries) came
@@ -55,8 +55,17 @@ read-only; this repo follows its own rules.
   contract is `docs/docsx/commands.md` (each command, exit codes, `.docsx.toml`, `.docsx-known`, references). Its
   plan is in the owner's lab repo (Part 1 of the docs plan, Tasks 1 to 3 done)
 - **`bin/lanex-msg`** (reached as `lanex msg`) is the message box between sessions in a PostgreSQL database: `init`,
-  `status`, `send`, `read`, `ack`, `list`, `coordinator`, `watch` (its unit `template/lanex-msg-watch.service`), `hook <event>` (its lines `template/msg-hooks-settings.json`), `wait` and the hook `Stop-wait` (the idle session's waiter, `asyncRewake`), `send --wait` so far; `bin/lanex-watch` reads it for `MESSAGE`, `UNREAD`, `WATCHER` (plan `docs/superpowers/plans/2026-12-14-msgbus.md`; Python,
-  standard library, its head the rules it carries). Its contract is `docs/lanex/msg.md`; its tests
+  `status`, `send`, `read`, `ack`, `list`, `coordinator`, `watch` (its unit `template/lanex-msg-watch.service`), `wait`. A lane reports and answers through it (`rules/lanes.md`: `lanex msg send coordinator`, `lanex msg ack`), the
+  coordinator relays the owner's answer and writes to lanes through it (`rules/coordinator.md`: `--kind answer
+  --owner-words`, only for words the owner said to that session); the session tools stay for the nudge, for safety
+  and for a box that is down. **The hooks** (`hook <event>`, their lines `template/msg-hooks-settings.json`) show a
+  lane's messages at a session's start, a prompt, a tool call's end and a turn's end, within a second or not at all;
+  the hook `Stop-wait` (`asyncRewake`) is the idle session's waiter, `send --wait` tells the sender whether it was
+  shown. **The watcher** (`watch`, one a host) turns a new row into the flag the hooks look at. **The watch's lines:**
+  `bin/lanex-watch` reads the box for `MESSAGE` (the coordinator's own box), `UNREAD` (a lane's message not read in
+  time: the nudge) and `WATCHER` (a host's watcher is dead), and its head says what the coordinator does with every
+  line (plan `docs/superpowers/plans/2026-12-14-msgbus.md`, the rules its Task 6; Python, standard library, its head
+  the rules it carries). Its contract is `docs/lanex/msg.md`; its tests
   `tests/lanex_msg_test.py` (a throwaway cluster by `initdb`), run by `tests/lanex_msg_test.sh`. With no `msg.conf` it
   changes nothing
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design

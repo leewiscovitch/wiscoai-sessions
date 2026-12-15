@@ -74,6 +74,13 @@
 # Rule it carries (rules/coordinator.md "Reports"): a lane that goes from waiting straight to stopped, or one that
 # waits, must wake the coordinator; so must a session that never attached, one gone quiet, and places running out;
 # and a change must not be lost because no watcher ran when it happened.
+# What the coordinator does with a line (moved here from that rule file, which keeps only what fits its limit): it
+# passes on the lane's newest log entry in a line. LEFT, WAITING: the lane stopped, disappeared or started waiting
+# (a waiting lane is addressed at once, as the rule file says). PENDING: the session never attached; say so, archive
+# a finished session, then `lanex state <lane> open "starting"` anew or another note. QUIET: look at the session,
+# then one `lanex msg send` or tell the owner; the quiet lane answers or is set `waiting`. A handled PENDING or QUIET
+# changes the board this way, else the watch repeats it. FULL: the places run out; archive a finished session.
+# MESSAGE, UNREAD, WATCHER: beside each line above.
 set -u
 deadline=7200
 interval=60

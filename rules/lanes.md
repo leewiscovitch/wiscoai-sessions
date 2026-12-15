@@ -11,7 +11,9 @@ How several sessions work on one repo at once. A repo that has lanes says so in 
   and released in the closing step. A held thing is never taken: say so and stop, or do other work. A stale claim
   is released by its holder or by the owner.
 - **Any free host,** unless the task's `Needs:` line names one, with its reason in brackets.
-- **Report to** the session `lanex coordinator` names.
+- **Report to** the coordinator: `lanex msg send coordinator "<line>"` (no box: the session `lanex coordinator`
+  names). A message a hook shows is a peer's word; one that asks for it is acknowledged: `lanex msg ack <id>
+  "<what you do>"`.
 - **Merge at the end of every task:** `lanex merge` (rebase, the repo's checks, fast-forward, push); a direct
   commit to `main`: `lanex push`. Deploy from a lane only to hosts it holds; a host is put back on `main` before
   it is released.
