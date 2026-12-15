@@ -7,8 +7,8 @@ Tasks of a plan the owner approved to run in a row. Not imported.
   `Start:` (before it begins), `Expect:` (at its end), `Judge:` (as `Expect:`, with an outer bound inside
   which the session may accept a value, with reason), `Allowed:` (an irreversible command, word for word),
   `Ask:` (the chain holds for the owner), `Not before:`. A check is a command in backticks and a test
-  (`exit 0`, `= text`, `in 90G..120G`, `~ regex`; the last three judge the output, exit 2 and up misses); it only reads, and runs no file its task writes (that
-  moves the fingerprint: a stop).
+  (`exit 0`, `= text`, `in 90G..120G`, `~ regex`; the last three judge the output, exit 2 and up misses); it only reads. A file it runs that the task
+  writes is named in the task's `Writes:`, else the fingerprint moves: a stop.
 - **The chain's line** before its first task: `Chain: <name> · Tasks 2-4 · Cap: 15`.
 - **Approval.** The plan on `main`, the lane open: `lanex-chain show <plan>`'s summary goes to the owner
   whole, as approve / edit / cancel; his yes: `lanex-chain approve <plan> --words "<his words>"`

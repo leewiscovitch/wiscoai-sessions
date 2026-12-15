@@ -71,6 +71,45 @@ reads, so a file it reads must not change between the approval and the run witho
   ls-tree` would list the folder's entries instead of the folder, and a file added to it later (a new role)
   would not be pinned. Found and fixed on the same day.
 
+## A chain's own writes
+
+Added the same evening, after the chain that started all this stopped at its own work. Its Task 4 adds a row to
+the project's check script and also runs that script; its `Writes:` names it. `lanex-chain end 4` saw the
+script's hash change and said "the chain changed since it was approved". It would do that every time, and so
+would job 292's step 0, because the script was in the manifest's pins. The fingerprint is there so that a
+session cannot pass a gate by editing the check that judges it. A blanket "the task's own changes don't count"
+would remove exactly that guard. So the exemption is narrow:
+
+- **lanex-chain.** `begin`, once its gate has held, keeps the hash of every fingerprinted file (`<lane>.begin`
+  beside the record). At `end`, or at the owner's `approve --through` while the segment runs, a fingerprint that
+  differs passes only when all three hold:
+  - Each file that differs from that snapshot is named by the segment's own `Writes:` line. That line is part of
+    the approved, fingerprinted text, so a session cannot widen it.
+  - The file was there at `begin`. A file the segment made is taken as absent; a deleted file is never own.
+  - With those files at their `begin` hashes, the chain's fingerprint is the approved one. The plan's text and
+    every other file are unchanged.
+
+  On a pass, the history gets an `own` line naming the files, and their new contents become the approved ones for
+  the rest of the chain. A change from outside after the pass still stops the next `begin`.
+- **jobx step 0.** A pinned path that differs in the worktree is the chain's own when a step up to this one (an
+  earlier task, or this task's earlier attempt) names it in `Writes:` and main has not changed it since the
+  approved commit. Then the change is the lane's commits, not another lane's come in by a rebase. The run's output
+  says `step 0: written by the chain itself: <paths>`.
+
+Why that is safe enough:
+
+- **The owner approved the write.** The task's text, with its `Writes:` line, was approved, and the plan says what
+  the change is for.
+- **The change can only be the segment's.** `begin`'s gate held, so every file was the approved one when the
+  segment began, and one writer works in a lane's worktree. On the jobx side, main not having touched the path
+  rules out another lane.
+- **What is left.** A session could weaken the check it was approved to edit (a test script made to pass
+  everything). That is the same trust as any code the task writes. It shows: the history's `own` line and step 0's
+  note name the files. The commits outside `Writes:` stay a stop (jobx's gate out). No later check catches a
+  weakened check by itself: the lane's merge and the nightly full check both run the changed script. What catches
+  it is a person or a reviewer reading the diff, which the `own` line points at. A plan whose checks matter more than
+  that keeps its check scripts out of `Writes:`, and then any change to them stops the chain as before.
+
 ## For the coordinator
 
 A lane may merge while a chain runs when its changes touch none of the chain's pinned paths. The list is in the

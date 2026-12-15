@@ -3616,6 +3616,34 @@ class Jobx(unittest.TestCase):
         self.assertIn("pinned (a build chain: no step reaches a host): ansible/requirements.yml, ansible/roles/r, "
                       "tools/t.sh", r.stdout)
 
+    # == a chain's own writes at step 0 (lane chain-pins, 2026-12-14): a file an earlier step writes and a later one
+    # runs (a test table a task adds its row to) is the chain's own work, not a change since the approval
+    WPLAN = BPLAN.replace("Touches: file docs/records", "Writes: docs/log/*, tools/t.sh")
+
+    def test_step0_a_file_an_earlier_step_writes_is_the_chains_own(self):
+        self.cseed(self.WPLAN)
+        self.cchain(seeded=True)
+        self.assertIn("tools/t.sh", self.manifest()["pinned"])
+        self.wt_commit("tools/t.sh", "#!/bin/sh\n# a row added\ntrue\n")
+        r = self.run_job(1003)                            # Task 3, after Task 2, which writes tools/t.sh
+        self.assertIn("step 0: the approved chain", r.stdout, r.stdout + r.stderr)
+        self.assertIn("written by the chain itself: tools/t.sh", r.stdout)
+
+    def test_step0_a_file_only_a_later_step_writes_still_stops(self):
+        self.cseed(self.WPLAN)
+        self.cchain(seeded=True)
+        self.wt_commit("tools/t.sh", "#!/bin/sh\n# early\ntrue\n")
+        self.assert_step0_stop(self.run_job(1001), "tools/t.sh")      # Task 1 runs before Task 2 writes it
+
+    def test_step0_a_written_file_main_changed_too_stops(self):
+        self.cseed(self.WPLAN)
+        self.cchain(seeded=True)
+        self.push_plan("#!/bin/sh\n# another lane\ntrue\n", "tools/t.sh")
+        self.wt_commit("tools/t.sh", "#!/bin/sh\n# ours\ntrue\n")
+        r = self.run_job(1003)
+        self.assert_step0_stop(r, "tools/t.sh")
+        self.assertNotIn("written by the chain itself", r.stdout)
+
     def test_review_approved_with_no_manifest_is_held(self):
         # a chain approved before its manifest (lanex-chain approve by hand, or before Task 5): held for jobx approve
         r = self.cchain()

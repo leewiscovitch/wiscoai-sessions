@@ -164,7 +164,8 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   what was shown, and only that runs. (A fable review on 2026-12-14 found the ways round the first version.)
 - Step 0 of `run` (before the claims and the gate) for a job with an approval id: the manifest still has that id,
   the job's step worked out again from the plan in the worktree is the manifest's, `git diff <commit> -- <pinned>`
-  is empty, and each `Touches: guest` passes the settings' `guest_check` (a project's command: <name> <id>
+  is empty but for the chain's own writes (a path a step up to this one names in `Writes:`, which main has not
+  changed since the commit: a task that adds a row to a table a later task runs; own_writes), and each `Touches: guest` passes the settings' `guest_check` (a project's command: <name> <id>
   <node>, exit 0 it is that guest or it does not exist). Any failure: exit 7, "the chain changed since it was
   approved: <what>", the lane waiting, the hooks' stop; nothing claimed, nothing begun. An answered job is a job
   anew: it passes step 0 again. The gate out, for such a job: a claude job's permission denials are a stop (the
@@ -1564,6 +1565,26 @@ def pinned_changed(cwd, manifest, against=None):
     return r.stdout.split()
 
 
+def own_writes(cwd, manifest, step, changed):
+    """The pinned paths of <changed> that are the chain's own work: a `Writes:` pattern of a step up to this one
+    (an earlier task's, or this task's own earlier attempt) names it, and main has not changed it since the
+    approved commit (so the change is the lane's, not another lane's come in by a rebase). The owner approved
+    those steps to write it; a later step that runs it runs the chain's own work (docs/jobx/pins.md "A chain's own
+    writes"). A step's writes default to docs/log/*."""
+    steps = manifest.get("steps") or []
+    if not 0 <= step < len(steps):
+        return []
+    globs = {g for st in steps[:step + 1] for g in (st.get("writes") or [])}
+    cand = [p for p in changed if not p.startswith("(") and any(fnmatch.fnmatch(p, g) for g in globs)]
+    if not cand:
+        return []
+    r = run(["git", "diff", "--name-only", manifest["commit"], "origin/main", "--", *cand], cwd=cwd)
+    if r.returncode != 0:
+        return []
+    on_main = set(r.stdout.split())
+    return [p for p in cand if p not in on_main]
+
+
 # -- run -----------------------------------------------------------------------------------------------------
 RECAP = re.compile(r"^(\S+)\s+:\s+ok=\d+\s+changed=\d+\s+unreachable=(\d+)\s+failed=(\d+)")
 
@@ -2268,6 +2289,10 @@ class Runner:
                                   if (was or {}).get(k) != (cur or {}).get(k))
                     what.append(f"Task {s.get('task')}'s step differs from the approved one in: {', '.join(keys)}")
             changed = pinned_changed(self.wt, m)
+            own = own_writes(self.wt, m, i, changed) if changed else []
+            if own:
+                self.note("step 0: written by the chain itself: " + ", ".join(own))
+                changed = [p for p in changed if p not in own]
             if changed:
                 what.append("pinned files changed since the approved commit " + m["commit"][:12] + ": " +
                             ", ".join(changed))

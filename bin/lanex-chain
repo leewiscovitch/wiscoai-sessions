@@ -72,7 +72,9 @@
 # `file <path> <sha256>` per file of the plan's repo its check and Allowed: commands run (an executable named with
 # a slash, or a file after bash, sh, python3, python, perl, source or `.`; a file only read is the work's data). The
 # chain's is the sha256 of its `Chain:` line and its segments' fingerprints. Why: the owner approves the text he
-# saw, and a session must not pass a gate by editing a check or the script behind it (rules/chains.md).
+# saw, and a session must not pass a gate by editing a check or the script behind it (rules/chains.md). Except
+# what the segment was approved to write: a file its own `Writes:` names, changed since its begin (own_check; a
+# pass records it as `own` and takes its contents as approved for the rest of the chain; docs/jobx/pins.md).
 #
 # Exit codes: 0 done or pass; 1 refused or a miss; 2 usage or a malformed chain; 3 its own state failed;
 # 4 not yet; 5 needs the owner; 6 a judged value waits for a reason. Every message is one line on stderr
@@ -94,7 +96,7 @@ tmp=$(mktemp -d) || exit 3
 trap 'rm -rf "$tmp"' EXIT
 
 declare -A TASK_TITLE SEG_MODEL SEG_NEEDS SEG_LIMIT SEG_LIMIT_S SEG_PRINT SEG_FILES SEG_NAMES
-declare -A SEG_LINES SEG_ALLOWED SEG_ASK SEG_HAS_START SEG_CMDS
+declare -A SEG_LINES SEG_ALLOWED SEG_ASK SEG_HAS_START SEG_CMDS SEG_WRITES FH FH_SUB
 PLAN_TASKS=()
 CHAIN_LINES=()
 CH_NAME='' CH_LINE='' CH_CAP='' CH_NOTIFY='' CH_PRINT=''
@@ -340,7 +342,8 @@ print_text() {
 compute_prints() {
   local n f line i
   local -a paths=() pins=()
-  local -A seen=() FH=()
+  local -A seen=()
+  FH=()
   declare -A SEG_FLIST=()
   for n in "${CH_TASKS[@]}"; do
     files_of "${SEG_CMDS[$n]}"
@@ -371,7 +374,12 @@ compute_prints() {
       printf '%s\n' "$TEXT"
       # shellcheck disable=SC2086
       for f in ${SEG_FLIST[$n]}; do
-        printf 'file %s %s\n' "$f" "${FH[$f]}"
+        # FH_SUB (own_check): a file taken at its hash from the segment's begin; "-" a file not there then
+        if [ -n "${FH_SUB[$f]+x}" ]; then
+          [ "${FH_SUB[$f]}" = - ] || printf 'file %s %s\n' "$f" "${FH_SUB[$f]}"
+        else
+          printf 'file %s %s\n' "$f" "${FH[$f]}"
+        fi
       done
     } > "$tmp/pin.$n"
     pins+=("$tmp/pin.$n")
@@ -396,6 +404,7 @@ parse_segment() {
   local n=$1 idx=$2 line entry val cmds='' names='' ref r rn rname i
   local expects=0 lines=''
   SEG_MODEL[$n]='' SEG_NEEDS[$n]='' SEG_LIMIT[$n]='' SEG_ALLOWED[$n]='' SEG_ASK[$n]='' SEG_HAS_START[$n]=0 SEG_NAMES[$n]=''
+  SEG_WRITES[$n]=''
   local re_off='^([[:space:]]+|[-*+][[:space:]]+)+(Start|Expect|Judge|Allowed|Ask|Not before)( [a-z0-9-]+)?:([[:space:]]|$)'
   segment_lines "$n"
   while IFS= read -r line; do
@@ -451,6 +460,17 @@ parse_segment() {
         [[ $val != *'`'* ]] || die 2 "Task $n: no backtick inside an Allowed: command: $line"
         SEG_ALLOWED[$n]+=$val$'\n'
         cmds+=$val$'\n'
+        ;;
+      Writes:*)
+        # what the task may commit (jobx's gate out reads the same line): a file its checks run that it writes
+        # may change under it (own_check); one pattern a line of SEG_WRITES, backticks and spaces dropped
+        val=${line#Writes:}
+        while IFS= read -r entry; do
+          entry=${entry//\`/}
+          entry=${entry#"${entry%%[![:space:]]*}"}
+          entry=${entry%"${entry##*[![:space:]]}"}
+          [ -z "$entry" ] || SEG_WRITES[$n]+=$entry$'\n'
+        done <<< "${val//,/$'\n'}"
         ;;
       Ask:*)
         val=${line#Ask:}
@@ -986,7 +1006,9 @@ cmd_approve() {
     [ "${REC[chain]}" = "$CH_NAME" ] || die 1 "lane $LANE has the chain ${REC[chain]} (state ${REC[state]:-?}): it ends first"
     # a running chain: a later approval only moves how far it reaches (approvals plan Task 1)
     if [ "${REC[state]}" = running ]; then
-      [ "$CH_PRINT" = "${REC[print]}" ] || die 1 "the chain changed since it was approved: cancel it, or let it stop, then approve it anew"
+      # a begun segment's own writes (own_check) are no change of the chain
+      [ "$CH_PRINT" = "${REC[print]}" ] || { [ -n "${REC[segment]:-}" ] && own_check "${REC[segment]}"; } \
+        || die 1 "the chain changed since it was approved: cancel it, or let it stop, then approve it anew"
       was=${REC[through]:-$last}
       seg_index "$through"
       k=$IDX
@@ -1035,6 +1057,7 @@ cmd_approve() {
   REC[through]=$through
   rec_save
   hist - approve "" "${CH_PRINT:0:12}${keep:+, kept the passes of: ${keep% }}${upto:+,$upto}" "$OPT_WORDS"
+  rm -f "$(snap_path)"     # a new approval: the files are the approved ones as they are now
   echo "chain $CH_NAME approved$upto in lane $LANE: fingerprint ${CH_PRINT:0:12}"
 }
 
@@ -1076,6 +1099,76 @@ set_clock() {
   REC[until.$1]=$UNTIL_T
 }
 
+# A segment's own writes (lane chain-pins, 2026-12-14; docs/jobx/pins.md "A chain's own writes"). `begin`, its
+# gate held, keeps the hash of every fingerprinted file in <lane>.begin. At `end` (and a `begin` of the same task
+# again) a fingerprint that differs passes only when each file that differs from that snapshot is one the
+# segment's own `Writes:` names (a pattern as jobx reads it: * crosses /), it was there at the begin (a file it
+# made is taken as absent), and the chain's fingerprint with those files at their begin hashes is the approved
+# one: the text and every other file unchanged. One writer works in a lane's worktree and the files were the
+# approved ones at the begin, so the change is the segment's work, which the owner approved it to write. The pass
+# records the files (`own` in the history) and their new contents become the approved ones for the rest of the
+# chain: a change from outside after it still stops. A deleted file is never own.
+snap_path() { echo "$CHAINS_DIR/$LANE.begin"; }
+
+snap_write() { # <n>: after a begin's gate held
+  local f
+  {
+    printf 'task %s\n' "$1"
+    for f in "${!FH[@]}"; do printf '%s\t%s\n' "$f" "${FH[$f]}"; done
+  } > "$(snap_path).tmp" || die 3 "cannot write $(snap_path)"
+  mv "$(snap_path).tmp" "$(snap_path)" || die 3 "cannot write $(snap_path)"
+}
+
+writes_match() { # <n> <path>
+  local pat
+  while IFS= read -r pat; do
+    [ -n "$pat" ] || continue
+    # shellcheck disable=SC2053  # the pattern is a glob on purpose
+    [[ $2 == $pat ]] && return 0
+  done <<< "${SEG_WRITES[$1]}"
+  return 1
+}
+
+# own_check <n>: 0 when the chain differs from the approval only by files segment <n> wrote (OWN: their names);
+# CH_PRINT and SEG_PRINT stay the real ones
+own_check() {
+  local n=$1 line p h f real t
+  local -A SNAP=() REAL=()
+  OWN=''
+  [ -n "${SEG_WRITES[$n]}" ] && [ -e "$(snap_path)" ] || return 1
+  {
+    IFS= read -r line
+    [ "$line" = "task $n" ] || return 1
+    while IFS=$'\t' read -r p h; do SNAP[$p]=$h; done
+  } < "$(snap_path)"
+  FH_SUB=()
+  for f in "${!SNAP[@]}"; do [ -n "${FH[$f]+x}" ] || return 1; done    # a file gone
+  for f in "${!FH[@]}"; do
+    [ "${FH[$f]}" = "${SNAP[$f]-}" ] && continue
+    writes_match "$n" "$f" || { FH_SUB=(); return 1; }
+    FH_SUB[$f]=${SNAP[$f]:--}
+    OWN+="$f "
+  done
+  OWN=${OWN% }
+  [ -n "$OWN" ] || return 1
+  real=$CH_PRINT
+  for t in "${CH_TASKS[@]}"; do REAL[$t]=${SEG_PRINT[$t]}; done
+  compute_prints
+  line=$CH_PRINT
+  FH_SUB=()
+  CH_PRINT=$real
+  for t in "${CH_TASKS[@]}"; do SEG_PRINT[$t]=${REAL[$t]}; done
+  [ "$line" = "${REC[print]}" ]
+}
+
+# own_approve <n>: after a pass with own writes, their contents are the approved ones from here on
+own_approve() {
+  local t
+  REC[print]=$CH_PRINT
+  for t in "${CH_TASKS[@]}"; do REC[print.$t]=${SEG_PRINT[$t]}; done
+  hist "$1" own "" "$OWN" "written by the segment itself (its Writes:), approved as written for the rest of the chain"
+}
+
 cmd_begin() {
   parse_args "$@"
   [ "${#POS[@]}" = 1 ] || die 2 "usage: lanex-chain begin <n>"
@@ -1103,7 +1196,10 @@ cmd_begin() {
     prev=${CH_TASKS[$((idx - 1))]}
     [ "${REC[verdict.$prev]:-}" = pass ] || die 1 "Task $prev has not passed"
   fi
-  if [ "$CH_PRINT" != "${REC[print]}" ]; then
+  OWN=''
+  if [ "$CH_PRINT" = "${REC[print]}" ]; then
+    snap_write "$n"
+  elif ! own_check "$n"; then
     stop_chain "$n" miss "the chain changed since it was approved"
     die 1 "the chain changed since it was approved"
   fi
@@ -1183,7 +1279,8 @@ cmd_end() {
   for j in "${JUDGED_NAMES[@]}"; do
     [[ $'\n'${SEG_LINES[$n]} == *$'\nJudge '"$j:"* ]] || die 2 "--judged $j: Task $n has no Judge: check of that name"
   done
-  if [ "$CH_PRINT" != "${REC[print]}" ]; then
+  OWN=''
+  if [ "$CH_PRINT" != "${REC[print]}" ] && ! own_check "$n"; then
     stop_chain "$n" miss "the chain changed since it was approved"
     die 1 "the chain changed since it was approved"
   fi
@@ -1239,7 +1336,9 @@ cmd_end() {
   done
   REC[verdict.$n]=pass
   REC[segment]=''
+  [ -z "$OWN" ] || own_approve "$n"
   rec_save
+  rm -f "$(snap_path)"
   hist "$n" pass "" "" ""
   # the board says what passed: a note left at "Task n, until .." after its pass misled the trial (chains Task 6)
   if [ "$idx" = $((${#CH_TASKS[@]} - 1)) ]; then
@@ -1347,6 +1446,7 @@ close_chain() {
     dest=$base-$i
   done
   mv "$CHAINS_DIR/$LANE" "$dest" || die 3 "cannot move the record"
+  rm -f "$(snap_path)"
   [ ! -e "$CHAINS_DIR/$LANE.history" ] || mv "$CHAINS_DIR/$LANE.history" "$dest.history" || die 3 "cannot move the history"
 }
 

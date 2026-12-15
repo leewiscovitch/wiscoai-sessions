@@ -727,5 +727,62 @@ rm -f "$CHAIN_T/old"; c begin 3; c end 3; c begin 4; c answer 4 --words yes; c b
 approved; c status --markdown
 printf '%s\n' "$out" | grep -qE '^\| [^|]+ \| - \| approve \|  \| [0-9a-f]{12} \| yes, run it \|$' || miss "markdown approve row: $out"
 
+# a segment's own writes (lane chain-pins, 2026-12-14): a task that writes a file its own checks run (a test table
+# it adds a row to) no longer stops itself; a file it may not write, or a change from outside it, still does
+own_plan() { # $1: Task 2's Writes: line (empty: none); Task 2's and Task 3's checks run scripts/check.sh
+  fresh
+  mkdir -p "$dir/repo/scripts"; printf '#!/bin/sh\nexit 0\n' > "$dir/repo/scripts/check.sh"
+  chmod +x "$dir/repo/scripts/check.sh"
+  mod 's#^Expect: `test -e "\$CHAIN_T/new"` exit 0$#Expect: `test -e "$CHAIN_T/new"` exit 0\nExpect: `scripts/check.sh` exit 0#'
+  [ -z "$1" ] || mod "s#^Expect: \`scripts/check.sh\` exit 0\$#Expect: \`scripts/check.sh\` exit 0\\n$1#"
+  mod 's#^Expect: `test -e "\$CHAIN_T/old"` exit 1$#Expect: `test -e "$CHAIN_T/old"` exit 1\nExpect: `scripts/check.sh` exit 0#'
+  c approve "$plan" --words "yes, run it" ${2:+--through "$2"}; passes; c begin 2
+}
+own_edit() { printf '#!/bin/sh\n# %s\nexit 0\n' "$1" > "$dir/repo/scripts/check.sh"; }
+own_plan 'Writes: `scripts/check.sh`, `docs/log/*`'
+[ "$rc" = 0 ] || miss "own: begin 2: $rc '$err'"
+own_edit "a row added"
+c end 2
+[ "$rc" = 0 ] && has "$out" 'Task 2 passed' || miss "own write: end 2: $rc '$out' '$err'"
+grep -qP '\t2\town\t\tscripts/check.sh\t' "$hist_file" || miss "own write: no history line: $(cat "$hist_file")"
+rm -f "$CHAIN_T/old"; c begin 3
+[ "$rc" = 0 ] || miss "own write: the next begin holds the new contents: $rc '$err'"
+c end 3
+[ "$rc" = 0 ] || miss "own write: end 3: $rc '$err'"
+# the owner's "the next" while a segment with own writes runs: still only moves how far the approval reaches
+own_plan 'Writes: `scripts/check.sh`' 2
+own_edit "mid-segment"; c approve "$plan" --words "the next" --through 3
+[ "$rc" = 0 ] && [ "$(rec through)" = 3 ] || miss "approve --through during own writes: $rc '$err'"
+c end 2
+[ "$rc" = 0 ] || miss "end after a mid-segment approve: $rc '$err'"
+# a glob in Writes:
+own_plan 'Writes: `scripts/*`'
+own_edit "glob"; c end 2
+[ "$rc" = 0 ] || miss "own write by a glob: $rc '$err'"
+# no Writes: line, or one that does not name the file: a stop as before
+own_plan ''
+own_edit "x"; c end 2
+[ "$rc" = 1 ] && has "$err$(calls)" 'the chain changed since it was approved' || miss "no Writes: $rc '$err'"
+own_plan 'Writes: `docs/log/*`'
+own_edit "x"; c end 2
+[ "$rc" = 1 ] && has "$err" 'the chain changed since it was approved' || miss "Writes: elsewhere: $rc '$err'"
+# an own write and a changed check text: a stop
+own_plan 'Writes: `scripts/check.sh`'
+own_edit "x"; mod 's/^Expect: `test -e "\$CHAIN_T\/mount"` exit 1/Expect: `test -e "$CHAIN_T\/mount2"` exit 1/'
+c end 2
+[ "$rc" = 1 ] && has "$err" 'the chain changed since it was approved' || miss "own write and a text change: $rc '$err'"
+# after the pass, a change from outside before the next begin: a stop
+own_plan 'Writes: `scripts/check.sh`'
+own_edit "own"; c end 2; own_edit "someone else"; rm -f "$CHAIN_T/old"; c begin 3
+[ "$rc" = 1 ] && has "$err" 'the chain changed since it was approved' || miss "outside change after an own pass: $rc '$err'"
+# a miss, the owner's answer, the end again: the own write made before the miss still counts as its own
+own_plan 'Writes: `scripts/check.sh`'
+own_edit "own"; rm -f "$CHAIN_T/new"; c end 2
+[ "$rc" = 1 ] && has "$err" 'Expect' || miss "own write, a miss: $rc '$err'"
+c answer 2 --words "go on"; touch "$CHAIN_T/new"; own_edit "own, fixed"
+c end 2
+[ "$rc" = 0 ] || miss "own write, end after an answer: $rc '$err'"
+rm -rf "$dir/repo/scripts"
+
 [ "$fail" = 0 ] && echo "OK: lanex-chain"
 exit "$fail"

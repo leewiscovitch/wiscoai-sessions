@@ -82,7 +82,7 @@ check rules/models.md 'A model per task' 'Model: sonnet|opus|fable' 'Needs:' 'On
 check "$chains" 'clear path' 'Expect:' 'Judge:' 'Allowed:' 'never changes a check' 'approve / edit / cancel' \
   'never run again by itself' 'OVER' \
   'jobx submit --chain' 'jobx queue --needs-owner' 'never inside a job' 'Jobs never merge' \
-  'runs no file its task writes'
+  'A file it runs that the task'
 # shellcheck disable=SC2016 # backticks are the text looked for, not a command
 check "$docs" 'carries the header' '`summary`' '`status`' '`checked`' '`covers`' '`hosts`' '`current`' '`record`' \
   '`stale`' 'docsx map' 'docsx section' 'never whole' 'seen wrong' '`why` at once' '`path.md` "Heading"' \
