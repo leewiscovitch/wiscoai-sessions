@@ -179,6 +179,69 @@ hand shows why). `a watcher runs` from the unit: another `lanex msg watch` holds
 started by hand). No flag for a lane that has mail: `lanex msg list <lane> --unread` shows it is there, and the
 name is not a lane's name (capitals, a slash), which the watcher never makes a file of.
 
+## `lanex-msg hook <event>`: the hooks
+
+The session program's hooks call `lanex-msg hook <event>` (the lines: `template/msg-hooks-settings.json`, six
+events, no matcher, `timeout` 5). The input is the hook's JSON on stdin (`docs/lanex/hooks.md` "The inputs").
+
+| Event | Shows | Asks |
+|---|---|---|
+| `PostToolUse`, `PostToolUseFailure` | unshown `next` (and `stop`) messages, only when the flag `inbox/<lane>` is there; finds none: removes the flag | the flag, then the database |
+| `Stop` | every unshown message, `later` too; unless the input's `stop_hook_active` is true, also each shown one that wants an acknowledgement, has none and was not shown twice yet (sets `reshown`) | the database |
+| `UserPromptSubmit` | every unshown message | the database |
+| `SessionStart` | every unshown message, and every shown one still waiting for its acknowledgement (each time; `reshown` set when empty); writes `sessions/<id>` when `cwd` is in a lane's worktree | the database |
+| `CwdChanged` | nothing; writes `sessions/<id>` when the new folder is in a lane's worktree (a folder in none keeps the lane) | nothing |
+
+The answer, when there is something: for `Stop` `{"decision":"block","reason":"<text>"}` (the turn goes on);
+for the others `{"hookSpecificOutput":{"hookEventName":"<event>","additionalContext":"<text>"}}`. The text is a
+showing's (`read` above). `shown_by` is the event's name, `shown_to` the input's `session_id`.
+
+**Silent** (exit 0, no output, nothing marked): no `msg.conf` (or no `service=`); `SLURM_JOB_ID` set (a job);
+`agent_id` in the input (a subagent's event); no lane (the coordinator mark, `sessions/<id>`, `.lanes` by `cwd`:
+never `lanex`, never the network); a lane not in `msg.conf`'s `lanes=` (the coordinator too: list `coordinator` there for its box); an input that is not a JSON object with
+a `session_id`; an event not in the table. A hook never writes on stderr and never exits but 0: any failure is one
+line in `$LANEX_HOME/msg.log` (the time, the event, the error; cut to its last 200 lines past 1,000).
+
+**Its time.** At a tool call with no flag it reads a few small files and stops: no `psql`, no connection.
+Measured, a hundred runs of `PostToolUse` with no flag on an eight-core host at load 1.4: **73 ms** mean (median
+70, at most 99), nearly all of it Python's start. With something to show it answers within one second or not at
+all: its own deadline kills the `psql` it started (by its PID) 0.85 s after its own process started (Python's
+start counts: under load it alone can take a few hundred milliseconds), and
+`statement_timeout=700` ms asks the same of the database.
+
+**Twice beats never.** The hook sends `begin;` and the marking statement, reads the rows, **prints its answer**,
+and only then sends `commit;` (given until 0.95 s). A commit not answered in time is no box that is down: it
+writes no `.down`. Killed before the commit: nothing is marked and the message is
+shown again later. A message can so be shown twice; it cannot be marked shown and never printed.
+
+**A box that is down is asked once a minute at tool calls:** a hook that could not reach the database (or got no
+answer in time) touches `inbox/.down`; while that file is younger than 60 s the hooks at a tool call do not ask,
+flag or not. `Stop`, `UserPromptSubmit` and `SessionStart` ask whatever `.down` says. A hook that reached the
+database removes `.down`.
+
+**A `later` message costs one question a minute at tool calls.** The watcher flags a lane for any unshown
+message, `later` too (the idle session's waiter, Task 5, wakes on the flag). A hook at a tool call that finds only
+`later` removes the flag; the next sweep sets it again; so until the turn's end shows it, the lane's session asks
+the database once a minute (one `psql`, tens of milliseconds), never more.
+
+**Lines** are read from `psql` split on `\n` only: PostgreSQL's JSON leaves U+2028, U+2029 and U+0085 unescaped,
+and a split on them broke a message holding one (and every message after it in that lane).
+
+**A flag is removed only when it is older than the question** (a hook's, `read`'s): one touched since may be for a
+message that came after, and the watcher touches it again at each notification.
+
+By hand (the input as the session program gives it):
+
+```sh
+echo '{"session_id":"s-1","cwd":"'"$PWD"'"}' | lanex-msg hook UserPromptSubmit   # the answer, or nothing
+tail ~/.local/state/lanex/msg.log                                                # why nothing, when it failed
+```
+
+What goes wrong: nothing shown in a lane's session: `lanex msg list --unread` from that worktree shows the
+message is there; then `sessions/<id>` or `.lanes` does not name the lane (`lanex msg watch --once` writes
+`.lanes`), or `lanes=` fences it out, or the hooks' lines are not in the settings. Shown in a tool call's text only
+at the turn's end: the watcher is dead (`lanex msg status`), so the flag never came.
+
 ## The table
 
 ```sql

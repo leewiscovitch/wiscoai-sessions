@@ -20,8 +20,12 @@
                       --once: one sweep, then exit (the tests, a look by hand)
   lanex msg --help    this text
 
-Built so far: init, status (Task 1), send, read, ack, list, coordinator (Task 2), watch (Task 3). hook and wait
-come in the plan's later tasks.
+  lanex-msg hook <event>
+                      the session program's hooks (SessionStart, CwdChanged, UserPromptSubmit, PostToolUse,
+                      PostToolUseFailure, Stop): the input on stdin, the answer as JSON on stdout, always exit 0
+
+Built so far: init, status (Task 1), send, read, ack, list, coordinator (Task 2), watch (Task 3), hook (Task 4).
+wait comes in the plan's Task 5.
 
 Who is who (the lane of a command): `coordinator` when sessions/coordinator names $CLAUDE_CODE_SESSION_ID; else
 $LANEX_LANE (`coordinator` there without the mark is refused); else sessions/<session id>; else the lane of
@@ -51,6 +55,11 @@ What it carries and why:
   killed by its PID and a new one started. inbox/.watch is written only by a sweep that reached the database, so
   a watcher that cannot see looks dead. One watcher a LANEX_HOME, by flock on inbox/.watch.lock, never by a look
   at process names. A payload is a file name only when it is a lane's name (^[a-z0-9][a-z0-9-]*$)
+- A hook never slows or holds a session: at a tool call with no flag it starts no psql; else it answers within
+  about a second (the psql killed 0.85 s after the process started, statement_timeout 700 ms) or prints nothing. It prints before it
+  commits, so a message may be shown twice, never marked shown and lost. It never exits but 0 and never writes
+  on stderr: a failure is a line in $LANEX_HOME/msg.log. Silent in a job (SLURM_JOB_ID), for a subagent
+  (agent_id), with no msg.conf, for a lane msg.conf's lanes= leaves out
 - Python with the standard library only, as bin/jobx and bin/docsx: quoting text into SQL and reading a hook's JSON
   are both unsafe in bash
 """
@@ -129,6 +138,10 @@ class BoxError(Exception):
     """The database answered with an error (a statement of this program failed)."""
 
 
+class CommitLate(BoxError):
+    """The rows came, the commit was not answered in time: nothing is marked; the database is not down."""
+
+
 def die(code, text):
     """One line on stderr, `lanex msg: <text>`, and the exit code."""
     print(f"lanex msg: {text}", file=sys.stderr)
@@ -191,8 +204,8 @@ def sql(script, variables, timeout, statement_ms=None, settings=None):
     if proc.returncode != 0:
         raise BoxError(last_line(err) or f"psql exited {proc.returncode}")
     rows = []
-    for line in out.splitlines():
-        if line.strip():
+    for line in out.split("\n"):        # not splitlines(): it also splits on U+2028, U+2029, U+0085, which
+        if line.strip():                  # PostgreSQL's JSON leaves unescaped inside a string
             rows.append(json.loads(line))
     return rows
 
@@ -272,10 +285,11 @@ def safe_id(session):
     return bool(session) and "/" not in session and not session.startswith(".")
 
 
-def read_lanes():
-    """inbox/.lanes as [(lane, worktree, state)]; made once from the board when it is not there."""
+def read_lanes(build=True):
+    """inbox/.lanes as [(lane, worktree, state)]; made once from the board when it is not there (build=False, a
+    hook's: never; a hook never asks lanex)."""
     path = os.path.join(lanex_home(), "inbox", ".lanes")
-    if not os.path.exists(path):
+    if build and not os.path.exists(path):
         build_lanes(path)
     out = []
     try:
@@ -320,6 +334,21 @@ def build_lanes(path):
         pass
 
 
+def lane_by_folder(cwd, entries):
+    """The lane of [(lane, worktree, state)] whose worktree is `cwd` or above it, or None."""
+    if not cwd:
+        return None
+    real = os.path.realpath(cwd)
+    for name, worktree, _ in entries:
+        if worktree in ("", "-"):
+            continue
+        for wt in {worktree, os.path.realpath(worktree)}:
+            top = wt.rstrip("/") + "/"
+            if cwd == wt or cwd.startswith(top) or real == wt or real.startswith(top):
+                return name
+    return None
+
+
 def is_coordinator(session):
     mark = read_kv(os.path.join(lanex_home(), "sessions", "coordinator")).get("session", "")
     return bool(session) and mark == session
@@ -339,20 +368,18 @@ def my_lane():
         lane = read_kv(os.path.join(lanex_home(), "sessions", session)).get("lane", "")
         if lane:
             return lane
-    cwd = os.getcwd()
-    real = os.path.realpath(cwd)
-    for name, worktree, _ in read_lanes():
-        if worktree in ("", "-"):
-            continue
-        for wt in {worktree, os.path.realpath(worktree)}:
-            if cwd == wt or cwd.startswith(wt.rstrip("/") + "/") or real == wt or real.startswith(wt.rstrip("/") + "/"):
-                return name
+    lane = lane_by_folder(os.getcwd(), read_lanes())
+    if lane:
+        return lane
     die(2, "which lane? (set LANEX_LANE, or run it from a lane's worktree)")
 
 
-def remove_flag(lane):
+def remove_flag(lane, older_than=None):
+    """Remove inbox/<lane>; with `older_than` (time.time()) only a flag last touched before then."""
+    path = os.path.join(lanex_home(), "inbox", lane)
     try:
-        os.remove(os.path.join(lanex_home(), "inbox", lane))
+        if older_than is None or os.stat(path).st_mtime < older_than:
+            os.remove(path)
     except OSError:
         pass
 
@@ -387,15 +414,20 @@ select json_build_object('left', count(*)) from messages where to_lane = :'lane'
 """
 
 
-def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None):
+def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None, settings=None, deadline=None,
+              commit_by=None):
     """Mark and return the lane's messages that `where_sql` picks, at most SHOW_LIMIT characters of them, the
     oldest first: (rows, how many are left over). One transaction: a first part locks the candidates
     (`for update skip locked`, so two sessions of one lane never get the same message), the update marks them
-    and returns them. `commit_after(rows)`, when given, runs after the rows are read and before the commit
+    and returns them. `commit_after(rows, more)`, when given, runs after the rows are read and before the commit
     (a hook prints there: killed before the commit, nothing is marked and the message is shown again). A message
     shown before only gets `reshown`; `shown` is never touched twice. Removes inbox/<lane> when nothing unshown
-    is left."""
-    settings = conf()
+    is left and the flag is older than the question (a flag set since may be for a newer message).
+
+    `deadline` (time.monotonic()) bounds the answer, `commit_by` the commit; past either the psql is killed by
+    its PID and BoxDown raised. Defaults: the statement's limit and four seconds."""
+    settings = settings or conf()
+    asked = time.time()
     script = SHOW_SQL.replace("@WHERE@", where_sql).replace("@UNSHOWN@", UNSHOWN)
     env = dict(os.environ)
     env["PGSERVICE"] = settings["service"]
@@ -403,28 +435,41 @@ def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None):
     env["PGOPTIONS"] = f"-c statement_timeout={int(statement_ms)}"
     cmd = ["psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-v", f"lane={lane}", "-v", f"by={by}",
            "-v", f"session={session}", "-v", f"cost={HEADER_COST}", "-v", f"limit={SHOW_LIMIT}"]
+    if deadline is None:
+        deadline = time.monotonic() + statement_ms / 1000 + 4
+    if commit_by is None:
+        commit_by = deadline + 5
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, encoding="utf-8", env=env)
     except OSError as e:
         raise BoxDown(f"cannot start psql: {e.strerror}") from None
-    deadline = time.monotonic() + statement_ms / 1000 + 4
+
+    def wait_until(when, error):
+        try:
+            proc.wait(timeout=max(0.01, when - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise error from None
+
     buf = b""
     fd = proc.stdout.fileno()
     try:
-        proc.stdin.write(script)
-        proc.stdin.flush()
+        try:
+            proc.stdin.write(script)
+            proc.stdin.flush()
+        except OSError as e:
+            raise BoxDown(f"psql went away: {e.strerror or e}") from None
         while buf.count(b"\n") < 2:
             wait = deadline - time.monotonic()
             if wait <= 0 or not select.select([fd], [], [], wait)[0]:
-                raise BoxDown(f"no answer within {statement_ms / 1000 + 4:g} s")
+                raise BoxDown("no answer in time")
             chunk = os.read(fd, 65536)   # not readline(): its buffer would hide a second line from select
             if not chunk:
                 break
             buf += chunk
-        lines = [l for l in buf.decode("utf-8").splitlines() if l.strip()]
+        lines = [l for l in buf.decode("utf-8").split("\n") if l.strip()]   # \n only, as in sql()
         if len(lines) < 2:
-            proc.wait(timeout=5)
+            wait_until(deadline, BoxDown("no answer in time"))
             err = proc.stderr.read()
             if proc.returncode == 2:
                 raise BoxDown(last_line(err) or "the connection failed")
@@ -432,22 +477,26 @@ def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None):
         first, second = json.loads(lines[0]), json.loads(lines[1])
         rows, more = first["rows"], first["more"]
         if commit_after is not None:
-            commit_after(rows)
-        proc.stdin.write("commit;\n")
-        proc.stdin.close()
-        proc.wait(timeout=5)
-    except (BoxDown, BoxError):
-        proc.kill()
+            commit_after(rows, more)
+        try:
+            proc.stdin.write("commit;\n")
+            proc.stdin.close()
+        except OSError as e:
+            raise CommitLate(f"psql went away before the commit: {e.strerror or e}") from None
+        wait_until(commit_by, CommitLate("no answer to the commit"))
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
         proc.wait()
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass                          # its unflushed buffer: never a line on stderr at exit
         raise
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        raise BoxDown("no answer to the commit") from None
     if proc.returncode != 0:
         raise BoxError(last_line(proc.stderr.read()) or f"psql exited {proc.returncode}")
     if second["left"] == 0:
-        remove_flag(lane)
+        remove_flag(lane, older_than=asked)
     return rows, more
 
 
@@ -696,7 +745,9 @@ def write_atomic(path, text):
 def set_flag(inbox, lane):
     if LANE_NAME.match(lane):
         try:
-            open(os.path.join(inbox, lane), "a").close()
+            path = os.path.join(inbox, lane)
+            open(path, "a").close()
+            os.utime(path)      # its time says when: a hook removes only a flag older than its question
         except OSError as e:
             print(f"lanex msg watch: cannot write the flag of {lane}: {e.strerror}", file=sys.stderr)
 
@@ -919,8 +970,175 @@ def cmd_watch(args):
     return 0
 
 
+# ---- the hooks -----------------------------------------------------------------------------------------------
+
+HOOK_ANSWER = 0.85        # seconds from the process's own start (Python's start counts: under load it alone can
+HOOK_COMMIT = 0.95        # take a few hundred ms): past it the psql is killed; the commit, after the text is
+                          # printed, may take until HOOK_COMMIT
+HOOK_STATEMENT_MS = 700   # the database's own limit on the hook's statement
+DOWN_FOR = 60             # seconds inbox/.down keeps the hooks at a tool call from asking again
+LOG_MAX, LOG_KEEP = 1000, 200
+
+AT_TOOL = ("PostToolUse", "PostToolUseFailure")
+SHOWING = AT_TOOL + ("Stop", "UserPromptSubmit", "SessionStart")
+
+
+def hook_conf():
+    """msg.conf as a dict, or None (no file, or no service= line): a hook is then silent."""
+    try:
+        with open(os.path.join(lanex_home(), "msg.conf"), encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            out[key.strip()] = value.strip()
+    return out if out.get("service") else None
+
+
+def hook_lane(session, cwd):
+    """The lane of a hook: `coordinator` by the mark; sessions/<id>; inbox/.lanes by cwd; else None."""
+    if is_coordinator(session):
+        return "coordinator"
+    lane = read_kv(os.path.join(lanex_home(), "sessions", session)).get("lane", "")
+    if lane:
+        return lane
+    return lane_by_folder(cwd, read_lanes(build=False))
+
+
+def hook_log(event, text):
+    """One line in $LANEX_HOME/msg.log; past LOG_MAX lines it is cut to its last LOG_KEEP. Never raises."""
+    path = os.path.join(lanex_home(), "msg.log")
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"{stamp} UTC {event}: {' '.join(str(text).split())}\n")
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        if len(lines) > LOG_MAX:
+            write_atomic(path, "".join(lines[-LOG_KEEP:]))
+    except Exception:
+        pass
+
+
+def hook_where(event, data):
+    """The messages an event shows, as SQL over the record's words."""
+    if event in AT_TOOL:
+        return f"{UNSHOWN} and urgency in ('next','stop')"
+    if event == "Stop":
+        if data.get("stop_hook_active") is True:
+            return UNSHOWN
+        return f"{UNSHOWN} or ({UNACKED_SHOWN} and reshown is null)"
+    if event == "SessionStart":
+        return f"{UNSHOWN} or {UNACKED_SHOWN}"
+    return UNSHOWN
+
+
+def hook_body(event, start):
+    if os.environ.get("SLURM_JOB_ID"):
+        return
+    settings = hook_conf()
+    if settings is None:
+        return
+    try:
+        data = json.loads(sys.stdin.read() or "null")
+    except ValueError:
+        return
+    if not isinstance(data, dict) or data.get("agent_id"):
+        return
+    session = data.get("session_id")
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    if not isinstance(session, str) or not safe_id(session):
+        return
+    if event in ("SessionStart", "CwdChanged") and not is_coordinator(session):
+        folder = data.get("new_cwd") if isinstance(data.get("new_cwd"), str) else cwd
+        lane = lane_by_folder(folder, read_lanes(build=False))
+        if lane:
+            sessions = os.path.join(lanex_home(), "sessions")
+            os.makedirs(sessions, exist_ok=True)
+            write_atomic(os.path.join(sessions, session), f"lane={lane}\n")
+    if event not in SHOWING:
+        return
+    lane = hook_lane(session, cwd)
+    if not lane:
+        return
+    fence = {x.strip() for x in settings.get("lanes", "").split(",") if x.strip()}
+    if fence and lane not in fence:
+        return
+    inbox = os.path.join(lanex_home(), "inbox")
+    down = os.path.join(inbox, ".down")
+    if event in AT_TOOL:
+        if not os.path.exists(os.path.join(inbox, lane)):
+            return
+        try:
+            if time.time() - os.stat(down).st_mtime < DOWN_FOR:
+                return
+        except OSError:
+            pass
+
+    def emit(rows, more):
+        if not rows:
+            return
+        text = render(lane, rows, more)
+        if event == "Stop":
+            answer = {"decision": "block", "reason": text}
+        else:
+            answer = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+        sys.stdout.write(json.dumps(answer) + "\n")
+        sys.stdout.flush()
+
+    asked = time.time()
+    try:
+        rows, _ = show_rows(lane, hook_where(event, data), event, session, HOOK_STATEMENT_MS, emit, settings,
+                            deadline=start + HOOK_ANSWER, commit_by=start + HOOK_COMMIT)
+    except BoxDown as e:
+        try:
+            os.makedirs(inbox, exist_ok=True)
+            open(down, "a").close()
+            os.utime(down)
+        except OSError:
+            pass
+        hook_log(event, f"the database (service {settings['service']}): {e}")
+        return
+    except BoxError as e:
+        hook_log(event, f"the database refused (service {settings['service']}): {e}")
+        return
+    try:
+        os.remove(down)
+    except OSError:
+        pass
+    if event in AT_TOOL and not rows:
+        remove_flag(lane, older_than=asked)
+
+
+def process_age():
+    """Seconds since this process started (/proc/self/stat's start time against the boot clock); 0 when unknown."""
+    try:
+        with open("/proc/self/stat", encoding="ascii") as f:
+            started = int(f.read().rsplit(")", 1)[1].split()[19]) / os.sysconf("SC_CLK_TCK")
+        return max(0.0, time.clock_gettime(time.CLOCK_BOOTTIME) - started)
+    except (OSError, ValueError, IndexError, AttributeError):
+        return 0.0
+
+
+def cmd_hook(args):
+    """The session program's hooks: never more than about a second, never exit 2, never a word on stderr. Any
+    failure is one line in $LANEX_HOME/msg.log and exit 0."""
+    start = time.monotonic() - process_age()
+    event = args[0] if args else ""
+    try:
+        hook_body(event, start)
+    except BaseException as e:      # SystemExit too: a hook never exits but 0
+        hook_log(event, f"{type(e).__name__}: {e}")
+    return 0
+
+
 COMMANDS = {"init": cmd_init, "status": cmd_status, "send": cmd_send, "read": cmd_read, "ack": cmd_ack,
-            "list": cmd_list, "coordinator": cmd_coordinator, "watch": cmd_watch}
+            "list": cmd_list, "coordinator": cmd_coordinator, "watch": cmd_watch,
+            "hook": cmd_hook}
 
 
 def main(argv):

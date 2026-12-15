@@ -10,6 +10,7 @@ that prints nothing and exits 1, so no test ever asks the real board.
 Usage: python3 tests/lanex_msg_test.py (or tests/lanex_msg_test.sh, or ./test).
 """
 import glob
+import json
 import os
 import shutil
 import signal
@@ -252,12 +253,19 @@ class TestMessages(Box):
 
     def test_send_body_byte_for_byte(self):
         bodies = ["it's \"quoted\" \\ back", "line1\nline2\n", "$(touch x) `y` ;drop table messages;--",
-                  ":'foo' :bar \\gset", "héllo ✓ 日本", "a" * 4000]
+                  ":'foo' :bar \\gset", "héllo ✓ 日本", "a" * 4000, "u2028 \u2028 u2029 \u2029 nel \x85 end"]
         for b in bodies:
             code, out, err = self.send("lane-b", b)
             self.assertEqual(code, 0, err)
             got = self.rows(f"select encode(convert_to(body,'UTF8'),'hex') from messages where id = {out.strip()}")
             self.assertEqual(bytes.fromhex(got[0][0]).decode(), b)
+
+    def test_read_odd_line_breaks(self):
+        body = "one\u2028two\u2029three\x85four"
+        self.send("lane-b", body)
+        code, out, err = self.run_tool("read", env=self.as_lane("lane-b"))
+        self.assertEqual(code, 0, err)
+        self.assertIn(body, out)
 
     def test_send_body_too_long(self):
         self.assertEqual(self.send("lane-b", "a" * 4001)[0], 2)
@@ -645,6 +653,403 @@ class TestWatch(Box):
         self.assertRegex(self.run_tool("status")[1], r"(?m)^watcher: [78] s ago$")
         os.remove(self.inbox(".watch"))
         self.assertIn("watcher: none", self.run_tool("status")[1].splitlines())
+
+
+PASS_PSQL = """#!/usr/bin/env python3
+# A stand-in psql for the tests: passes everything to the real one, but never passes on a `commit;`
+# (it then holds until it is killed), so the hook's commit is never answered.
+import os, subprocess, sys, threading, time
+real = subprocess.Popen(["REAL", *sys.argv[1:]], stdin=subprocess.PIPE)
+def pump():
+    while True:
+        chunk = os.read(0, 65536)
+        if not chunk:
+            break
+        if b"commit;" in chunk:
+            while True:
+                time.sleep(1)
+        os.write(real.stdin.fileno(), chunk)
+    real.stdin.close()
+threading.Thread(target=pump, daemon=True).start()
+sys.exit(real.wait())
+"""
+
+SLOW_PSQL = """#!/bin/sh
+# A stand-in psql for the tests: counts its calls, waits SLOW seconds, then is the real one.
+echo x >> "$COUNT"
+sleep "${SLOW:-0}"
+exec REAL "$@"
+"""
+
+
+class TestHooks(Box):
+    """lanex-msg hook <event> (Task 4). Each test has its own LANEX_HOME, whose .lanes names a temporary
+    worktree as lane-a; the hooks' input is fed on stdin as the session program does."""
+
+    def setUp(self):
+        self.run_tool("init")
+        self.rows("truncate messages restart identity cascade")
+        self.h = tempfile.mkdtemp(prefix="h.", dir=self.dir)
+        self.wt = tempfile.mkdtemp(prefix="wt.", dir=self.dir)
+        for name in ("sessions", "inbox"):
+            os.makedirs(os.path.join(self.h, name))
+        self.conf("service=box\n")
+        with open(os.path.join(self.h, "inbox", ".lanes"), "w") as f:
+            f.write(f"lane-a\t{self.wt}\trunning\nlane-b\t{self.wt}-b\trunning\n")
+        self.real_psql = shutil.which("psql")
+        self.count = os.path.join(self.h, "psql.count")
+
+    def conf(self, text):
+        with open(os.path.join(self.h, "msg.conf"), "w") as f:
+            f.write(text)
+
+    def hook_env(self, **extra):
+        return self.env(LANEX_HOME=self.h, **extra)
+
+    def psql_env(self, text, **extra):
+        """A PATH whose psql is the stand-in `text`; returns the environment."""
+        folder = tempfile.mkdtemp(prefix="psql.", dir=self.dir)
+        path = os.path.join(folder, "psql")
+        with open(path, "w") as f:
+            f.write(text.replace("REAL", self.real_psql))
+        os.chmod(path, 0o755)
+        env = self.hook_env(COUNT=self.count, **extra)
+        env["PATH"] = folder + os.pathsep + env["PATH"]
+        return env
+
+    def calls(self):
+        try:
+            with open(self.count) as f:
+                return len(f.read().split())
+        except OSError:
+            return 0
+
+    def hook(self, event, env=None, raw=None, limit=1.2, **fields):
+        """(stdout, seconds) of one hook call; its exit is always 0 (a hook never exits 2)."""
+        data = {"session_id": "sess-1", "transcript_path": "/x", "cwd": self.wt, "hook_event_name": event}
+        data.update(fields)
+        t0 = time.monotonic()
+        p = subprocess.run([TOOL, "hook", event], input=raw if raw is not None else json.dumps(data),
+                           capture_output=True, text=True, timeout=20, env=env or self.hook_env())
+        took = time.monotonic() - t0
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        if limit:
+            self.assertLess(took, limit, f"{event} took {took:.2f} s")
+        return p.stdout, took
+
+    def text(self, out, event):
+        """The text a hook's output carries (the JSON's reason or additionalContext)."""
+        data = json.loads(out)
+        if event == "Stop":
+            self.assertEqual(data["decision"], "block")
+            return data["reason"]
+        self.assertEqual(data["hookSpecificOutput"]["hookEventName"], event)
+        return data["hookSpecificOutput"]["additionalContext"]
+
+    def put(self, to, body, **cols):
+        names = ["from_lane", "from_host", "to_lane", "body", *cols]
+        values = ["lane-x", "host-a", to, body, *cols.values()]
+        quoted = ", ".join("now()" if v == "now()" else f"'{v}'" for v in values)
+        return self.rows(f"insert into messages ({', '.join(names)}) values ({quoted}) returning id")[0][0]
+
+    def state(self, mid):
+        return self.rows(f"select shown is not null, coalesce(shown_by, ''), coalesce(shown_to, ''),"
+                         f" reshown is not null from messages where id = {mid}")[0]
+
+    def flag(self, lane="lane-a"):
+        return os.path.join(self.h, "inbox", lane)
+
+    def touch(self, path, age=0):
+        open(path, "a").close()
+        t = time.time() - age
+        os.utime(path, (t, t))
+
+    # -- silent --
+
+    def assert_silent(self, event="UserPromptSubmit", env=None, **fields):
+        mid = self.put("lane-a", "hello")
+        self.touch(self.flag())
+        out, _ = self.hook(event, env=env, **fields)
+        self.assertEqual(out, "")
+        self.assertEqual(self.state(mid)[0], "f")
+
+    def test_hook_no_conf_is_silent(self):
+        os.remove(os.path.join(self.h, "msg.conf"))
+        self.assert_silent()
+        self.assert_silent("PostToolUse")
+
+    def test_hook_no_lane_is_silent(self):
+        self.assert_silent(cwd="/")
+
+    def test_hook_subagent_is_silent(self):
+        self.assert_silent(agent_id="agent-1")
+        self.assert_silent("PostToolUse", agent_id="agent-1")
+
+    def test_hook_in_a_job_is_silent(self):
+        self.assert_silent(env=self.hook_env(SLURM_JOB_ID="1"))
+
+    def test_hook_lane_not_in_lanes_setting_is_silent(self):
+        self.conf("service=box\nlanes=lane-b\n")
+        self.assert_silent()
+        self.conf("service=box\nlanes=lane-b, lane-a\n")
+        out, _ = self.hook("UserPromptSubmit")
+        self.assertIn("hello", self.text(out, "UserPromptSubmit"))
+
+    def test_hook_bad_input_is_silent(self):
+        for raw in ("", "not json", "[1, 2]", '{"session_id": 5}'):
+            out, _ = self.hook("UserPromptSubmit", raw=raw)
+            self.assertEqual(out, "")
+
+    def test_hook_unknown_event_is_silent(self):
+        self.assert_silent("Notification")
+
+    # -- at a tool call --
+
+    def test_post_tool_use_without_flag_touches_nothing(self):
+        mid = self.put("lane-a", "hello")
+        out, _ = self.hook("PostToolUse", tool_name="Bash")
+        self.assertEqual(out, "")
+        self.assertEqual(self.state(mid)[0], "f")
+        trace = os.path.join(self.h, "trace")
+        p = subprocess.run(["strace", "-f", "-e", "trace=execve,connect", "-o", trace, TOOL, "hook", "PostToolUse"],
+                           input=json.dumps({"session_id": "sess-1", "cwd": self.wt}), capture_output=True,
+                           text=True, env=self.hook_env())
+        if p.returncode != 0 and not os.path.exists(trace):
+            print("skip: strace cannot trace here", file=sys.stderr)
+            return
+        with open(trace) as f:
+            seen = f.read()
+        self.assertIn("lanex-msg", seen)          # the trace did follow the tool
+        self.assertNotIn("psql", seen)
+        self.assertNotIn("connect(", seen)
+
+    def test_post_tool_use_with_flag_shows_next_not_later(self):
+        nxt = self.put("lane-a", "the next one")
+        later = self.put("lane-a", "the later one", urgency="later")
+        self.touch(self.flag())
+        out, _ = self.hook("PostToolUse", tool_name="Bash")
+        text = self.text(out, "PostToolUse")
+        self.assertIn("the next one", text)
+        self.assertNotIn("the later one", text)
+        self.assertEqual(self.state(nxt), ["t", "PostToolUse", "sess-1", "f"])
+        self.assertEqual(self.state(later)[0], "f")
+        self.assertTrue(os.path.exists(self.flag()))
+
+    def test_hook_odd_line_breaks(self):
+        body = "one\u2028two\u2029three\x85four"
+        self.rows("insert into messages (from_lane, from_host, to_lane, body) values"
+                  " ('lane-x', 'host-a', 'lane-a', U&'one\\2028two\\2029three\\0085four')")
+        out, _ = self.hook("UserPromptSubmit")
+        self.assertIn(body, self.text(out, "UserPromptSubmit"))
+
+    def test_post_tool_use_failure_shows_too(self):
+        self.put("lane-a", "after a failure")
+        self.touch(self.flag())
+        out, _ = self.hook("PostToolUseFailure", tool_name="Bash")
+        self.assertIn("after a failure", self.text(out, "PostToolUseFailure"))
+
+    def test_post_tool_use_flag_and_nothing_removes_the_flag(self):
+        self.touch(self.flag(), age=5)
+        out, _ = self.hook("PostToolUse")
+        self.assertEqual(out, "")
+        self.assertFalse(os.path.exists(self.flag()))
+        self.put("lane-a", "only later", urgency="later")
+        self.touch(self.flag(), age=5)
+        out, _ = self.hook("PostToolUse")
+        self.assertEqual(out, "")
+        self.assertFalse(os.path.exists(self.flag()))
+
+    def test_a_flag_newer_than_the_question_stays(self):
+        self.touch(self.flag(), age=-30)     # set (by the watcher) after the hook asked
+        out, _ = self.hook("PostToolUse")
+        self.assertEqual(out, "")
+        self.assertTrue(os.path.exists(self.flag()))
+
+    # -- at a turn's end --
+
+    def test_stop_shows_later_and_blocks(self):
+        mid = self.put("lane-a", "for the end", urgency="later")
+        out, _ = self.hook("Stop", stop_hook_active=False)
+        text = self.text(out, "Stop")
+        self.assertIn("for the end", text)
+        self.assertIn("lanex msg: 1 for lane lane-a", text)
+        self.assertEqual(self.state(mid)[:2], ["t", "Stop"])
+
+    def test_stop_with_nothing_is_silent(self):
+        out, _ = self.hook("Stop", stop_hook_active=False)
+        self.assertEqual(out, "")
+
+    def test_stop_reshows_an_unacknowledged_task_once(self):
+        task = self.put("lane-a", "do it", kind="task", shown="now()", shown_by="read")
+        acked = self.put("lane-a", "done one", kind="task", shown="now()", acked="now()")
+        out, _ = self.hook("Stop", stop_hook_active=False)
+        text = self.text(out, "Stop")
+        self.assertIn("do it", text)
+        self.assertIn(f"lanex msg ack {task}", text)
+        self.assertNotIn("done one", text)
+        self.assertEqual(self.state(task), ["t", "read", "", "t"])
+        self.assertEqual(self.hook("Stop", stop_hook_active=False)[0], "")
+        self.assertEqual(self.state(acked)[3], "f")
+
+    def test_stop_hook_active_still_shows_new_ones_but_not_reshows(self):
+        self.put("lane-a", "do it", kind="task", shown="now()")
+        new = self.put("lane-a", "a new one")
+        out, _ = self.hook("Stop", stop_hook_active=True)
+        text = self.text(out, "Stop")
+        self.assertIn("a new one", text)
+        self.assertNotIn("do it", text)
+        self.assertEqual(self.state(new)[0], "t")
+
+    def test_showing_removes_the_flag_when_nothing_is_left(self):
+        self.put("lane-a", "the only one")
+        self.touch(self.flag(), age=5)
+        out, _ = self.hook("Stop", stop_hook_active=False)
+        self.assertIn("the only one", self.text(out, "Stop"))
+        self.assertFalse(os.path.exists(self.flag()))
+
+    # -- at a message, a start, a folder --
+
+    def test_user_prompt_submit_shows_every_unshown(self):
+        self.put("lane-a", "one", urgency="later")
+        self.put("lane-a", "two")
+        self.put("lane-b", "not ours")
+        out, _ = self.hook("UserPromptSubmit", prompt="go on")
+        text = self.text(out, "UserPromptSubmit")
+        self.assertIn("one", text)
+        self.assertIn("two", text)
+        self.assertNotIn("not ours", text)
+
+    def test_session_start_shows_unacknowledged_again_and_writes_the_session_file(self):
+        task = self.put("lane-a", "do it", kind="task", shown="now()", reshown="now()")
+        new = self.put("lane-a", "a new one")
+        text = self.text(self.hook("SessionStart", source="startup")[0], "SessionStart")
+        self.assertIn("do it", text)
+        self.assertIn("a new one", text)
+        self.assertEqual(self.state(new)[:2], ["t", "SessionStart"])
+        text = self.text(self.hook("SessionStart", source="compact")[0], "SessionStart")
+        self.assertIn("do it", text)
+        self.assertNotIn("a new one", text)
+        self.assertEqual(self.state(task)[:2], ["t", ""])
+        with open(os.path.join(self.h, "sessions", "sess-1")) as f:
+            self.assertEqual(f.read(), "lane=lane-a\n")
+
+    def test_cwd_changed_writes_the_session_file(self):
+        out, _ = self.hook("CwdChanged", old_cwd="/", new_cwd=self.wt)
+        self.assertEqual(out, "")
+        with open(os.path.join(self.h, "sessions", "sess-1")) as f:
+            self.assertEqual(f.read(), "lane=lane-a\n")
+        self.put("lane-a", "found from the file")
+        self.touch(self.flag())
+        out, _ = self.hook("PostToolUse", cwd="/")
+        self.assertIn("found from the file", self.text(out, "PostToolUse"))
+
+    def test_cwd_changed_out_of_the_worktree_keeps_the_lane(self):
+        self.hook("CwdChanged", old_cwd="/", new_cwd=self.wt)
+        self.hook("CwdChanged", cwd="/tmp", old_cwd=self.wt, new_cwd="/tmp")
+        with open(os.path.join(self.h, "sessions", "sess-1")) as f:
+            self.assertEqual(f.read(), "lane=lane-a\n")
+
+    def test_coordinator_gets_its_box(self):
+        with open(os.path.join(self.h, "sessions", "coordinator"), "w") as f:
+            f.write("session=sess-1\n")
+        mid = self.put("coordinator", "for kord")
+        self.put("lane-a", "for the lane")
+        out, _ = self.hook("UserPromptSubmit")
+        text = self.text(out, "UserPromptSubmit")
+        self.assertIn("for kord", text)
+        self.assertNotIn("for the lane", text)
+        self.assertEqual(self.state(mid)[0], "t")
+        self.hook("SessionStart", source="startup")
+        self.assertFalse(os.path.exists(os.path.join(self.h, "sessions", "sess-1")))
+
+    # -- the database down, slow, or never answering the commit --
+
+    def test_hook_database_down_is_silent_and_quick(self):
+        self.conf("service=down\n")
+        for event in ("UserPromptSubmit", "Stop", "SessionStart"):
+            self.assertEqual(self.hook(event)[0], "")
+        self.touch(self.flag())
+        self.assertEqual(self.hook("PostToolUse")[0], "")
+
+    def test_hook_database_slow_shows_nothing_and_marks_nothing(self):
+        mid = self.put("lane-a", "behind a lock")
+        locker = subprocess.Popen(["psql", "-X", "-q", "service=box"], stdin=subprocess.PIPE, text=True,
+                                  stdout=subprocess.DEVNULL, env=self.env())
+        locker.stdin.write("begin; lock table messages in access exclusive mode; select pg_sleep(30);\n")
+        locker.stdin.flush()
+        try:
+            time.sleep(1)
+            out, _ = self.hook("UserPromptSubmit")
+            self.assertEqual(out, "")
+        finally:
+            locker.kill()
+            locker.wait()
+        time.sleep(0.5)
+        self.assertEqual(self.state(mid)[0], "f")
+
+    def test_hook_prints_before_it_commits(self):
+        mid = self.put("lane-a", "printed first")
+        out, _ = self.hook("UserPromptSubmit", env=self.psql_env(PASS_PSQL))
+        self.assertIn("printed first", self.text(out, "UserPromptSubmit"))
+        self.assertFalse(os.path.exists(os.path.join(self.h, "inbox", ".down")))   # the box answered
+        end = time.monotonic() + 5
+        while self.state(mid)[0] != "f" and time.monotonic() < end:
+            time.sleep(0.1)
+        self.assertEqual(self.state(mid)[0], "f")
+
+    def test_hook_slow_connect_marks_nothing(self):
+        mid = self.put("lane-a", "slow to start")
+        out, _ = self.hook("UserPromptSubmit", env=self.psql_env(SLOW_PSQL, SLOW="1"))
+        self.assertEqual(out, "")
+        time.sleep(1.5)
+        self.assertEqual(self.state(mid)[0], "f")
+        out, _ = self.hook("UserPromptSubmit", env=self.psql_env(SLOW_PSQL, SLOW="0.1"))
+        self.assertIn("slow to start", self.text(out, "UserPromptSubmit"))
+        self.assertEqual(self.state(mid)[0], "t")
+
+    def test_hook_hanging_connect_is_killed_and_backs_off(self):
+        self.put("lane-a", "never reached")
+        self.touch(self.flag())
+        out, _ = self.hook("PostToolUse", env=self.psql_env(SLOW_PSQL, SLOW="5"))
+        self.assertEqual(out, "")
+        self.assertTrue(os.path.exists(os.path.join(self.h, "inbox", ".down")))
+
+    def test_hook_backs_off_a_dead_box(self):
+        self.conf("service=down\n")
+        self.touch(self.flag())
+        env = self.psql_env(SLOW_PSQL)
+        down = os.path.join(self.h, "inbox", ".down")
+        self.hook("PostToolUse", env=env)
+        self.assertTrue(os.path.exists(down))
+        self.assertEqual(self.calls(), 1)
+        self.hook("PostToolUse", env=env)
+        self.assertEqual(self.calls(), 1)
+        self.touch(down, age=61)
+        self.hook("PostToolUse", env=env)
+        self.assertEqual(self.calls(), 2)
+        self.hook("Stop", env=env, stop_hook_active=False)
+        self.assertEqual(self.calls(), 3)
+
+    def test_hook_reached_clears_down(self):
+        down = os.path.join(self.h, "inbox", ".down")
+        self.touch(down, age=61)
+        self.hook("UserPromptSubmit")
+        self.assertFalse(os.path.exists(down))
+
+    def test_hook_log_is_cut(self):
+        log = os.path.join(self.h, "msg.log")
+        with open(log, "w") as f:
+            f.write("".join(f"old {i}\n" for i in range(1001)))
+        os.chmod(os.path.join(self.h, "sessions"), 0o500)
+        try:
+            self.hook("CwdChanged", old_cwd="/", new_cwd=self.wt)
+        finally:
+            os.chmod(os.path.join(self.h, "sessions"), 0o700)
+        with open(log) as f:
+            lines = f.read().splitlines()
+        self.assertLessEqual(len(lines), 201)
+        self.assertIn("CwdChanged", lines[-1])
 
 
 if __name__ == "__main__":
