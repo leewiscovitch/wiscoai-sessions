@@ -2,14 +2,15 @@
 """lanex msg: a message box between sessions, in a PostgreSQL database (design 2026-12-14-msgbus-design.md, plan
 2026-12-14-msgbus.md). Reached as `lanex msg ...`; the session program's hooks call it as `lanex-msg hook <event>`.
 
-  lanex msg init      make the box's tables and trigger in the database msg.conf names (idempotent); prints
-                      `schema <n>`
+  lanex msg init      make the box's tables and trigger in the database msg.conf names (idempotent; on a schema-1
+                      box it adds message_seen, the migration); prints `schema <n>`
   lanex msg status    can the database be reached, the schema, the watcher's age, the unread count
   lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] [--wait <s>] <lane> <body|->
                       store a message for a lane (or `coordinator`); prints its id. --wait <s>: then wait until it
                       is shown: exit 0 when it is within <s> seconds, 4 when not
   lanex msg read [--all]
-                      show this lane's unshown messages (--all: also the shown ones still unacknowledged), once
+                      show this lane's messages new to this session (--all: also the shown ones still
+                      unacknowledged), once
   lanex msg ack <id> [note]
                       acknowledge a message sent to this lane
   lanex msg list [<lane>] [--unread] [--since <time>] [--sent]
@@ -73,6 +74,12 @@ What it carries and why:
   run, every 30 s. One waiter a lane, by flock on inbox/.waiter.<lane>, never by a look at processes. A waiter
   whose parent is gone ends (it would keep the next session's waiter out); it never marks anything shown: the
   woken session's own hooks show the messages
+- A mark per session (message_seen, schema 2) beside the row's first showing: a message one session of a lane took
+  stays new to the lane's other sessions (a second session, the one that asked, its successor) for SEEN_WINDOW_H
+  hours from that first showing and until it is acknowledged; the row's shown/shown_by/shown_to stay the first
+  showing, so the sender's side (send --wait, list, status, the watcher, the waiter) reads as before
+- The flag inbox/<lane> stays the lane's ("something no session was shown yet"): a message another session took
+  reaches a working session at its turn's end, its next message or start, not at its next tool call
 - Python with the standard library only, as bin/jobx and bin/docsx: quoting text into SQL and reading a hook's JSON
   are both unsafe in bash
 """
@@ -92,7 +99,8 @@ USAGE = ("usage: lanex msg init | status | send [opts] <lane> <body> | read [--a
          " list [<lane>] [--unread] [--since <time>] [--sent] | coordinator | watch [--once] [--sweep <s>] |"
          " wait [<lane>] [--deadline <s>] | --help")
 
-SCHEMA = 1
+SCHEMA = 2
+SEEN_WINDOW_H = 24     # hours a message first shown to one session stays new to the lane's other sessions
 
 INIT_SQL = r"""
 begin;
@@ -125,6 +133,14 @@ drop trigger if exists messages_notify on messages;
 create trigger messages_notify after insert on messages for each row execute function lanex_msg_notify();
 create table if not exists msg_schema (version int not null);
 insert into msg_schema (version) select :'schema'::int where not exists (select 1 from msg_schema);
+create table if not exists message_seen (
+  message_id bigint not null references messages (id),
+  session    text   not null check (session <> ''),
+  seen       timestamptz not null default now(),
+  seen_by    text   not null,
+  primary key (message_id, session)
+);
+update msg_schema set version = :'schema'::int where version < :'schema'::int;
 commit;
 select json_build_object('version', max(version)) from msg_schema;
 """
@@ -150,6 +166,32 @@ class BoxDown(Exception):
 
 class BoxError(Exception):
     """The database answered with an error (a statement of this program failed)."""
+
+
+def error_line(text):
+    """psql's ERROR line of a failed statement (its LINE and caret lines come after it), else last_line()."""
+    for line in reversed([l.strip() for l in text.splitlines()]):
+        if "ERROR:" in line:
+            return line.split("ERROR:", 1)[1].strip()
+    return last_line(text)
+
+
+def seen_missing(error):
+    """True when a BoxError says the table message_seen is not there: the box is still at schema 1."""
+    return 'relation "message_seen" does not exist' in str(error)
+
+
+SCHEMA_SQL = "select json_build_object('version', max(version)) from msg_schema;"
+
+
+def schema_words(settings, timeout=5):
+    """The words for a box whose schema is older than this tool's, its version asked from msg_schema."""
+    try:
+        rows = sql(SCHEMA_SQL, {}, timeout, statement_ms=int(timeout * 1000), settings=settings)
+        n = rows[0]["version"] if rows else None
+    except (BoxDown, BoxError):
+        n = None
+    return f"the box is at schema {n if n is not None else '(unknown)'}, this tool needs {SCHEMA}: lanex msg init"
 
 
 class CommitLate(BoxError):
@@ -404,26 +446,43 @@ WANTS_ACK = "(kind in ('question','task') or urgency = 'stop')"
 NOT_EXPIRED = "(expires is null or expires > now())"
 UNSHOWN = f"(shown is null and {NOT_EXPIRED})"
 UNACKED_SHOWN = f"(shown is not null and acked is null and {WANTS_ACK} and {NOT_EXPIRED})"
+# Seen by this session: its mark, or the row's first showing was to it (what the schema-1 tool wrote). The query's
+# `messages` is aliased m.
+SEEN_BY = ("(m.shown_to = :'session' or exists (select 1 from message_seen s where s.message_id = m.id and"
+           " s.session = :'session'))")
+# New to this session: never shown; or shown to another session less than SEEN_WINDOW_H hours ago and not
+# acknowledged. A session with no id (`read` at a shell) gets the lane-wide unshown ones only.
+NEW_TO = (f"({NOT_EXPIRED} and (shown is null or (:'session' <> '' and acked is null and shown > now() -"
+          f" interval '{SEEN_WINDOW_H} hours' and not {SEEN_BY})))")
 
 SHOW_SQL = r"""
 begin;
 with cand as (
-  select id, char_length(body) + char_length(owner_words) + :cost as w from messages
+  select id, char_length(body) + char_length(owner_words) + :cost as w from messages m
    where to_lane = :'lane' and (@WHERE@) order by id for update skip locked),
 run as (select id, sum(w) over (order by id) as s, row_number() over (order by id) as rn from cand),
 take as (select id from run where s <= :limit or rn = 1),
+prev as (
+  select m.id, case when :'session' <> '' and m.shown is not null and not @SEEN_BY@
+                    then to_char(m.shown at time zone 'UTC', 'HH24:MI') end as first_shown
+    from messages m join take on take.id = m.id),
 upd as (
   update messages m set
     shown = coalesce(m.shown, now()),
     shown_by = case when m.shown is null then :'by' else m.shown_by end,
     shown_to = case when m.shown is null then :'session' else m.shown_to end,
-    reshown = case when m.shown is not null and m.reshown is null then now() else m.reshown end
-   from take where m.id = take.id returning m.*)
+    reshown = case when m.shown is not null and m.reshown is null
+                    and (m.kind in ('question','task') or m.urgency = 'stop') then now() else m.reshown end
+   from take where m.id = take.id returning m.*),
+mark as (
+  insert into message_seen (message_id, session, seen_by)
+  select id, :'session', :'by' from take where :'session' <> '' on conflict do nothing)
 select json_build_object(
   'more', (select count(*) from cand) - (select count(*) from take),
   'rows', coalesce((select json_agg(json_build_object('id', id, 'from_lane', from_lane, 'kind', kind,
           'urgency', urgency, 'sent', to_char(sent at time zone 'UTC', 'YYYY-MM-DD HH24:MI'), 'reply_to', reply_to,
-          'body', body, 'owner_words', owner_words) order by id) from upd), '[]'::json));
+          'body', body, 'owner_words', owner_words, 'first_shown', prev.first_shown) order by id)
+          from upd join prev using (id)), '[]'::json));
 select json_build_object('left', count(*)) from messages where to_lane = :'lane' and @UNSHOWN@;
 """
 
@@ -432,17 +491,18 @@ def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None, set
               commit_by=None):
     """Mark and return the lane's messages that `where_sql` picks, at most SHOW_LIMIT characters of them, the
     oldest first: (rows, how many are left over). One transaction: a first part locks the candidates
-    (`for update skip locked`, so two sessions of one lane never get the same message), the update marks them
-    and returns them. `commit_after(rows, more)`, when given, runs after the rows are read and before the commit
+    (`for update skip locked`, so two sessions of one lane never get the same message at once), the update marks
+    them and returns them, and each taken one gets the session's mark in message_seen (none for session ''). `commit_after(rows, more)`, when given, runs after the rows are read and before the commit
     (a hook prints there: killed before the commit, nothing is marked and the message is shown again). A message
-    shown before only gets `reshown`; `shown` is never touched twice. Removes inbox/<lane> when nothing unshown
+    shown before keeps its first showing (`shown`, `shown_by`, `shown_to`; `reshown` set once when it wants an
+    acknowledgement) and carries `first_shown` (HH:MM UTC) when this session had not seen it. Removes inbox/<lane> when nothing unshown
     is left and the flag is older than the question (a flag set since may be for a newer message).
 
     `deadline` (time.monotonic()) bounds the answer, `commit_by` the commit; past either the psql is killed by
     its PID and BoxDown raised. Defaults: the statement's limit and four seconds."""
     settings = settings or conf()
     asked = time.time()
-    script = SHOW_SQL.replace("@WHERE@", where_sql).replace("@UNSHOWN@", UNSHOWN)
+    script = SHOW_SQL.replace("@WHERE@", where_sql).replace("@UNSHOWN@", UNSHOWN).replace("@SEEN_BY@", SEEN_BY)
     env = dict(os.environ)
     env["PGSERVICE"] = settings["service"]
     env["PGCONNECT_TIMEOUT"] = "3"
@@ -487,7 +547,7 @@ def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None, set
             err = proc.stderr.read()
             if proc.returncode == 2:
                 raise BoxDown(last_line(err) or "the connection failed")
-            raise BoxError(last_line(err) or f"psql exited {proc.returncode}")
+            raise BoxError(error_line(err) or f"psql exited {proc.returncode}")
         first, second = json.loads(lines[0]), json.loads(lines[1])
         rows, more = first["rows"], first["more"]
         if commit_after is not None:
@@ -523,6 +583,8 @@ def render(lane, rows, more):
         head = f"[{r['id']}] from {r['from_lane']} · {r['kind']} · {r['sent']} UTC"
         if r["reply_to"] is not None:
             head += f" · answers {r['reply_to']}"
+        if r.get("first_shown"):
+            head += f" · first shown {r['first_shown']} UTC to another session"
         out.append(head)
         out.append(r["body"])
         if r["owner_words"]:
@@ -643,12 +705,14 @@ def cmd_read(args):
         die(2, USAGE)
     settings = conf()
     lane = my_lane()
-    where = f"{UNSHOWN} or {UNACKED_SHOWN}" if args else UNSHOWN
+    where = f"{NEW_TO} or {UNACKED_SHOWN}" if args else NEW_TO
     try:
         rows, more = show_rows(lane, where, "read", my_session(), 5000)
     except BoxDown as e:
         die(3, f"the database cannot be reached (service {settings['service']}): {e}")
     except BoxError as e:
+        if seen_missing(e):
+            die(3, schema_words(settings))
         die(3, f"the database refused (service {settings['service']}): {e}")
     sys.stdout.write(render(lane, rows, more))
     return 0
@@ -1165,16 +1229,17 @@ def hook_log(event, text):
 
 
 def hook_where(event, data):
-    """The messages an event shows, as SQL over the record's words."""
+    """The messages an event shows, as SQL over the record's words: those new to the session (at a tool call only
+    when the lane's flag is there: the flag is the lane's)."""
     if event in AT_TOOL:
-        return f"{UNSHOWN} and urgency in ('next','stop')"
+        return f"{NEW_TO} and urgency in ('next','stop')"
     if event == "Stop":
         if data.get("stop_hook_active") is True:
-            return UNSHOWN
-        return f"{UNSHOWN} or ({UNACKED_SHOWN} and reshown is null)"
+            return NEW_TO
+        return f"{NEW_TO} or ({UNACKED_SHOWN} and reshown is null)"
     if event == "SessionStart":
-        return f"{UNSHOWN} or {UNACKED_SHOWN}"
-    return UNSHOWN
+        return f"{NEW_TO} or {UNACKED_SHOWN}"
+    return NEW_TO
 
 
 def hook_body(event, start):
@@ -1244,7 +1309,10 @@ def hook_body(event, start):
         hook_log(event, f"the database (service {settings['service']}): {e}")
         return
     except BoxError as e:
-        hook_log(event, f"the database refused (service {settings['service']}): {e}")
+        if seen_missing(e):
+            hook_log(event, schema_words(settings, timeout=max(0.1, start + HOOK_COMMIT - time.monotonic())))
+        else:
+            hook_log(event, f"the database refused (service {settings['service']}): {e}")
         return
     try:
         os.remove(down)

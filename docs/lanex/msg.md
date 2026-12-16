@@ -7,7 +7,8 @@ checks it. A change to a command changes this document in the same commit. Names
 `host-a`, the service `box`).
 
 Built: `init`, `status` (the plan's Task 1), `send`, `read`, `ack`, `list` and `coordinator` (Task 2), `watch`
-(Task 3), `hook` (Task 4), `wait`, `send --wait`, the hook `Stop-wait` and `lanex-watch`'s lines (Task 5).
+(Task 3), `hook` (Task 4), `wait`, `send --wait`, the hook `Stop-wait` and `lanex-watch`'s lines (Task 5); a mark
+per session, schema 2 (plan `docs/superpowers/plans/2026-12-16-msgbus-flow.md`, Task 1).
 
 ## For every command
 
@@ -39,13 +40,17 @@ A `msg.conf` without `service=`: `lanex msg: <path> has no service= line`, exit 
 ## `lanex msg init`
 
 Makes the box in the database the service names: the table `messages`, its two indexes, the trigger that sends
-`NOTIFY lanex_msg` with the lane's name after each insert, and `msg_schema` holding the schema's version. In one
-transaction; run again, it changes nothing. Prints the version:
+`NOTIFY lanex_msg` with the lane's name after each insert, `msg_schema` holding the schema's version, and
+`message_seen` (the marks per session). In one transaction; run again, it changes nothing. Prints the version:
 
 ```
 $ lanex msg init
-schema 1
+schema 2
 ```
+
+Run on a schema-1 box (one the earlier tool made), it is the migration: in the same one transaction it adds
+`message_seen` (empty) and sets `msg_schema` to 2; no row of `messages` changes. The old tool runs on a schema-2
+box as before (it never reads the new table).
 
 The database and its role are the adopting project's to make; `init` needs a role that may create tables there.
 
@@ -57,7 +62,7 @@ Can the database be reached, and what is in it:
 $ lanex msg status
 service: box
 database: reachable
-schema: 1
+schema: 2
 watcher: 12 s ago
 unread: 0
 ```
@@ -85,6 +90,12 @@ else `sessions/$CLAUDE_CODE_SESSION_ID` (`lane=<lane>`); else the lane of `inbox
 - *wants an acknowledgement:* `kind` is `question` or `task`, or `urgency` is `stop`
 - *unshown:* not shown yet and not expired (`expires` empty or in the future)
 - *unread:* unshown, or wants an acknowledgement and `acked` is empty
+- *seen by a session:* a row of `message_seen` for the message and the session, or the message's `shown_to` is
+  the session (what the schema-1 tool wrote, and writes on a host that has not pulled yet)
+- *new to a session:* not expired, and either unshown, or (the session has an id, `acked` is empty, it was first
+  shown less than **24 hours** ago (`SEEN_WINDOW_H`), and it is not seen by the session). So a message one session
+  of a lane took reaches the lane's other sessions (a second session, the one that asked, its successor) for a
+  day, never once it is acknowledged; a lane's session next week is not shown last week's notes
 
 ## `lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] [--wait <s>] <lane> <body|->`
 
@@ -105,12 +116,18 @@ Stores a message and prints its id. `<lane>` is a lane's name or `coordinator`; 
 
 ## `lanex msg read [--all]`
 
-Gives this lane's unshown messages once: one transaction locks them (`for update skip locked`, so two sessions
-of one lane never get the same message), marks them `shown`/`shown_by` `read`/`shown_to` the session, and prints
-them, oldest first, at most 8,000 characters (a body, its owner words and 50 for the header each); the rest is
-`and <n> more: lanex msg read`. Nothing unshown: no output, exit 0. `--all` also gives the shown messages that
-want an acknowledgement and have none; those only get `reshown` set (`shown` is never touched twice). Expired
-messages are never given. The flag `inbox/<lane>` is removed when nothing unshown is left.
+Gives this lane's messages new to the session (`$CLAUDE_CODE_SESSION_ID`) once: one transaction locks them
+(`for update skip locked`, so two sessions of one lane never take the same message at once), marks an unshown one
+`shown`/`shown_by` `read`/`shown_to` the session (a shown one keeps its first showing), writes the session's mark in
+`message_seen` (`seen_by` `read`), and prints them, oldest first, at most 8,000 characters (a body, its owner words and 50 for the header each); the rest is
+`and <n> more: lanex msg read`. Nothing new: no output, exit 0. `--all` also gives the shown messages that
+want an acknowledgement and have none; a shown message that wants one gets `reshown` set the first time it is
+given again (`shown` is never touched twice). Expired messages are never given. The flag `inbox/<lane>` is
+removed when nothing unshown is left. With no `$CLAUDE_CODE_SESSION_ID` (typed at a shell) it is lane-wide, as
+before: the unshown ones only, and no mark is written.
+
+A message another session was shown first carries it at its header's end: ` · first shown <HH:MM> UTC to another
+session` (the time of that first showing).
 
 The text, the same from a hook (Task 4):
 
@@ -119,7 +136,7 @@ lanex msg: 2 for lane lane-a
 [41] from coordinator · answer · 2026-12-14 20:31 UTC · answers 39
 <the body>
 the owner's words, quoted: "<owner_words>"
-[42] from lane-b · task · 2026-12-14 20:32 UTC
+[42] from lane-b · task · 2026-12-14 20:32 UTC · first shown 20:40 UTC to another session
 <the body>
 -> lanex msg ack 42 "<what you do about it>"
 and 3 more: lanex msg read
@@ -189,15 +206,16 @@ events, no matcher, `timeout` 5). The input is the hook's JSON on stdin (`docs/l
 
 | Event | Shows | Asks |
 |---|---|---|
-| `PostToolUse`, `PostToolUseFailure` | unshown `next` (and `stop`) messages, only when the flag `inbox/<lane>` is there; finds none: removes the flag | the flag, then the database |
-| `Stop` | every unshown message, `later` too; unless the input's `stop_hook_active` is true, also each shown one that wants an acknowledgement, has none and was not shown twice yet (sets `reshown`) | the database |
-| `UserPromptSubmit` | every unshown message | the database |
-| `SessionStart` | every unshown message, and every shown one still waiting for its acknowledgement (each time; `reshown` set when empty); writes `sessions/<id>` when `cwd` is in a lane's worktree | the database |
+| `PostToolUse`, `PostToolUseFailure` | `next` (and `stop`) messages new to the session, only when the flag `inbox/<lane>` is there; finds none: removes the flag. The flag is the lane's ("something no session was shown yet"): a message another session took sets none, so it reaches a working session at its turn's end, its next message or start, not at its next tool call | the flag, then the database |
+| `Stop` | every message new to the session, `later` too; unless the input's `stop_hook_active` is true, also each shown one that wants an acknowledgement, has none and was not shown twice yet (sets `reshown`) | the database |
+| `UserPromptSubmit` | every message new to the session | the database |
+| `SessionStart` | every message new to the session, and every shown one still waiting for its acknowledgement (each time; `reshown` set when empty); writes `sessions/<id>` when `cwd` is in a lane's worktree | the database |
 | `CwdChanged` | nothing; writes `sessions/<id>` when the new folder is in a lane's worktree (a folder in none keeps the lane) | nothing |
 
 The answer, when there is something: for `Stop` `{"decision":"block","reason":"<text>"}` (the turn goes on);
 for the others `{"hookSpecificOutput":{"hookEventName":"<event>","additionalContext":"<text>"}}`. The text is a
-showing's (`read` above). `shown_by` is the event's name, `shown_to` the input's `session_id`.
+showing's (`read` above). `shown_by` is the event's name, `shown_to` the input's `session_id` (on the first
+showing only); each message shown gets the session's mark in `message_seen`, `seen_by` the event's name.
 
 **Silent** (exit 0, no output, nothing marked): no `msg.conf` (or no `service=`); `SLURM_JOB_ID` set (a job);
 `agent_id` in the input (a subagent's event); no lane (the coordinator mark, `sessions/<id>`, `.lanes` by `cwd`:
@@ -332,15 +350,28 @@ create table if not exists messages (
 create index if not exists messages_unshown on messages (to_lane) where shown is null;
 create index if not exists messages_unacked on messages (to_lane) where shown is not null and acked is null;
 -- trigger messages_notify, after insert, for each row: perform pg_notify('lanex_msg', new.to_lane)
-create table if not exists msg_schema (version int not null);   -- one row: 1
+create table if not exists msg_schema (version int not null);   -- one row: 2
+create table if not exists message_seen (                        -- schema 2: a mark per session
+  message_id bigint not null references messages (id),
+  session    text   not null check (session <> ''),
+  seen       timestamptz not null default now(),
+  seen_by    text   not null,               -- the event's name, or 'read'
+  primary key (message_id, session)
+);
 ```
 
 - `from_lane`, `to_lane`: a lane's name, or `coordinator`; `owner` only on rows the owner's own way writes (never
   `lanex msg send`, step 6)
 - `shown`, `shown_by`, `shown_to`: when a hook or `read` first gave the message to a session, which event, which
   session; `reshown` the second showing of a message still waiting for its acknowledgement; `acked`, `ack_note`
-  the session's acknowledgement
+  the session's acknowledgement. They stay the **first** showing: what the sender sees (`send --wait`, `list`'s
+  state, `status`'s `unread`, the watcher's flag, the waiter, `lanex-watch`'s `UNREAD`) reads them as before
+- `message_seen`: which session was shown which message, when, by which event (`read` or the hook's); written by
+  every showing to a session with an id (`on conflict do nothing`: the first stays)
 - Rows are kept for good: the box is also the record
+- **The way back**, by hand, after the tool's commit is reverted (not needed for the old tool to run, which never
+  reads `message_seen`):
+  `psql "service=box" -c 'drop table message_seen' -c 'update msg_schema set version = 1'`
 
 ## By hand
 
@@ -348,11 +379,14 @@ What `init` does, for a person at a shell (the service file and `.pgpass` in pla
 
 ```sh
 psql "service=box" -c 'select 1'            # the database answers
-lanex msg init                              # the box; prints schema 1
+lanex msg init                              # the box; prints schema 2
 psql "service=box" -c '\d messages'         # the table as above
 psql "service=box" -c 'listen lanex_msg'    # a notification arrives at this session's next statement
 ```
 
 What goes wrong: `lanex msg: no box here` (no `msg.conf` in `$LANEX_HOME`); `... cannot be reached (service box):
 ...` (the service's host, the network, `pg_hba.conf` or the password: `psql "service=box"` by hand shows the
-same line); `... refused ...: permission denied for schema public` (the role may not create tables there).
+same line); `... refused ...: permission denied for schema public` (the role may not create tables there);
+`lanex msg: the box is at schema 1, this tool needs 2: lanex msg init` from `read` (exit 3; a hook says the same in
+`msg.log` and shows nothing, marking nothing): the tool was pulled before the box was taken to schema 2, and
+`lanex msg init` does it.
