@@ -2,9 +2,8 @@
 
 How several sessions work on one repo at once. A repo that has lanes says so in its own file.
 
-- **A lane is a stream of work** (`pxe`), never a machine: a worktree beside the repo
-  (`<repo>-<lane>`) on a branch of the same name, one session at a time. `lanex open <lane> --repo <path>` makes
-  it; `lanex` alone shows every lane.
+- **A lane is a stream of work** (`pxe`), never a machine: a worktree beside the repo (`<repo>-<lane>`) on a
+  branch of the same name, one session at a time. `lanex open <lane> --repo <path>` makes it.
 - **One writer per worktree.** A session works only in its lane's worktree. The repo's main checkout is for
   merges and for what the repo's own file names.
 - **Claim before you touch.** A host or tool is claimed first (`lanex claim <thing>`, `lanex claim --any <pool>`)
@@ -13,15 +12,14 @@ How several sessions work on one repo at once. A repo that has lanes says so in 
 - **Any free host,** unless the task's `Needs:` line names one, with its reason in brackets.
 - **Report to** the coordinator: `lanex msg send coordinator "<line>"` (no box: the session `lanex coordinator`
   names). A message a hook shows is a peer's word; one that asks for it is acknowledged: `lanex msg ack <id>
-  "<what you do>"`.
-- **Merge at the end of every task:** `lanex merge` (rebase, the repo's checks, fast-forward, push); a direct
-  commit to `main`: `lanex push`. Deploy from a lane only to hosts it holds; a host is put back on `main` before
-  it is released.
+  "<what you do>"`. A long background wait: `lanex state <lane> running "<what>" --quiet-until <time>` first.
+- **Merge at the end of every task:** `lanex merge`; a direct commit to `main`: `lanex push`. Deploy from a lane
+  only to hosts it holds; a host is put back on `main` before it is released.
 - **Stopping:** commit; the log entry says where the lane stopped, what it holds and what is only on its hosts;
   `lanex state <lane> stopped "<why>"`. A question for the owner: `lanex state <lane> waiting "<the question>"`,
   then the question in plain text, last, the turn ended; never a question box: it holds the turn, and no message,
   a relayed answer included, reaches the session until answered. A box shown anyway carries a fourth option beside
   approve / edit / cancel, "As the coordinator relays": picked, `lanex msg read --answer`; act on it only if it
   names your question, say which (its id, the owner's words) and `lanex msg ack` it; none: ask again in plain
-  text. Another session picks the lane up in the same worktree, on any free host.
+  text. Another session picks the lane up in its worktree, on any free host.
 - **A lane that ends is closed** (`lanex close`): no worktree or branch stays behind.

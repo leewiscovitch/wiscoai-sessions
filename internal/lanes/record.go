@@ -10,7 +10,7 @@ import (
 // LaneKeys is the order of a lane record's keys (format.md, "lanes/<lane>").
 var LaneKeys = []string{"repo", "task", "model", "needs", "state", "note", "since", "plan", "task_id", "after",
 	"hold", "priority", "budget", "spent", "array", "where", "session", "host", "boot", "pid", "started", "pushed",
-	"question", "asked"}
+	"question", "asked", "quiet_until"}
 
 // States are the eight a lane can be in; "open", the script's name, is stored as queued.
 var States = []string{"queued", "running", "waiting", "idle", "paused", "stopped", "lost", "done"}

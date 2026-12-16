@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests bin/lanex-watch against a fake `lanex` on the PATH (no real board): LEFT (running to stopped, waiting
 # straight to stopped, gone), WAITING with its note, DEADLINE, usage errors, --once with its state file, and PENDING, QUIET, FULL (fake
-# conversation files and a fake /proc through the script's two seams), a failed `lanex` as no change, --carry, --log.
+# conversation files and a fake /proc through the script's two seams), a failed `lanex` as no change, --carry, --log,
+# a WAITING told once for a lane new to the carry, a QUIET told once (--carry, --quiet-remind) and quiet_until=.
 # Usage: tests/lanex_watch_test.sh (or ./test). Exit codes: 0 all hold, 1 a miss (each one printed).
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -13,11 +14,13 @@ trap 'rm -rf "$dir"' EXIT
 mkdir "$dir/bin" "$dir/lanes"
 cat > "$dir/bin/lanex" <<'F'
 #!/usr/bin/env bash
-# fake: lanes are files $FAKE/lanes/<lane> holding "<state> <since> <worktree> <note>"
+# fake: lanes are files $FAKE/lanes/<lane> holding "<state> <since> <worktree> <note>"; $FAKE/qu-<lane>, when
+# there, is its quiet_until=
 if [ "${1:-}" = show ]; then
   [ -e "$FAKE/fail-$2" ] && exit 1
   read -r s si w n < "$FAKE/lanes/$2" || exit 1
   echo "worktree=$w"; echo "state=$s"; echo "note=$n"; echo "since=$si"
+  if [ -e "$FAKE/qu-$2" ]; then echo "quiet_until=$(cat "$FAKE/qu-$2")"; fi
 else
   [ -e "$FAKE/fail-list" ] && exit 1
   echo "LANE STATE"
@@ -354,4 +357,50 @@ out=$(PATH="$dir/bin:/usr/bin:/bin" quick 2>&1); [ "$out" = DEADLINE ] || miss "
 mv "$dir/lanex-msg.away" "$dir/bin/lanex-msg"
 rm -rf "$dir/msg"
 "$watch" --unread x 2> /dev/null; [ $? -eq 2 ] || miss "bad --unread exit"
+# ---- --carry: a lane new to the carry that waits is told once (the double WAITING of 2026-12-16: carried() and the
+# WAITING branch both added "<lane> waiting", and two lines are not "waiting")
+rm -f "$cy" "$dir"/lanes/* "$dir"/tr/p/*
+set_lane a running x 0 /w/r-a; transcript sa /w/r-a 1
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry waiting, start: '$out'"
+set_lane b waiting "q?" 0 /w/r-b
+out=$(quick --carry "$cy"); [ "$out" = "WAITING b: q?" ] || miss "carry waiting, a new lane: '$out'"
+[ "$(grep -c '^b ' "$cy")" = 1 ] || miss "carry waiting, b once in the carry: '$(cat "$cy")'"
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry waiting, told twice: '$out'"
+# a new lane that waits while a LEFT is printed first is told by the next run, not lost
+set_lane c running x 0 /w/r-c; transcript sc /w/r-c 1
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry left+waiting, start: '$out'"
+set_lane c stopped; set_lane d waiting "d?" 0 /w/r-d
+out=$(quick --carry "$cy"); [ "$out" = "LEFT c: running -> stopped" ] || miss "carry left+waiting, left first: '$out'"
+out=$(quick --carry "$cy"); [ "$out" = "WAITING d: d?" ] || miss "carry left+waiting, the waiting after: '$out'"
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "carry left+waiting, all told: '$out'"
+# ---- QUIET is told once with --carry: again when the file changed and went quiet again, or after --quiet-remind
+rm -f "$cy" "$dir"/lanes/* "$dir"/tr/p/*
+set_lane a running x 90 /w/r-a; transcript sa /w/r-a 40
+out=$(quick --carry "$cy"); [ "$out" = "QUIET a: 40 min" ] || miss "quiet told, first: '$out'"
+grep -q '^told QUIET a [0-9]* [0-9]*$' "$cy" || miss "quiet told, the carry: '$(cat "$cy")'"
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "quiet told, the same file: '$out'"
+out=$(quick); [ "$out" = "QUIET a: 40 min" ] || miss "quiet told, without --carry: '$out'"
+transcript sa /w/r-a 35
+out=$(quick --carry "$cy"); [ "$out" = "QUIET a: 35 min" ] || miss "quiet told, the file changed: '$out'"
+sed -i "s/^\(told QUIET a [0-9]*\) [0-9]*$/\1 $(($(date +%s) - 7300))/" "$cy"
+out=$(quick --carry "$cy"); [ "$out" = "QUIET a: 35 min" ] || miss "quiet told, the 2 h reminder: '$out'"
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "quiet told, after the reminder: '$out'"
+out=$(quick --carry "$cy" --quiet-remind 0); [ "$out" = "QUIET a: 35 min" ] || miss "quiet told, --quiet-remind 0: '$out'"
+transcript sa /w/r-a 1
+out=$(quick --carry "$cy"); [ "$out" = DEADLINE ] || miss "quiet told, fresh: '$out'"
+grep -q '^told QUIET' "$cy" && miss "quiet told, kept after it cleared: '$(cat "$cy")'"
+transcript sa /w/r-a 40
+out=$(quick --carry "$cy"); [ "$out" = "QUIET a: 40 min" ] || miss "quiet told, quiet again: '$out'"
+"$watch" --quiet-remind x 2> /dev/null; [ $? -eq 2 ] || miss "bad --quiet-remind exit"
+# ---- quiet_until=: no QUIET for the lane until then (a long run said so with `lanex state ... --quiet-until`)
+rm -f "$cy" "$st"
+date -u -d '30 minutes' +%FT%TZ > "$dir/qu-a"
+out=$(quick); [ "$out" = DEADLINE ] || miss "quiet_until ahead: '$out'"
+out=$(once); [ -z "$out" ] || miss "quiet_until ahead, once: '$out'"
+date -u -d '1 minute ago' +%FT%TZ > "$dir/qu-a"
+out=$(quick); [ "$out" = "QUIET a: 40 min" ] || miss "quiet_until passed: '$out'"
+out=$(once); [ "$out" = "QUIET a: 40 min" ] || miss "quiet_until passed, once: '$out'"
+echo "not a time" > "$dir/qu-a"
+out=$(quick); [ "$out" = "QUIET a: 40 min" ] || miss "quiet_until unreadable: '$out'"
+rm -f "$dir/qu-a" "$dir"/lanes/* "$dir"/tr/p/*
 exit $fail

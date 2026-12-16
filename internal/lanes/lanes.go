@@ -161,10 +161,48 @@ func isState(s string) bool {
 	return false
 }
 
-// StateCmd is `lanex state [<lane>] <state> ["<note>"]` (commands.md).
+// quietUntil reads --quiet-until's value against the clock t: <n>m or <n>h from t, or a UTC time
+// (YYYY-MM-DDTHH:MM[:SS]Z); the stored stamp, or exit 2.
+func quietUntil(x string, t time.Time) (string, error) {
+	if n := len(x); n >= 2 && (x[n-1] == 'm' || x[n-1] == 'h') {
+		d, err := time.ParseDuration(x)
+		if err == nil && d > 0 && strings.Trim(x[:n-1], "0123456789") == "" {
+			return board.Stamp(t.Add(d)), nil
+		}
+	}
+	for _, f := range []string{"2006-01-02T15:04Z", "2006-01-02T15:04:05Z"} {
+		if u, err := time.Parse(f, x); err == nil {
+			return board.Stamp(u), nil
+		}
+	}
+	return "", exit.New(exit.Usage, "bad time '%s'", x)
+}
+
+// StateCmd is `lanex state [<lane>] <state> ["<note>"] [--quiet-until <time>]` (commands.md). --quiet-until goes
+// with running only: a long run with no tool call, on which bin/lanex-watch says no QUIET until then
+// (quiet_until=; any later state drops it).
 func StateCmd(args []string, stdout io.Writer) error {
-	const usage = `usage: lanex state [<lane>] <state> ["<note>"]`
-	var given string
+	const usage = `usage: lanex state [<lane>] <state> ["<note>"] [--quiet-until <time>]`
+	var given, qu string
+	clock, err := board.Now()
+	if err != nil {
+		return err
+	}
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		if args[i] != "--quiet-until" {
+			rest = append(rest, args[i])
+			continue
+		}
+		if i+1 >= len(args) {
+			return exit.New(exit.Usage, usage)
+		}
+		if qu, err = quietUntil(args[i+1], clock); err != nil {
+			return err
+		}
+		i++
+	}
+	args = rest
 	if len(args) >= 1 && !isState(args[0]) {
 		given, args = args[0], args[1:]
 	}
@@ -177,6 +215,9 @@ func StateCmd(args []string, stdout io.Writer) error {
 	}
 	if len(args) > 2 {
 		return exit.New(exit.Usage, "too many arguments")
+	}
+	if qu != "" && st != "running" {
+		return exit.New(exit.Usage, "--quiet-until goes with running")
 	}
 	note := ""
 	if len(args) == 2 {
@@ -209,6 +250,10 @@ func StateCmd(args []string, stdout io.Writer) error {
 			return err
 		}
 		SetState(rec, st, note, at)
+		delete(rec, "quiet_until")
+		if qu != "" {
+			rec["quiet_until"] = qu
+		}
 		if pushed != "" {
 			rec["pushed"] = pushed
 		}
@@ -220,10 +265,14 @@ func StateCmd(args []string, stdout io.Writer) error {
 }
 
 // SetState sets state= and note= (since= when either changed) and drops what the new state leaves behind
-// (format.md: question= and asked= when leaving waiting; session=, boot=, pid= for queued, stopped, lost, done).
+// (format.md: question= and asked= when leaving waiting; quiet_until= when leaving running; session=, boot=, pid=
+// for queued, stopped, lost, done).
 func SetState(rec map[string]string, st, note, at string) {
 	if rec["state"] != st || rec["note"] != note {
 		rec["since"] = at
+	}
+	if st != "running" {
+		delete(rec, "quiet_until")
 	}
 	if st != "waiting" {
 		delete(rec, "question")

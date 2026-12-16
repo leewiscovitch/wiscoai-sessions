@@ -88,6 +88,24 @@ grep -q '^since=2026-12-12T04:08:00Z$' "$sf" || miss "display_tz: stored time ch
 "$lanex" state pxe running > /dev/null
 is 2 "$lanex" state pxe flying
 is 2 "$lanex" state nolane running
+# quiet_until: a long run said so (bin/lanex-watch is silent on QUIET until then); any later state drops it
+"$lanex" state pxe running "a long run" --quiet-until 90m || miss "quiet_until: 90m failed"
+qu=$(sed -n 's/^quiet_until=//p' "$LANEX_HOME/lanes/pxe")
+d=$(( $(date -d "$qu" +%s) - $(date +%s) ))
+[ "$d" -gt 5300 ] && [ "$d" -le 5400 ] || miss "quiet_until: 90m is '$qu'"
+grep -q '^note=a long run$' "$LANEX_HOME/lanes/pxe" || miss "quiet_until: note"
+"$lanex" state pxe --quiet-until 2h running || miss "quiet_until: the flag first failed"
+"$lanex" state pxe running --quiet-until 2026-12-31T10:00Z || miss "quiet_until: a time failed"
+grep -q '^quiet_until=2026-12-31T10:00:00Z$' "$LANEX_HOME/lanes/pxe" || miss "quiet_until: a time stored: $(cat "$LANEX_HOME/lanes/pxe")"
+"$lanex" show pxe | grep -q '^quiet_until=2026-12-31T10:00:00Z$' || miss "quiet_until: not in show"
+"$lanex" state pxe running "back"
+grep -q '^quiet_until=' "$LANEX_HOME/lanes/pxe" && miss "quiet_until: kept by a later state"
+is 2 "$lanex" state pxe waiting "q?" --quiet-until 1h
+case $out in *"--quiet-until goes with running"*) ;; *) miss "quiet_until with waiting: $out" ;; esac
+is 2 "$lanex" state pxe running --quiet-until soon
+case $out in *"bad time 'soon'"*) ;; *) miss "quiet_until bad time: $out" ;; esac
+is 2 "$lanex" state pxe running --quiet-until
+"$lanex" state pxe running > /dev/null
 
 # show
 "$lanex" show pxe | grep -q 'task=an install' || miss "show: no task line"

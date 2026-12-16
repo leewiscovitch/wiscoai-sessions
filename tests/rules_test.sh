@@ -80,7 +80,7 @@ check "$start" 'Nothing open first' '90 seconds' 'Not now' 'archive nothing' 'do
   'approval follows' 'started you'
 check "$coord" 'standard first message' 'send_message' 'lanex state <lane> open' '300k tokens' \
   "Let's talk about" 'End recorded' "Let's work on" 'environment_id' 'Report back' 'approve / edit / cancel' \
-  'open "starting"' 'PENDING' 'QUIET' 'fewer than three tasks' 'lanex-watch --carry' \
+  'open "starting"' 'PENDING' 'QUIET' '--quiet-until' 'fewer than three tasks' 'lanex-watch --carry' \
   'lanex msg send' '--owner-words' 'nudge' 'never a question box' 'As the coordinator relays' 'plain text'
 # the message box (msgbus plan, Task 6): the relay goes by the box, so the old way's words are gone
 # shellcheck disable=SC2016 # backticks are the text looked for, not a command
@@ -101,7 +101,7 @@ check rules/working.md 'Automate, and explain' 'comes with its commands' 'The CL
   'secrets in plain text' 'Never let a command hang' 'Kill by name or pattern'
 check rules/lanes.md 'A lane is a stream of work' 'One writer per worktree' 'Claim before you touch' 'never taken' \
   'Any free host' 'lanex merge' 'stopped' 'waiting' 'lanex close' 'lanex msg send coordinator' 'lanex msg ack' \
-  'never a question box' 'plain text' 'As the coordinator relays' 'lanex msg read --answer'
+  'never a question box' 'plain text' 'As the coordinator relays' 'lanex msg read --answer' '--quiet-until <time>'
 check template/AGENTS.md 'This repo has lanes' 'docs/log/' 'Needs:' '.lanex/check'
 check rules/memory.md 'how the owner works' 'never a secret' 'promoted' 'deleted'
 

@@ -106,7 +106,7 @@ map gets its line when new (a name that already maps to another path: exit 1, `l
 command on a host whose `repos` lacks the lane's repo: exit 3, `lanex: lane <lane>: its repo <name> is not in
 <LANEX_HOME>/repos on this host` (`log`: `lanex: the repo <name> is not in <LANEX_HOME>/repos on this host`). The state was `open`; it is `queued`.
 
-### `lanex state [<lane>] <state> ["<note>"]`
+### `lanex state [<lane>] <state> ["<note>"] [--quiet-until <time>]`
 
 Sets the lane's state, note and time. Prints nothing. The states: `queued`, `running`, `waiting`, `idle`,
 `paused`, `stopped`, `lost`, `done`, and `open` (stored as `queued`). A session sets `stopped`, `waiting` and
@@ -122,6 +122,18 @@ lane.
 **New:** `stopped`, run on the lane's host, first pushes the lane's branch to `origin` and stores `pushed=`; a
 push that fails is a warning (`lanex: warning: <lane> not pushed`) and the state is still set. `waiting` with a
 note stores the note as `question=` too.
+
+**New** (both lanex, 2026-12-16): `--quiet-until <time>`, anywhere among the arguments, with `running` only: the
+lane starts a long run that makes no tool call (a background command), and `bin/lanex-watch` says no `QUIET` for it
+until then. `<time>` is `<n>m` or `<n>h` from now, or a UTC time `YYYY-MM-DDTHH:MM[:SS]Z`; stored as
+`quiet_until=<UTC time>`. Every later `state` write without it drops it (the Go lanex's other writes, when they
+leave `running`).
+
+| Case | Exit | Prints |
+|---|---|---|
+| with another state | 2 | `lanex: --quiet-until goes with running` |
+| not such a time | 2 | `lanex: bad time '<x>'` |
+| no value | 2 | the usage line |
 
 ### `lanex show [<lane>]`
 

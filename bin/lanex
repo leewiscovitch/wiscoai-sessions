@@ -4,8 +4,11 @@
 # Usage:
 #   lanex open <lane> --repo <path> [--task "<text>"] [--model <m>] [--needs "<text>"]
 #                                                               worktree <path>-<lane> on branch <lane>, state open (no session yet); prints its path
-#   lanex state [<lane>] open|running|waiting|stopped ["<note>"]  set the lane's state, note and time (open with a
-#                              note: queued work, its condition in the note, no session yet)
+#   lanex state [<lane>] open|running|waiting|stopped ["<note>"] [--quiet-until <n>m|<n>h|<UTC time>]
+#                              set the lane's state, note and time (open with a note: queued work, its condition in
+#                              the note, no session yet). --quiet-until, with running only: a long run with no tool
+#                              call (a background command); bin/lanex-watch says no QUIET for the lane until then.
+#                              Stored as quiet_until=; any later state drops it
 #   lanex show [<lane>]                                         the lane's values, claims, commits not on main, newest log
 #   lanex                                                       the board: every lane, then the free things
 #   lanex claim <thing> [--lane <lane>] [--for "<text>"]        claim one thing
@@ -210,12 +213,16 @@ cmd_list() {
   done < "$home/things"
 }
 
-# write_lane <lane> <repo> <worktree> <task> <model> <needs> <state> <note> <since>: the lane file, all at once
+# write_lane <lane> <repo> <worktree> <task> <model> <needs> <state> <note> <since> [<quiet_until>]: the lane file,
+# all at once
 write_lane() {
   local f="$home/lanes/$1" t
   t=$(mktemp "$home/lanes/.new.XXXXXX") || die 3 "cannot write in $home/lanes"
-  printf 'repo=%s\nworktree=%s\nbranch=%s\ntask=%s\nmodel=%s\nneeds=%s\nstate=%s\nnote=%s\nsince=%s\n' \
-    "$2" "$3" "$1" "$4" "$5" "$6" "$7" "$8" "$9" > "$t" || die 3 "cannot write $f"
+  {
+    printf 'repo=%s\nworktree=%s\nbranch=%s\ntask=%s\nmodel=%s\nneeds=%s\nstate=%s\nnote=%s\nsince=%s\n' \
+      "$2" "$3" "$1" "$4" "$5" "$6" "$7" "$8" "$9"
+    [ -z "${10:-}" ] || printf 'quiet_until=%s\n' "${10}"
+  } > "$t" || die 3 "cannot write $f"
   mv "$t" "$f" || die 3 "cannot write $f"
 }
 
@@ -253,8 +260,30 @@ cmd_open() {
 # existing_lane <lane>: exit 2 unless its file exists
 existing_lane() { [ -f "$home/lanes/$1" ] || die 2 "unknown lane '$1'"; }
 
+# quiet_time <x>: <n>m or <n>h from now, or a UTC time (YYYY-MM-DDTHH:MM[:SS]Z), as %FT%TZ; else exit 2
+quiet_time() {
+  local x=$1
+  case $x in
+    [0-9]*m | [0-9]*h) [[ $x =~ ^[0-9]+[mh]$ ]] || die 2 "bad time '$x'"
+      date -u -d "@$((EPOCHSECONDS + ${x%?} * $([ "${x: -1}" = h ] && echo 3600 || echo 60)))" +%FT%TZ ;;
+    *) [[ $x =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?Z$ ]] || die 2 "bad time '$x'"
+      date -u -d "$x" +%FT%TZ 2> /dev/null || die 2 "bad time '$x'" ;;
+  esac
+}
+
 cmd_state() {
-  local lane='' st note=''
+  local lane='' st note='' qu=''
+  local -a rest=()
+  while [ $# -gt 0 ]; do
+    if [ "$1" = --quiet-until ]; then
+      [ $# -ge 2 ] || die 2 'usage: lanex state [<lane>] open|running|waiting|stopped ["<note>"] [--quiet-until <time>]'
+      qu=$(quiet_time "$2") || exit $?
+      shift 2
+    else
+      rest+=("$1"); shift
+    fi
+  done
+  set -- ${rest[@]+"${rest[@]}"}
   case ${1:-} in
     open | running | waiting | stopped) ;;
     *) [ $# -ge 1 ] && { lane=$1; shift; } ;;
@@ -263,13 +292,14 @@ cmd_state() {
   [ -n "$st" ] || die 2 'usage: lanex state [<lane>] open|running|waiting|stopped ["<note>"]'
   case $st in open | running | waiting | stopped) ;; *) die 2 "bad state '$st'" ;; esac
   [ $# -le 2 ] || die 2 "too many arguments"
+  [ -z "$qu" ] || [ "$st" = running ] || die 2 "--quiet-until goes with running"
   note=$(oneline "${2:-}")
   need_home
   lane=$(resolve_lane "$lane") || exit $?
   existing_lane "$lane"
   local f="$home/lanes/$lane"
   write_lane "$lane" "$(kv "$f" repo)" "$(kv "$f" worktree)" "$(kv "$f" task)" "$(kv "$f" model)" \
-    "$(kv "$f" needs)" "$st" "$note" "$(date -u +%FT%TZ)"
+    "$(kv "$f" needs)" "$st" "$note" "$(date -u +%FT%TZ)" "$qu"
 }
 
 cmd_show() {

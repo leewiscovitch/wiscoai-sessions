@@ -78,6 +78,24 @@ is 2 "$lanex" state nolane running
 has "unknown lane 'nolane'"
 is 2 "$lanex" state
 has "usage: lanex state [<lane>] <state>"
+# quiet_until: a long run said so (bin/lanex-watch is silent on QUIET until then); any later state drops it
+is 0 "$lanex" state pxe running "a long run" --quiet-until 90m
+qu=$(board_kv lanes/pxe quiet_until)
+d=$(( $(date -d "$qu" +%s) - $(date +%s) ))
+[ "$d" -gt 5300 ] && [ "$d" -le 5400 ] || miss "quiet_until: 90m is '$qu'"
+[ "$(board_kv lanes/pxe note)" = "a long run" ] || miss "quiet_until: note"
+is 0 "$lanex" state pxe --quiet-until 2h running
+is 0 "$lanex" state pxe running --quiet-until 2026-12-31T10:00Z
+[ "$(board_kv lanes/pxe quiet_until)" = 2026-12-31T10:00:00Z ] || miss "quiet_until: a time stored"
+"$lanex" show pxe | grep -q '^quiet_until=2026-12-31T10:00:00Z$' || miss "quiet_until: not in show"
+is 0 "$lanex" state pxe running "back"
+[ -z "$(board_kv lanes/pxe quiet_until)" ] || miss "quiet_until: kept by a later state"
+is 2 "$lanex" state pxe waiting "q?" --quiet-until 1h
+has "--quiet-until goes with running"
+is 2 "$lanex" state pxe running --quiet-until soon
+has "bad time 'soon'"
+is 2 "$lanex" state pxe running --quiet-until
+"$lanex" state pxe running > /dev/null 2>&1
 
 # odd_values: = quotes $( ) and a newline, whole in show
 # shellcheck disable=SC2016  # the $(d) is the text itself

@@ -112,6 +112,7 @@ stored.
 | `pushed` | the commit of `origin/<lane>` as last pushed by `lanex` | `state stopped`, `finish --stop` |
 | `question` | the open question's text | the hooks' `ask`, `ask`, the turn-end hook at the budget |
 | `asked` | when it was asked | the same |
+| `quiet_until` | until when `bin/lanex-watch` says no `QUIET` for the lane (a long run with no tool call) | `state running --quiet-until`; removed by every other `state` write and by any write that leaves `running` |
 
 **Who sets which state:**
 

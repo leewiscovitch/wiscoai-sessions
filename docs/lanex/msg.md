@@ -350,8 +350,11 @@ status` (on the `PATH`, under `timeout 10`; missing or any exit but 0: no line, 
 The order of a round: `LEFT, WAITING, MESSAGE, UNREAD, PENDING, QUIET, OVER, WATCHER, FULL`. With `--carry`, the
 carry file also keeps what was told (`told MESSAGE <n>`, `told UNREAD <lane> <id>`, `told WATCHER`): no `MESSAGE`
 for the same or a lower count, no `UNREAD` for the same id, no `WATCHER` while it stands; a higher count, a new
-id, or a `WATCHER` that cleared and came back is told again, and a line behind them (`QUIET`) is printed. `--once`
-(a host's timer) has `WATCHER` as a standing line and never `MESSAGE` or `UNREAD`.
+id, or a `WATCHER` that cleared and came back is told again, and a line behind them is printed. `QUIET` is kept the
+same way (`told QUIET <lane> <the conversation file's time> <told at>`, since 2026-12-16): told again when the lane
+wrote and went quiet again, or after `--quiet-remind` s (7200); a lane whose `quiet_until=` is ahead (`lanex state
+<lane> running "<note>" --quiet-until <time>`) has none. `--once` (a host's timer) has `WATCHER` as a standing line
+and never `MESSAGE` or `UNREAD`.
 
 ## The table
 
