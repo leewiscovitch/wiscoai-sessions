@@ -14,3 +14,7 @@ extra = [
   { path = "roles/", line = "- `roles/`: the roles, one folder each" },
   { path = "tools/", line = "- The tools in `tools/` (by hand)" },
 ]
+
+# never reached by the tests: the nightly check `web` asks no host outside the test's own server
+[web]
+skip = ["example.org", "*.example.org"]

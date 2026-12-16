@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline tests of bin/docsx: reading a doc (the header's subset, headings, fences), the config, and the commands
-`map`, `section`, `head`, `--version`; the checks (`check`: `header`, `links`, `refs`, `gen`, `facts`, `commands`; the known
+`map`, `section`, `head`, `--version`; the checks (`check`: `header`, `links`, `refs`, `gen`, `facts`, `commands`; the nightly's `xrefs` (a second repo beside the copy) and `web` (a local http.server); the known
 list), `gen` (the block and the generated tables), and `propose` (a fixture git repo of three commits, one a mass
 edit, made in a temporary folder). The fixture repos are tests/fixtures/docsx/repo/ (six small docs, one of each
 kind, for reading) and tests/fixtures/docsx/check/ (every check passes, one failure known; each failing case is a
@@ -9,15 +9,19 @@ copy; `commands` adds a page with a by-hand section, a playbook and a fake tags 
 a temporary folder, so the fixture stays plain text.
     python3 tests/docsx_test.py        (from the repo root; tests/docsx_test.sh runs it for ./test)"""
 import datetime
+import http.server
 import json
 import importlib.machinery
 import importlib.util
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -225,7 +229,7 @@ class ConfigTest(unittest.TestCase):
 
 class CommandTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(run("--version"), (0, "6\n", ""))
+        self.assertEqual(run("--version"), (0, "7\n", ""))
 
     def test_usage(self):
         rc, out, err = run()
@@ -422,6 +426,9 @@ class CheckFixtureTest(CheckRepo):
         rc, out, err = self.check("--list")
         self.assertEqual(rc, 0)
         self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["header", "links", "refs", "gen", "facts", "commands"])
+        rc, out, err = self.check("--list", "--full")
+        self.assertEqual([ln.split()[0] for ln in out.splitlines()],
+                         ["header", "links", "refs", "gen", "facts", "commands", "xrefs", "web"])
         rc, out, err = self.check("--list", "--only", "refs,links")
         self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["links", "refs"])
 
@@ -435,7 +442,8 @@ class CheckFixtureTest(CheckRepo):
         self.assertEqual(out, "docsx check: ok (0 known)\n")
 
     def test_checks_table(self):
-        self.assertEqual(list(dx.CHECKS), ["header", "links", "refs", "gen", "facts", "commands"])
+        self.assertEqual(list(dx.CHECKS), ["header", "links", "refs", "gen", "facts", "commands", "xrefs", "web"])
+        self.assertEqual(dx.NIGHTLY_ONLY, ("xrefs", "web"))
         f = dx.Failure("links", "docs/a.md", "x.md: no such file")
         self.assertEqual(f.line, "links docs/a.md: x.md: no such file")
 
@@ -1739,6 +1747,223 @@ class SearchTest(GitRepo):
 
     def test_no_words_is_usage(self):
         self.assertEqual(self.docsx("search")[0], 2)
+
+
+OTHER_A = "---\nsummary: A\nstatus: current\nchecked: 2026-01-01\ncovers: []\n---\n\n# A\n\n## Part\n\n**Lead** in bold.\n"
+
+
+class XrefsTest(CheckRepo):
+    """References into another repo (`<repo>:<path>` "Heading"), checked against `[xrefs] repos` by the nightly."""
+
+    def setUp(self):
+        super().setUp()
+        other = pathlib.Path(self.tmp.name) / "other"
+        (other / "docs").mkdir(parents=True)
+        (other / "docs" / "a.md").write_text(OTHER_A)
+        with open(self.root / ".docsx.toml", "a") as f:
+            f.write('\n[xrefs]\nrepos = { other = "../other", gone = "../gone" }\n')
+
+    def xrefs(self, *args):
+        return self.check("--full", "--only", "xrefs", *args)
+
+    def test_good_references_pass(self):
+        self.write("docs/new.md", HEADER + 'See `other:docs/a.md` "Part", other:docs/a.md "A" > "Part"\n'
+                   'and `other:docs/a.md` "Lead".\n')
+        rc, out, err = self.xrefs()
+        self.assertEqual((rc, out, err), (0, "docsx check: ok (0 known)\n", ""))
+
+    def test_missing_heading_and_file(self):
+        self.write("docs/new.md", HEADER + 'See `other:docs/a.md` "Nope" and `other:docs/b.md` "Part" and\n'
+                   'other:docs/a.md "Nope" > "Part".\n')
+        rc, out, err = self.xrefs()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(out.splitlines(), [
+            'xrefs docs/new.md: other:docs/a.md "Nope"',
+            'xrefs docs/new.md: other:docs/a.md "Nope" > "Part"',
+            'xrefs docs/new.md: other:docs/b.md "Part": no such file',
+            "docsx check: failed: 3 new (0 known)",
+        ])
+
+    def test_repo_not_there_skipped_and_said_once(self):
+        self.write("docs/new.md", HEADER + 'See `gone:docs/a.md` "X", `gone:docs/b.md` "Y" and `zed:docs/a.md` "Z".\n')
+        rc, out, err = self.xrefs()
+        self.assertEqual((rc, out), (0, "docsx check: ok (0 known)\n"), err)
+        self.assertEqual(err.splitlines(), [
+            "docsx: xrefs: gone: no clone at ../gone: 2 references skipped",
+            "docsx: xrefs: zed: not in [xrefs] repos: 1 reference skipped",
+        ])
+
+    def test_not_a_reference(self):
+        self.write("docs/new.md", HEADER + 'A url https://example.org/a.md "B", code `x:a.md "B"`, and\n'
+                   '```\nother:docs/a.md "Nope"\n```\n')
+        self.assertEqual(self.xrefs()[0], 0)
+
+    def test_records_skipped(self):
+        self.write("docs/log/2026-01-02.md", '# Then\n\n`other:docs/a.md` "Nope"\n')
+        self.assertEqual(self.xrefs()[0], 0)
+
+    def test_leaving_the_other_repo(self):
+        self.write("docs/new.md", HEADER + 'See `other:../repo/docs/web.md` "Proxies".\n')
+        rc, out, err = self.xrefs()
+        self.assertEqual(out.splitlines()[0], 'xrefs docs/new.md: other:../repo/docs/web.md "Proxies": no such file')
+
+    def test_plain_check_does_not_run_it(self):
+        self.write("docs/new.md", HEADER + 'See `other:docs/a.md` "Nope".\n')
+        rc, out, err = self.check("--only", "header,links,refs,xrefs")
+        self.assertEqual((rc, out), (0, LAST_OK + "\n"), err)
+
+    def test_bad_table(self):
+        self.edit(".docsx.toml", 'repos = { other = "../other", gone = "../gone" }', 'repos = ["../other"]')
+        rc, out, err = self.xrefs()
+        self.assertEqual(rc, 2)
+        self.assertIn("[xrefs] repos", err)
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    """/ok 200, /gone 404, /went 410, /broken 500, /nohead 405 to HEAD and 200 to GET, /getgone 405 then 404."""
+    seen = []
+    CODES = {"/ok": (200, 200), "/gone": (404, 404), "/went": (410, 410), "/broken": (500, 500),
+             "/nohead": (405, 200), "/getgone": (405, 404), "/headgone": (404, 200)}
+
+    def _answer(self, i):
+        path = self.path.split("?")[0]
+        _Handler.seen.append((self.command, path))
+        code = self.CODES.get(path, (404, 404))[i]
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self):
+        self._answer(0)
+
+    def do_GET(self):
+        self._answer(1)
+
+    def log_message(self, *a):
+        pass
+
+
+class WebTest(CheckRepo):
+    """Links to the outside, asked of a local server: a 404 or 410 is a warning, anything else nothing."""
+
+    def setUp(self):
+        super().setUp()
+        _Handler.seen = []
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        # no known failure: the nightly's --full would otherwise fail on it
+        self.edit("docs/web.md", ' One that went: `docs/old.md` "Renamed".', "")
+        self.write(".docsx-known", "")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        super().tearDown()
+
+    def page(self, rel, body, status="current"):
+        self.write(rel, HEADER.replace("status: current", f"status: {status}") + body)
+
+    def nightly(self):
+        """`check --nightly` after `gen` (a page added changes the generated block; GenTest checks that)."""
+        self.assertEqual(run("gen", cwd=self.root)[0], 0)
+        return self.check("--nightly")
+
+    def test_warnings_apart_exit_0(self):
+        b = self.base
+        self.page("docs/new.md", f"[a]({b}/ok), [b]({b}/gone#x), <{b}/went>, bare {b}/broken.\n"
+                  f"[c]({b}/nohead) [d]({b}/getgone) [e]({b}/headgone) and again [f]({b}/gone).\n\n[r]: {b}/went\n")
+        rc, out, err = self.nightly()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(out.splitlines(), [
+            f"warning web docs/new.md: {b}/getgone: 404",
+            f"warning web docs/new.md: {b}/gone: 404",
+            f"warning web docs/new.md: {b}/went: 410",
+            "docsx check: ok (0 known, 3 warnings)",
+        ])
+        heads = [p for m, p in _Handler.seen if m == "HEAD"]
+        self.assertEqual(sorted(heads), sorted(set(heads)), "each link asked once")
+        self.assertNotIn(("GET", "/ok"), _Handler.seen)
+
+    def test_only_current_pages_outside_code(self):
+        b = self.base
+        self.page("docs/stale.md", f"[a]({b}/gone)\n", status="stale\nwhy: behind")
+        self.write("docs/log/2026-01-02.md", f"# Then\n\n[a]({b}/gone)\n")
+        self.page("docs/new.md", f"`{b}/gone` and\n\n```\n{b}/gone\n```\n")
+        rc, out, err = self.nightly()
+        self.assertEqual((rc, out), (0, "docsx check: ok (0 known)\n"), err)
+        self.assertEqual(_Handler.seen, [])
+
+    def test_skip(self):
+        self.edit(".docsx.toml", '"*.example.org"]', '"*.example.org", "127.0.0.*"]')
+        self.page("docs/new.md", f"[a]({self.base}/gone)\n")
+        rc, out, err = self.nightly()
+        self.assertEqual((rc, out), (0, "docsx check: ok (0 known)\n"), err)
+        self.assertEqual(_Handler.seen, [])
+
+    def test_skip_a_path(self):
+        self.edit(".docsx.toml", '"*.example.org"]', '"*.example.org", "127.0.0.1/private/*"]')
+        self.page("docs/new.md", f"[a]({self.base}/private/x) [b]({self.base}/gone)\n")
+        rc, out, err = self.nightly()
+        self.assertEqual(out.splitlines()[0], f"warning web docs/new.md: {self.base}/gone: 404")
+        self.assertEqual([p for _, p in _Handler.seen], ["/gone", "/gone"])
+
+    def test_a_failure_still_fails(self):
+        self.page("docs/new.md", f"[a]({self.base}/gone) [b](nowhere.md)\n")
+        rc, out, err = self.nightly()
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(out.splitlines()[0], "links docs/new.md: nowhere.md: no such file")
+        self.assertEqual(out.splitlines()[-2:], [f"warning web docs/new.md: {self.base}/gone: 404",
+                                                "docsx check: failed: 1 new (0 known, 1 warning)"])
+
+    def test_nightly_is_every_check(self):
+        rc, out, err = self.check("--nightly", "--only", "links")
+        self.assertEqual(rc, 2)
+        rc, out, err = self.check("--nightly", "--list")
+        self.assertEqual([ln.split()[0] for ln in out.splitlines()], list(dx.CHECKS))
+
+    def test_warnings_never_known(self):
+        self.page("docs/new.md", f"[a]({self.base}/gone)\n")
+        rc, out, err = self.check("--full", "--write-known")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("web", self.read(".docsx-known"))
+
+    def test_bad_skip(self):
+        self.edit(".docsx.toml", 'skip = ["example.org", "*.example.org"]', 'skip = "example.org"')
+        self.assertEqual(self.check("--nightly")[0], 2)
+
+
+class WebPartsTest(unittest.TestCase):
+    def test_http_links(self):
+        d = parse(HEADER + "[a](https://a.org/x) <http://b.org/y> bare https://c.org/z. and (https://d.org/w),\n"
+                  "`https://e.org/` [f](mailto:x@y.org) [g](other.md)\n\n[h]: https://h.org/\n")
+        self.assertEqual(dx.http_links(d), ["http://b.org/y", "https://a.org/x", "https://c.org/z",
+                                            "https://d.org/w", "https://h.org/"])
+
+    def test_at_most_eight_at_once(self):
+        lock = threading.Lock()
+        now = [0, 0]
+
+        def fetch(url):
+            with lock:
+                now[0] += 1
+                now[1] = max(now[1], now[0])
+            time.sleep(0.05)
+            with lock:
+                now[0] -= 1
+            return 200
+
+        got = dx.fetch_all([f"u{i}" for i in range(30)], fetch)
+        self.assertEqual(len(got), 30)
+        self.assertEqual(now[1], 8)
+        self.assertEqual((dx.WEB_JOBS, dx.WEB_TIMEOUT), (8, 10))
+
+    def test_unreachable_is_no_answer(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        self.assertIsNone(dx.web_status(f"http://127.0.0.1:{port}/x"))
 
 
 if __name__ == "__main__":

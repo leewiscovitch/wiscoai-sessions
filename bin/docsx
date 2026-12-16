@@ -10,12 +10,15 @@ generated tables; a header proposed for a doc that has none (the migration).
                                         not unique
   docsx head [<doc>...]                 the headers as a table: path | status | checked | summary; no argument:
                                         every doc of the repo that has a header
-  docsx check [--full] [--list] [--only <check>[,<check>]] [--write-known]
-                                        the checks (`header`, `links`, `refs`, `gen`, `facts`, `commands`); one line per failure,
+  docsx check [--full | --nightly] [--list] [--only <check>[,<check>]] [--write-known]
+                                        the checks (`header`, `links`, `refs`, `gen`, `facts`, `commands`;
+                                        with --full or --nightly also `xrefs`, `web`); one line per failure,
                                         `<check> <path>: <what>`, only those not in `.docsx-known`; the last line
                                         `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)`.
-                                        --full: every failure, the known ones too (exit 1 when any); --list: the
-                                        checks that would run; --write-known: today's failures into the list
+                                        --full: every failure, the known ones too (exit 1 when any); --nightly:
+                                        every check as --full, the warnings apart (`warning <line>`, never exit
+                                        1); --list: the checks that would run; --write-known: today's failures
+                                        into the list
   docsx gen [--check]                   write the generated block of `[gen] file` between its markers, and each
                                         table between `docsx:table <name>` markers; --check: exit 1 with a diff
                                         when one differs
@@ -64,7 +67,7 @@ What it carries and why:
 - `.docsx.toml` (the repo's facts for docsx): `needs` (the least docsx version), `docs` (globs that are docs,
   default every `*.md`), `records` (folders or globs whose files are records: no header), `skip` (never read),
   `no_header` (docs checked without one), `big`, `summary_max`, the tables `gen`, `names`, `facts`, and
-  `commands` (the by-hand commands' check), and `site` that a later version reads. An unknown key is refused (a typo would otherwise do nothing).
+  `commands` (the by-hand commands' check), `xrefs` (`repos`), `web` (`skip`), and `site` that a later version reads. An unknown key is refused (a typo would otherwise do nothing).
   Without the file: the defaults. A repo that needs a newer docsx is refused rather than half-checked.
 - The checks. `header`: a doc (not a record by folder, not `no_header`) with no header or a malformed one; no
   `summary` or `status`; `checked` and `covers` missing on a current page, `since` on a record, `why` on a stale
@@ -125,6 +128,14 @@ What it carries and why:
   skips its word. Why: a command a person copies must still run; and only commands of the repo's own are held,
   since an outside tool's flags are not the repo's to know. Not on records or stale pages: those are kept as they
   were, or known behind.
+- `xrefs` and `web` run only with `--full` or `--nightly` (other clones and the network: the merge check stays
+  fast). `xrefs`: a reference `<repo>:<path>.md` "Name" (backticks or bare, not after a letter, `/`, `:`, `@` or
+  `-`), its clone by `[xrefs] repos` (a name to a path from the root), read as a section reference; a repo not
+  named there or whose clone is not there is skipped and said once on stderr (a host checks the clones it has);
+  records not checked. `web`: each http(s) link of a `status: current` page (links, definitions, `<url>`, bare;
+  not in code; each URL once), host not matching `[web] skip` (a pattern with `/` matches host and path): `HEAD`,
+  then `GET` when no 2xx/3xx, 10 s, 8 at once; a 404 or 410 is a warning, never a failure, never a known line;
+  anything else says nothing. Why: an outside page moves without the repo changing.
 - `check --full` (the nightly's) also fails a `checked` still marked `# proposed`: the nightly counts the pages
   nobody has held against their systems yet, and a merge never waits for them. A known line of that kind is left
   alone without `--full`.
@@ -161,9 +172,11 @@ What it carries and why:
   read; elsewhere the folder is walked. Docs are sorted by the bytes of their path (no locale).
 """
 import argparse
+import concurrent.futures
 import dataclasses
 import datetime
 import difflib
+import fnmatch
 import json
 import os
 import pathlib
@@ -172,15 +185,18 @@ import shlex
 import subprocess
 import sys
 import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
 
-VERSION = 6
+VERSION = 7
 
 FIELDS = ("summary", "status", "checked", "covers", "hosts", "since", "why")
 LIST_FIELDS = ("covers", "hosts")
 DATE_FIELDS = ("checked", "since")
 
 CONFIG_KEYS = ("needs", "docs", "records", "skip", "no_header", "big", "summary_max",
-               "gen", "names", "facts", "commands", "decisions", "site")
+               "gen", "names", "facts", "commands", "decisions", "xrefs", "web", "site")
 
 
 class DocError(Exception):
@@ -247,6 +263,8 @@ class Config:
     facts: list = dataclasses.field(default_factory=list)
     commands: dict = dataclasses.field(default_factory=dict)
     decisions: dict = dataclasses.field(default_factory=dict)
+    xrefs: dict = dataclasses.field(default_factory=dict)
+    web: dict = dataclasses.field(default_factory=dict)
     site: dict = dataclasses.field(default_factory=dict)
     full: bool = False  # set by `check --full`, never by the file
     toml_keys: tuple = ()  # the keys `.docsx.toml` sets (a check a repo opts into looks here)
@@ -558,12 +576,18 @@ def load_config(root):
         if key in data and not (isinstance(data[key], list) and
                                 (key == "facts" or all(isinstance(x, str) for x in data[key]))):
             raise ConfigError(f".docsx.toml: {key}: a list of strings")
-    for key in ("gen", "names", "commands", "decisions", "site"):
+    for key in ("gen", "names", "commands", "decisions", "xrefs", "web", "site"):
         if key in data and not isinstance(data[key], dict):
             raise ConfigError(f".docsx.toml: {key}: a table")
     who = data.get("decisions", {}).get("who", [])
     if not (isinstance(who, list) and all(isinstance(x, str) and x.strip() for x in who)):
         raise ConfigError(".docsx.toml: [decisions] who: a list of names")
+    repos = data.get("xrefs", {}).get("repos", {})
+    if not (isinstance(repos, dict) and all(isinstance(v, str) and v for v in repos.values())):
+        raise ConfigError(".docsx.toml: [xrefs] repos: a table of a repo's name to its path from this repo's root")
+    skip = data.get("web", {}).get("skip", [])
+    if not (isinstance(skip, list) and all(isinstance(x, str) and x for x in skip)):
+        raise ConfigError(".docsx.toml: [web] skip: a list of host patterns")
     if "summary_max" in data and not isinstance(data["summary_max"], int):
         raise ConfigError(".docsx.toml: summary_max: a whole number")
     for key, value in data.items():
@@ -677,6 +701,7 @@ class Failure:
     check: str
     path: str
     what: str
+    warn: bool = False  # a warning: printed apart, never a failure, never in the known list
 
     @property
     def line(self):
@@ -895,12 +920,18 @@ def check_links(config, docs_):
 
 PATH = r"(?:\.\.?/)*[A-Za-z0-9_][A-Za-z0-9_./-]*\.md"
 QUOTED = r'"((?:[^"\n]|\n(?!\s*\n))+)"'
+REF_TAIL = (r"[ \t]*\n?[ \t]*" + QUOTED.replace("(", "(?P<name>", 1) +
+            r"(?P<more>(?:[ \t]*\n?[ \t]*(?:>|,|,?[ \t]+and)[ \t]*\n?[ \t]*" + QUOTED.replace("(", "(?:", 1) + r")*)")
 REF_RE = re.compile(
     r"(?:`(?P<code>" + PATH + r")`"                       # `docs/x.md` "Heading"
     r"|\]\(\s*<?(?P<link>[^\s()<>#]+\.md)(?:#[^\s()<>]*)?>?\s*\)"  # [x](docs/x.md) "Heading"
     r"|(?<![A-Za-z0-9_./:`-])(?P<bare>" + PATH + r"))"   # docs/x.md "Heading" (not repo:path)
-    r"[ \t]*\n?[ \t]*" + QUOTED.replace("(", "(?P<name>", 1) +
-    r"(?P<more>(?:[ \t]*\n?[ \t]*(?:>|,|,?[ \t]+and)[ \t]*\n?[ \t]*" + QUOTED.replace("(", "(?:", 1) + r")*)")
+    + REF_TAIL)
+REPO = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+XREF_RE = re.compile(
+    r"(?:`(?P<code>" + REPO + ":" + PATH + r")`"        # `repo:docs/x.md` "Heading"
+    r"|(?<![A-Za-z0-9_./:`@-])(?P<bare>" + REPO + ":" + PATH + r"))"  # repo:docs/x.md "Heading"
+    + REF_TAIL)
 MORE_RE = re.compile(r"[ \t]*\n?[ \t]*(>|,|,?[ \t]+and)[ \t]*\n?[ \t]*" + QUOTED)
 
 
@@ -969,6 +1000,26 @@ def _has(doc, name, parent=None):
     return False
 
 
+def _ref_items(m):
+    items = [(None, m.group("name"))]
+    for sep, name in MORE_RE.findall(m.group("more") or ""):
+        if sep == ">":
+            items[-1] = (items[-1][1], name)
+        else:
+            items.append((None, name))
+    return items
+
+
+def xreferences(doc):
+    """The doc's quoted references into another repo: (repo, path, [(parent or None, heading)...])."""
+    text = prose(doc, keep=lambda c: '"' not in c)
+    out = []
+    for m in XREF_RE.finditer(text):
+        repo, _, path = (m.group("code") or m.group("bare")).partition(":")
+        out.append((repo, path, _ref_items(m)))
+    return out
+
+
 def references(doc):
     """The doc's quoted section references: (path as written, form, [(parent or None, heading)...])."""
     text = prose(doc, keep=lambda c: '"' not in c)
@@ -1019,6 +1070,125 @@ def check_refs(config, docs_):
                     q = f'"{_norm(parent)}" > "{_norm(name)}"' if parent else f'"{_norm(name)}"'
                     out.append(Failure("refs", d.path, f"{rel} {q}"))
     return out
+
+
+def check_xrefs(config, docs_):
+    """References `<repo>:<path>` "Heading" into the repos of `[xrefs] repos` (a name to its clone's path from
+    this repo's root). A repo not named there, or whose clone is not there, is skipped and said once on stderr."""
+    repos = config.xrefs.get("repos", {})
+    out, skipped, loaded = [], {}, {}
+    for d in docs_:
+        if is_record(d):
+            continue
+        for repo, path, items in xreferences(d):
+            where = repos.get(repo)
+            if where is None:
+                why = "not in [xrefs] repos"
+            else:
+                other = (config.root / where).resolve()
+                why = None if other.is_dir() else f"no clone at {where}"
+            if why:
+                n = skipped.get(repo, (why, 0))[1]
+                skipped[repo] = (why, n + 1)
+                continue
+            rel = os.path.normpath(path)
+            first = f'{repo}:{rel} "{_norm(items[0][1])}"'
+            if not _inside(other, other / rel):
+                out.append(Failure("xrefs", d.path, f"{first}: no such file"))
+                continue
+            if (repo, rel) not in loaded:
+                try:
+                    loaded[(repo, rel)] = load_doc(other, rel)
+                except MissingError:
+                    loaded[(repo, rel)] = None
+                except DocError as e:
+                    loaded[(repo, rel)] = e
+            target = loaded[(repo, rel)]
+            if target is None:
+                out.append(Failure("xrefs", d.path, f"{first}: no such file"))
+                continue
+            if not isinstance(target, Doc):
+                out.append(Failure("xrefs", d.path, f"{repo}:{rel}: cannot be read: {target}"))
+                continue
+            for parent, name in items:
+                if not _has(target, name, parent):
+                    q = f'"{_norm(parent)}" > "{_norm(name)}"' if parent else f'"{_norm(name)}"'
+                    out.append(Failure("xrefs", d.path, f"{repo}:{rel} {q}"))
+    for repo in sorted(skipped):
+        why, n = skipped[repo]
+        _say(f"xrefs: {repo}: {why}: {n} reference{'s' if n != 1 else ''} skipped")
+    return out
+
+
+WEB_JOBS = 8  # at most this many links asked at once
+WEB_TIMEOUT = 10  # seconds a request may take
+WEB_WARN = (404, 410)  # the answers that are a warning; anything else (a timeout, a 403, a 500) says nothing
+URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`]+")
+URL_TRAIL = ".,;:!?*_'\""
+
+
+def http_links(doc):
+    """The doc's http(s) links outside fences and inline code (a markdown link, a definition, `<url>`, a bare
+    URL), without their `#fragment`, each once, sorted."""
+    text = prose(doc)
+    found = [m.group(1) for m in LINK_RE.finditer(text)] + [m.group(1) for m in DEF_RE.finditer(text)]
+    found += [m.group(0).rstrip(URL_TRAIL) for m in URL_RE.finditer(text)]
+    out = set()
+    for u in found:
+        u = u[1:-1] if u.startswith("<") and u.endswith(">") else u
+        if re.match(r"https?://", u):
+            out.add(urllib.parse.urldefrag(u)[0])
+    return sorted(out)
+
+
+def _ask(url, method):
+    """The HTTP status of one request (redirects followed), or None when there is no answer."""
+    req = urllib.request.Request(url, method=method, headers={"User-Agent": f"docsx/{VERSION} (a docs link check)"})
+    try:
+        with urllib.request.urlopen(req, timeout=WEB_TIMEOUT) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        e.close()
+        return e.code
+    except Exception:  # noqa: BLE001 (a timeout, a refused connection, a bad name or URL: no answer)
+        return None
+
+
+def web_status(url):
+    """`HEAD`, then `GET` when the HEAD gave no 2xx or 3xx: the last answer's status, or None."""
+    head = _ask(url, "HEAD")
+    if head is not None and head < 400:
+        return head
+    get = _ask(url, "GET")
+    return get if get is not None else head
+
+
+def fetch_all(urls, fetch=None):
+    """{url: fetch(url)} for each URL, at most WEB_JOBS at once."""
+    fetch = fetch or web_status
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WEB_JOBS) as pool:
+        return dict(zip(urls, pool.map(fetch, urls)))
+
+
+def check_web(config, docs_):
+    """Each http(s) link of the current pages (`status: current`), its host not matching `[web] skip` (a
+    pattern holding `/` is matched against host and path: a private repo's pages answer 404 to a stranger): a
+    404 or 410 is a warning per page that has it. Why only those: a link that answers otherwise (a timeout, a 403 to a
+    robot, a 500) says nothing sure about the page, and a nightly warning must be worth reading."""
+    skip = [s.lower() for s in config.web.get("skip", [])]
+    cites = {}
+    for d in docs_:
+        if not (d.header and d.header.get("status") == "current"):
+            continue
+        for url in http_links(d):
+            parts = urllib.parse.urlsplit(url)
+            host = (parts.hostname or "").lower()
+            if any(fnmatch.fnmatchcase(host + parts.path if "/" in s else host, s) for s in skip):
+                continue
+            cites.setdefault(url, set()).add(d.path)
+    got = fetch_all(sorted(cites))
+    return [Failure("web", path, f"{url}: {code}", warn=True)
+            for url, code in got.items() if code in WEB_WARN for path in sorted(cites[url])]
 
 
 def _gen_parts(config):
@@ -1683,6 +1853,8 @@ CHECKS = {
     "gen": check_gen,
     "facts": check_facts,
     "commands": check_commands,
+    "xrefs": check_xrefs,
+    "web": check_web,
 }
 CHECK_INFO = {
     "header": "a doc with no header, a malformed one, a field missing for its status, a covers path or a hosts "
@@ -1694,8 +1866,11 @@ CHECK_INFO = {
              "differs, a generated table that differs or has a new name with no account yet",
     "commands": "a fence's host= that is no host, group or place; a fence with no host= in a by-hand section; "
                 "in a tagged fence, a playbook, --limit name, --tags word or tool that is not there",
+    "xrefs": 'a reference into another repo (`repo:path.md` "Heading") whose file or heading is not there '
+             "([xrefs] repos; --full only)",
+    "web": "an http(s) link of a current page that answers 404 or 410: a warning ([web] skip; --full only)",
 }
-NIGHTLY_ONLY = ()  # checks that run only with --full (the nightly's) join here: later, xrefs and web
+NIGHTLY_ONLY = ("xrefs", "web")  # run only with --full or --nightly: other clones and the network, slow
 
 
 def read_known(root):
@@ -1710,6 +1885,10 @@ def _bytes(s):
 
 
 def cmd_check(root, args):
+    if args.nightly:
+        if args.only or args.write_known:
+            raise UsageError("--nightly runs every check: no --only, no --write-known")
+        args.full = True
     config = load_config(root)
     wanted = list(CHECKS) if not args.only else [c.strip() for c in args.only.split(",") if c.strip()]
     unknown = [c for c in wanted if c not in CHECKS]
@@ -1723,13 +1902,14 @@ def cmd_check(root, args):
     config.full = args.full
     errors = []
     docs_ = docs(config, errors=errors)
-    found = set()
+    found, warnings = set(), set()
     if "header" in run_:
         for e in errors:
             path, _, what = e.partition(": ")
             found.add(Failure("header", path, what).line)
     for c in run_:
-        found.update(f.line for f in CHECKS[c](config, docs_))
+        for f in CHECKS[c](config, docs_):
+            (warnings if f.warn else found).add(f.line)
     known = read_known(root)
     mine = {k for k in known if k.split(" ", 1)[0] in run_ and (args.full or not k.endswith(": " + PROPOSED_WHAT))}
     if args.write_known:
@@ -1747,10 +1927,13 @@ def cmd_check(root, args):
     shown = (sorted(new + old, key=_bytes) if args.full else new) + fixed
     for ln in shown:
         print(ln)
+    for ln in sorted(warnings, key=_bytes):
+        print(f"warning {ln}")
+    w = f", {len(warnings)} warning{'s' if len(warnings) != 1 else ''}" if warnings else ""
     if new or fixed or (args.full and old):
-        print(f"docsx check: failed: {len(new) + len(fixed)} new ({len(old)} known)")
+        print(f"docsx check: failed: {len(new) + len(fixed)} new ({len(old)} known{w})")
         return 1
-    print(f"docsx check: ok ({len(old)} known)")
+    print(f"docsx check: ok ({len(old)} known{w})")
     return 0
 
 
@@ -2435,7 +2618,8 @@ def main(argv=None):
     p = sub.add_parser("head", help="the headers as a table")
     p.add_argument("docs", nargs="*")
     p = sub.add_parser("check", help="the checks; a failure in .docsx-known passes")
-    p.add_argument("--full", action="store_true", help="every failure, the known ones too")
+    p.add_argument("--full", action="store_true", help="every failure, the known ones too; xrefs and web too")
+    p.add_argument("--nightly", action="store_true", help="every check with --full, the warnings apart")
     p.add_argument("--list", action="store_true", help="the checks that would run")
     p.add_argument("--only", metavar="CHECK[,CHECK]", help="only these checks")
     p.add_argument("--write-known", action="store_true", help="write today's failures into .docsx-known")

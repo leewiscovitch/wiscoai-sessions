@@ -1,8 +1,8 @@
 # `docsx`: the commands
 
-The contract of `bin/docsx` (version 6): each command, what it prints, its exit codes, the repo's settings
+The contract of `bin/docsx` (version 7): each command, what it prints, its exit codes, the repo's settings
 (`.docsx.toml`), the known list (`.docsx-known`), how a section reference is read, how a table is held
-against the code (`facts`), how a by-hand command is read (`commands`), and the readers `decisions`, `stale` and
+against the code (`facts`), how a by-hand command is read (`commands`), the nightly's checks (`xrefs`, `web`, `--nightly`), and the readers `decisions`, `stale` and
 `search`. The script's head carries
 the same rules in short; its tests are `tests/docsx_test.py`. The rule for sessions is `rules/docs.md`.
 
@@ -47,13 +47,13 @@ first line `---` followed by prose is a horizontal rule, not a header.
 | `docsx map <doc>` | one line per heading, indented two spaces a level: `<from>-<to>  <text>` (the file's own line numbers, so `sed -n '<from>,<to>p'` gives the section) | 0; 1 the file cannot be read; 3 no such file |
 | `docsx section <doc> "<Heading>"` | the section's lines, its heading to the line before the next heading of the same or a higher level; `'"Parent" > "Heading"'` picks one of several | 0; 3 no such heading, or several (each listed on stderr with its lines and parent) |
 | `docsx head [<doc>...]` | a markdown table `path \| status \| checked \| summary`; no argument: every doc with a header | 0; 1 a file cannot be read or a header is malformed (said on stderr, the rest printed) |
-| `docsx check [--full] [--list] [--only <c>[,<c>]] [--write-known]` (the checks: `header`, `links`, `refs`, `gen`, `facts`, `commands`) | one line per failure, `<check> <path>: <what>`, only those not in `.docsx-known`; a fixed known line as `known <path>: fixed, take it out: <check> <what>`; last `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)` | 0 nothing new; 1 a new failure or a fixed known line (`--full`: any failure) |
+| `docsx check [--full \| --nightly] [--list] [--only <c>[,<c>]] [--write-known]` (the checks: `header`, `links`, `refs`, `gen`, `facts`, `commands`; with `--full` or `--nightly` also `xrefs`, `web`) | one line per failure, `<check> <path>: <what>`, only those not in `.docsx-known`; a fixed known line as `known <path>: fixed, take it out: <check> <what>`; then the warnings, `warning <check> <path>: <what>`; last `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)`, `, <w> warnings` inside the brackets when there are any | 0 nothing new; 1 a new failure or a fixed known line (`--full`, `--nightly`: any failure); a warning never; 2 `--nightly` with `--only` or `--write-known` |
 | `docsx gen [--check]` | nothing; the block of `[gen] file` written between its markers, and each generated table (below) between its own. `--check`: a unified diff for each that differs | 0; 1 one differs (`--check`); 2 no `[gen] file` and no generated table, no markers, a `[[facts]]` entry that cannot be done |
 | `docsx propose [--write] [--index <file> "<Heading>"] <doc>...` | for each doc with no header, a unified diff (`--- a/<path>`, `+++ b/<path>`) adding it; `--write`: written, one line `<path>: header written` each. A doc left as it is is a line on stderr | 0; 1 a doc cannot be read (the others still done); 3 a doc, the index file or its heading not there (nothing done) |
 | `docsx decisions [--json] [--near] [<words>...]` | one line per decision (below, "Decisions"): `<date>  <Name>: "<words>"  <path>:<line> "<Heading>"[; ...]`, its places oldest file first; `<words>`: only entries holding each (case ignored; the words, a place's path, sentence or how). `--json`: a list of `{who, date, words, places: [{path, line, heading, how, sentence}]}`. `--near`: what almost matches, `<path>:<line> "<Heading>": <the line>` (`--json`: `{path, line, heading, text}`) | 0; 1 a file cannot be read (said on stderr, the rest printed); 2 no `[decisions] who` |
 | `docsx stale [--json]` | one line per current page whose code changed after it was checked (below, "Stale pages"): `<path>  <covers-path>  <commit>  <days>`, the most days first. `--json`: `{path, covers, commit, date, checked, days}` | always 0 (a warning, never a failure: a refused `.docsx.toml`, a file that cannot be read, no git, each said on stderr) |
 | `docsx search [--status <s>] [--kind <k>] <words>...` | one line per section holding every word, `<path> "<Heading>" <from>-<to>` (the section's lines as `map` gives them), ranked (below, "Search"). `--status`: `current`, `record` or `stale` (a record folder's file is `record`); `--kind`: `doc`, `record` (a record folder's) or `no_header` | 0 found; 1 nothing found; 2 no words |
-| `docsx --version` | a whole number (`6`) | 0 |
+| `docsx --version` | a whole number (`7`) | 0 |
 
 Every command: 2 for a command line it cannot do, a `.docsx.toml` it cannot read or one that `needs` a newer
 `docsx`, a `[names] hosts` or `[commands] tags` command that fails, a `[commands]` key it does not know, or a `[[facts]]` entry that cannot be done (a bad key, its
@@ -70,11 +70,16 @@ are not UTF-8, an empty file, a symlink) is one line naming it, never a tracebac
 | `gen` | the generated block differs from what the headers give |
 | `facts` | a table held against the code (below): a name of the code with no row; a row whose name the code has not (`rule = "both"`); a value that differs from the row's `value_column` (`pairs`); a generated table that differs from what `gen` writes, or a row of it whose hand-written cells are all empty ("no account yet") |
 | `commands` | with a `[commands]` table, on a current page only (below): a fence's `host=` that is no name of `[names] hosts` nor of `[names] places`; a fence with no `host=` under a heading with "by hand"; in a fence tagged with a place, a playbook, a `--limit` name, a `--tags` word or a tool that is not there |
+| `xrefs` | **`--full` or `--nightly` only.** A reference into another repo (below, "The nightly's checks") whose file is not there in that repo's clone, or whose heading is not in it |
+| `web` | **`--full` or `--nightly` only.** Never a failure: an `http(s)` link of a current page that answers 404 or 410 is a **warning** (below) |
 
 In a record (a file of a `records` folder, or `status: record`) `refs` is not checked and `links` checks the file
 only. `--list` prints the checks that would run, one a line with what each fails on. `--only` runs the named
 checks and leaves the other checks' known lines alone. `--write-known` writes today's failures into the list
 (those of the checks run; the other lines kept).
+
+`--nightly` is the nightly job's form: every check (no `--only`), as `--full` (the known ones printed, exit 1 on
+any failure), the warnings apart after the failures; never `--write-known` (a warning is never a known line).
 
 The `# proposed` mark: `propose` writes `checked: <date> # proposed`. A merge's check never fails on it; the
 nightly's `--full` counts each as `header <path>: checked: still as proposed ...`, so the pages nobody has held
@@ -121,6 +126,8 @@ a typo would otherwise do nothing.
 | `[names] places` | the places a fence's `host=` may name beside the hosts and groups (`laptop`, `target`, `any`) | `[]` |
 | `[[facts]]` | one entry per table held against the code: the keys in "Facts from code" | `[]` |
 | `[commands]` | the check `commands` taken on, and how a tagged fence's lines are checked: the keys in "By-hand commands" | none: `commands` not checked |
+| `[xrefs] repos` | the other repos a reference may name, a table of a repo's name to its clone's path from this root (`{ rules = "../rules" }`) | none: every reference skipped, said |
+| `[web] skip` | host patterns (`*` and `?`, case ignored) whose links `web` never asks; a pattern holding `/` is matched against the host and the path (`git.example.org/owner/*`: a private repo's pages answer 404 to a stranger) | `[]` |
 | `[decisions] who` | the names whose decisions `decisions` collects, a list (`["<owner>"]`) | none: `decisions` exits 2 |
 | `[site]` | read by a later version (the site) | |
 
@@ -144,7 +151,7 @@ what `gen` writes. The summary comes through unchanged; `gen` run twice changes 
 A reference is a path ending in `.md`, then on the same line or the next a name in double quotes:
 
 - the path in backticks (`` `docs/a.md` "Name" ``), as a link's target (`[x](a.md) "Name"`), or bare
-  (`docs/a.md "Name"`; not after `name:`, which is another repo's form, left to a cross-repo check);
+  (`docs/a.md "Name"`; not after `name:`, which is another repo's form, checked by `xrefs`);
 - more names joined by `,` or `and` are each checked in the same file; `>` makes a parent
   (`"Parent" > "Name"`: the second under the first);
 - inline code holding a `"` is no reference (a page that shows the form), nor anything in a fence;
@@ -157,6 +164,28 @@ trailing ` (...)` group, or with the dates taken out of that group (`## The chec
 quoted like a heading, its parent the heading it sits under. A name that fits several headings passes. Why the
 subtitle, date and bold-lead rules: on a real repo of about 500 docs, the plain rule left 515 failures, these
 readings 258, and outside the records 14, which were real.
+
+## The nightly's checks
+
+`xrefs` and `web` reach outside the repo (other clones, the network) and take seconds to minutes, so they run only
+with `--full` or `--nightly`: the merge check stays as fast as it was.
+
+**`xrefs`.** A reference into another repo is `<repo>:<path>.md`, in backticks or bare (not after a letter,
+`/`, `:`, `@` or `-`, so a URL is none), then the quoted names as in a section reference (`,`, `and`, `>`), e.g.
+`` `rules:docs/a.md` "The retry" ``. The path is from that repo's root, its clone found by `[xrefs] repos`; the
+names are read as in a section reference (subtitles, dates, bold leads). Fails: `xrefs <path>: <repo>:<file>
+"<Name>"` (the heading is not there), `...: no such file` (not there, or leaving that clone). A repo that
+`[xrefs] repos` does not name, or whose clone is not there, is skipped and said once on stderr, `docsx: xrefs:
+<repo>: not in [xrefs] repos: <n> references skipped` or `...: no clone at <path>: ...`: a host with fewer
+clones checks what it has. Records are not checked (as `refs`).
+
+**`web`.** Each `http(s)` link of a page with `status: current` (a markdown link, a `[x]: url` definition,
+`<url>`, a bare URL; not in a fence or inline code; the `#fragment` dropped; each URL asked once whatever pages
+hold it), its host not matching `[web] skip`: one `HEAD`, then a `GET` when the `HEAD` gave no 2xx or 3xx
+(redirects followed), 10 seconds each, at most 8 at once. A 404 or 410 is `warning web <path>: <url>: <code>`
+for each page that holds it; anything else (a timeout, a refused connection, a 403 to a robot, a 500) is
+nothing. Why a warning: an outside page moves without the repo changing, and a night's failure must be the
+repo's own.
 
 ## Facts from code
 
