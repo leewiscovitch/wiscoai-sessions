@@ -51,13 +51,14 @@ read-only; this repo follows its own rules.
   its tests `tests/jobx_page_test.py` (a fake gate), run by `tests/jobx_page_test.sh`
 - **`bin/docsx`** reads a repo's docs by their parts (`map`, `section`, `head`; a header of five fields in YAML
   frontmatter, read by a parser of its own; a repo's facts in `.docsx.toml`) and checks them (`check`: `header`,
-  `links`, `refs`, `gen`, `facts` (a table held against the code's names, `[[facts]]`), a failure in
+  `links`, `refs`, `gen`, `facts` (a table held against the code's names, `[[facts]]`), `commands` (a fence's
+  `host=`, by-hand sections tagged, a tagged fence's playbooks, `--limit`, `--tags` and tools there), a failure in
   `.docsx-known` passing; `gen` writes the generated block and the tables between `docsx:table` markers; `propose` a header
   for a doc that has none, its `checked` marked `# proposed`, which only `check --full` fails): one Python file,
   standard library, Python 3.11 or newer, its head the rules it carries, no value of any lab. Its tests are
   `tests/docsx_test.py` (fixtures `tests/fixtures/docsx/repo/` and `check/`), run by `tests/docsx_test.sh`. Its
   contract is `docs/docsx/commands.md` (each command, exit codes, `.docsx.toml`, `.docsx-known`, references). Its
-  plan is in the owner's lab repo (Part 1 of the docs plan, Tasks 1 to 3 done; Task 9a, `facts`, docsx 4)
+  plan is in the owner's lab repo (Part 1 of the docs plan, Tasks 1 to 3 done; Task 9a, `facts`, docsx 4; Task 10, `commands`, docsx 5)
 - **`bin/lanex-msg`** (reached as `lanex msg`) is the message box between sessions in a PostgreSQL database: `init`,
   `status`, `send`, `read`, `ack`, `list`, `coordinator`, `watch` (its unit `template/lanex-msg-watch.service`), `wait`. A lane reports and answers through it (`rules/lanes.md`: `lanex msg send coordinator`, `lanex msg ack`; its question
   to the owner is plain text, never a question box, and a box shown all the same carries "As the coordinator

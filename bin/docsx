@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """docsx: a repo's docs read by their parts and checked: a doc's headings with their line ranges, one section,
 the headers as a table; the checks (headers, links, section references, the generated block, tables held against
-the code) against a list of known failures that may only shrink; the generated "Where things are" block and the
+the code, the by-hand commands) against a list of known failures that may only shrink; the generated "Where things are" block and the
 generated tables; a header proposed for a doc that has none (the migration).
 
   docsx map <doc>                       one line per heading, indented by level: `<from>-<to>  <text>`
@@ -11,7 +11,7 @@ generated tables; a header proposed for a doc that has none (the migration).
   docsx head [<doc>...]                 the headers as a table: path | status | checked | summary; no argument:
                                         every doc of the repo that has a header
   docsx check [--full] [--list] [--only <check>[,<check>]] [--write-known]
-                                        the checks (`header`, `links`, `refs`, `gen`, `facts`); one line per failure,
+                                        the checks (`header`, `links`, `refs`, `gen`, `facts`, `commands`); one line per failure,
                                         `<check> <path>: <what>`, only those not in `.docsx-known`; the last line
                                         `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)`.
                                         --full: every failure, the known ones too (exit 1 when any); --list: the
@@ -54,7 +54,7 @@ What it carries and why:
 - `.docsx.toml` (the repo's facts for docsx): `needs` (the least docsx version), `docs` (globs that are docs,
   default every `*.md`), `records` (folders or globs whose files are records: no header), `skip` (never read),
   `no_header` (docs checked without one), `big`, `summary_max`, the tables `gen`, `names`, `facts`, and
-  `commands`, `site` that later versions read. An unknown key is refused (a typo would otherwise do nothing).
+  `commands` (the by-hand commands' check), and `site` that a later version reads. An unknown key is refused (a typo would otherwise do nothing).
   Without the file: the defaults. A repo that needs a newer docsx is refused rather than half-checked.
 - The checks. `header`: a doc (not a record by folder, not `no_header`) with no header or a malformed one; no
   `summary` or `status`; `checked` and `covers` missing on a current page, `since` on a record, `why` on a stale
@@ -103,6 +103,17 @@ What it carries and why:
   the row that held the name, so a hand-written column survives; a new name gets empty cells and the failure "no
   account yet" until a person writes them. The command runs once per run. Why a fixed table and not a template:
   the table stays plain markdown that a person edits, and only the columns the code owns are written.
+- `commands` (current pages only): a fence's info may carry `host=<place>` after its language; a value that is
+  not `none` must be a `[names] hosts` name or one of `[names] places`; a fence under a heading holding "by hand"
+  (case ignored; that heading or one above it) must carry `host=` (one failure per section). A fence tagged with
+  a place is read line by line (`\\` joins, `#` comments and a `$ ` prompt out, split at `&&`, `||`, `;`, `|`;
+  `sudo` and `VAR=x` words dropped; `cd` followed for the fence): `ansible-playbook` (its playbooks under the
+  current folder or `[commands] playbooks`, its `--limit` names in `[names] hosts`, its `--tags` in what the
+  `[commands] tags` command prints for that playbook), a path under a `[commands] tools` folder (there), a name of
+  `[commands] names` (a file in a tools folder, or in `elsewhere`); anything else passes, and a `<placeholder>`
+  skips its word. Why: a command a person copies must still run; and only commands of the repo's own are held,
+  since an outside tool's flags are not the repo's to know. Not on records or stale pages: those are kept as they
+  were, or known behind.
 - `check --full` (the nightly's) also fails a `checked` still marked `# proposed`: the nightly counts the pages
   nobody has held against their systems yet, and a merge never waits for them. A known line of that kind is left
   alone without `--full`.
@@ -133,11 +144,12 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
 
-VERSION = 4
+VERSION = 5
 
 FIELDS = ("summary", "status", "checked", "covers", "hosts", "since", "why")
 LIST_FIELDS = ("covers", "hosts")
@@ -401,7 +413,7 @@ def _fences(lines, start):
             while j < len(lines) and not close.fullmatch(lines[j]):
                 j += 1
             end = min(j, len(lines) - 1)
-            attrs = dict(t.split("=", 1) for t in info.split()[1:] if "=" in t) if info else {}
+            attrs = dict(t.split("=", 1) for t in info.split() if "=" in t) if info else {}
             fences.append(Fence(info=info, line_from=i + 1, line_to=end + 1, attrs=attrs))
             i = end + 1
             continue
@@ -1339,6 +1351,281 @@ def check_facts(config, docs_):
     return out
 
 
+# ---- commands: `host=` and the lines of a tagged fence -------------------------------------------------------
+
+COMMAND_KEYS = {"playbooks": str, "tools": list, "names": list, "elsewhere": list, "tags": str}
+BY_HAND = re.compile(r"by hand", re.I)
+NO_HOST = ("a fence with no host= in a by-hand section (host=<place>, or host=none when it is not run)")
+SEGMENT_SPLIT = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+# ansible-playbook's options that take a value as the next word (so the value is no playbook)
+PLAYBOOK_VALUE_OPTS = {"-i", "--inventory", "--inventory-file", "-e", "--extra-vars", "-l", "--limit", "-t",
+                       "--tags", "--skip-tags", "-u", "--user", "-f", "--forks", "-c", "--connection",
+                       "--vault-password-file", "--vault-pass-file", "--vault-id", "-M", "--module-path",
+                       "--start-at-task", "-T", "--timeout", "--private-key", "--key-file", "--become-user",
+                       "--become-method", "--ssh-common-args", "--ssh-extra-args", "--scp-extra-args",
+                       "--sftp-extra-args"}
+SPECIAL_TAGS = {"all", "always", "never", "tagged", "untagged"}
+TAG_LIST = re.compile(r"TAGS:\s*\[([^\]]*)\]")
+_TAGS = {}
+
+
+def commands_config(config):
+    """The `[commands]` table, its keys checked: `playbooks` (a folder), `tools`, `names`, `elsewhere` (lists of
+    strings), `tags` (a command, `{}` the playbook's path from `playbooks`)."""
+    c = config.commands
+    for key, value in c.items():
+        want = COMMAND_KEYS.get(key)
+        if want is None:
+            raise ConfigError(f".docsx.toml: [commands] unknown key {key} (known: {', '.join(COMMAND_KEYS)})")
+        if not isinstance(value, want) or (want is list and not all(isinstance(x, str) for x in value)):
+            raise ConfigError(f".docsx.toml: [commands] {key}: "
+                              f"{'a list of strings' if want is list else 'a string'}")
+    places = config.names.get("places", [])
+    if not (isinstance(places, list) and all(isinstance(x, str) for x in places)):
+        raise ConfigError(".docsx.toml: [names] places: a list of strings")
+    return c
+
+
+def playbook_tags(config, playbook):
+    """The tags the `[commands] tags` command prints for a playbook (its path from the `playbooks` folder): the
+    words in every `TAGS: [...]` list (ansible-playbook's `--list-tags`), else every word of the output split at
+    blanks and commas. Run by the shell from the `playbooks` folder, once per playbook in a process; failing:
+    ConfigError (exit 2), as the `[names] hosts` command."""
+    cmd = config.commands["tags"].replace("{}", shlex.quote(playbook))
+    key = (str(config.root), cmd)
+    if key not in _TAGS:
+        cwd = config.root / config.commands.get("playbooks", ".")
+        try:
+            p = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
+        except OSError as e:
+            raise ConfigError(f".docsx.toml: [commands] tags: {e}") from None
+        if p.returncode != 0:
+            raise ConfigError(f".docsx.toml: [commands] tags: `{cmd}` failed with exit {p.returncode}: "
+                              f"{p.stderr.strip()[-200:]}")
+        lists = TAG_LIST.findall(p.stdout)
+        words = (re.split(r"[,\s]+", ",".join(lists)) if lists else re.split(r"[,\s]+", p.stdout))
+        _TAGS[key] = {w for w in words if w}
+    return _TAGS[key]
+
+
+def _logical_lines(lines):
+    """A fence's lines with `\\` continuations joined, `#` comments and a `$ ` prompt dropped; blank ones out."""
+    out, cur = [], ""
+    for ln in lines:
+        if ln.rstrip().endswith("\\"):
+            cur += ln.rstrip()[:-1] + " "
+            continue
+        cur += ln
+        s = re.sub(r"(^|\s)#.*", "", cur).strip()
+        cur = ""
+        if s.startswith("$ "):
+            s = s[2:].strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def _words(segment):
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
+def _drop_prefix(words):
+    """`sudo` (with its options) and leading `VAR=value` assignments dropped: the command is what follows."""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == "sudo":
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                i += 2 if words[i] in ("-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T") else 1
+            continue
+        if ASSIGNMENT.fullmatch(w):
+            i += 1
+            continue
+        break
+    return words[i:]
+
+
+def _skip_word(w):
+    """A word left alone: a `<placeholder>`, a variable, a pattern."""
+    return "<" in w or "$" in w or "{{" in w
+
+
+def _norm_path(cwd, word):
+    """The path of `word` from the repo's root, from `cwd` (a path from the root, `""` the root); None when it
+    leaves the repo or is absolute."""
+    if word.startswith(("/", "~")):
+        return None
+    parts = [p for p in (cwd.split("/") if cwd else []) + word.split("/") if p not in ("", ".")]
+    out = []
+    for p in parts:
+        if p == "..":
+            if not out:
+                return None
+            out.pop()
+        else:
+            out.append(p)
+    return "/".join(out)
+
+
+def _under(path, folder):
+    folder = folder.rstrip("/")
+    if any(ch in folder for ch in "*?["):
+        rx = _glob_re(folder)
+        bits = path.split("/")
+        return any(rx.fullmatch("/".join(bits[:k])) for k in range(1, len(bits)))
+    return path.startswith(folder + "/")
+
+
+def _in_folders(config, folders, name):
+    for f in folders:
+        for d in (config.root.glob(f.rstrip("/")) if any(ch in f for ch in "*?[") else [config.root / f]):
+            if (d / name).exists():
+                return True
+    return False
+
+
+def _check_playbook(config, words, cwd, hosts, fail):
+    cmds = config.commands
+    playbooks, limits, tags = [], [], []
+    i = 1
+    while i < len(words):
+        w = words[i]
+        opt, eq, val = w.partition("=")
+        if w.startswith("-") and eq and opt in PLAYBOOK_VALUE_OPTS:
+            pass
+        elif w in PLAYBOOK_VALUE_OPTS:
+            opt, val = w, (words[i + 1] if i + 1 < len(words) else "")
+            i += 1
+        elif w.startswith("-"):
+            i += 1
+            continue
+        else:
+            opt, val = None, w
+        if opt in ("-l", "--limit"):
+            limits.append(val)
+        elif opt in ("-t", "--tags"):
+            tags.append(val)
+        elif opt is None and val.endswith((".yml", ".yaml")):
+            playbooks.append(val)
+        i += 1
+    found = []
+    folder = cmds.get("playbooks")
+    for pb in playbooks:
+        if _skip_word(pb):
+            continue
+        here = _norm_path(cwd, pb)
+        cands = [here] if here is not None else []
+        if folder:
+            cands.append(_norm_path(folder.rstrip("/"), pb))
+        hit = next((c for c in cands if c is not None and (config.root / c).is_file()), None)
+        if hit is None:
+            if folder:
+                fail(f"ansible-playbook {pb}: no such playbook")
+            continue
+        found.append((pb, hit))
+    if hosts is not None:
+        for val in limits:
+            for part in re.split(r"[,:]", val):
+                part = part.lstrip("!&")
+                if not part or _skip_word(part) or "*" in part or part.startswith(("@", "~")):
+                    continue
+                if part not in hosts:
+                    fail(f"--limit {part}: no such host or group")
+    if "tags" in cmds and found:
+        for val in tags:
+            for t in val.split(","):
+                if not t or _skip_word(t) or t in SPECIAL_TAGS:
+                    continue
+                known = set()
+                for _, hit in found:
+                    base = folder.rstrip("/") + "/" if folder else ""
+                    rel = hit[len(base):] if base and hit.startswith(base) else os.path.relpath(
+                        config.root / hit, config.root / (folder or "."))
+                    known |= playbook_tags(config, rel)
+                if t not in known:
+                    fail(f"--tags {t}: no such tag of {', '.join(pb for pb, _ in found)}")
+
+
+def _check_line(config, line, cwd, hosts, fail):
+    """One logical line of a tagged fence; returns the folder (from the root) the next line runs in."""
+    cmds = config.commands
+    for seg in SEGMENT_SPLIT.split(line):
+        words = _drop_prefix(_words(seg))
+        if not words:
+            continue
+        first = words[0]
+        if first == "cd":
+            if len(words) < 2 or _skip_word(words[1]):
+                continue
+            nxt = _norm_path(cwd, words[1])
+            if nxt is None:
+                return None  # outside the repo: the rest of the fence is not read
+            cwd = nxt
+            continue
+        if _skip_word(first):
+            continue
+        if os.path.basename(first) == "ansible-playbook":
+            _check_playbook(config, words, cwd, hosts, fail)
+        elif "/" in first:
+            path = _norm_path(cwd, first)
+            if path is not None and any(_under(path, f) for f in cmds.get("tools", [])):
+                if not (config.root / path).exists():
+                    fail(f"{path}: no such file")
+        elif first in cmds.get("names", []):
+            if not (_in_folders(config, cmds.get("tools", []), first) or first in cmds.get("elsewhere", [])):
+                fail(f"{first}: no such tool in {', '.join(cmds.get('tools', [])) or 'no folder'} nor elsewhere")
+    return cwd
+
+
+def _heading_at(doc, line):
+    h = None
+    for x in doc.headings:
+        if x.line_from <= line <= x.line_to and (h is None or x.level > h.level):
+            h = x
+    return h
+
+
+def check_commands(config, docs_):
+    out = []
+    commands_config(config)
+    places = set(config.names.get("places", []))
+    hosts, hosts_known = None, False
+    for d in docs_:
+        if kind(d) != "doc" or (d.header or {}).get("status") != "current":
+            continue
+        for f in d.fences:
+            h = _heading_at(d, f.line_from)
+            where = f'"{h.text}": ' if h else ""
+            fail = lambda what: out.append(Failure("commands", d.path, where + what))  # noqa: E731
+            host = f.attrs.get("host")
+            if host is None:
+                p = h
+                while p is not None and not BY_HAND.search(p.text):
+                    p = p.parent
+                if p is not None:
+                    fail(NO_HOST)
+                continue
+            if host == "none":
+                continue
+            if hosts is None:
+                found = names(config)
+                hosts = set() if found is None else found
+                hosts_known = found is not None
+            if hosts_known and host not in hosts and host not in places:
+                fail(f"host={host}: no such host, group or place")
+            cwd = ""
+            for ln in _logical_lines(d.lines[f.line_from:f.line_to - 1]):
+                cwd = _check_line(config, ln, cwd, hosts if hosts_known else None, fail)
+                if cwd is None:
+                    break
+    return out
+
+
 def gen_tables(config):
     """[(a doc's path, its lines now, its lines with its generated tables written)] for each doc that has one."""
     docs_ = {}
@@ -1363,6 +1650,7 @@ CHECKS = {
     "refs": check_refs,
     "gen": check_gen,
     "facts": check_facts,
+    "commands": check_commands,
 }
 CHECK_INFO = {
     "header": "a doc with no header, a malformed one, a field missing for its status, a covers path or a hosts "
@@ -1372,6 +1660,8 @@ CHECK_INFO = {
     "gen": "the generated block differs from what the headers give",
     "facts": "a table held against the code ([[facts]]): a name with no row, a row with no name, a value that "
              "differs, a generated table that differs or has a new name with no account yet",
+    "commands": "a fence's host= that is no host, group or place; a fence with no host= in a by-hand section; "
+                "in a tagged fence, a playbook, --limit name, --tags word or tool that is not there",
 }
 NIGHTLY_ONLY = ()  # checks that run only with --full (the nightly's) join here: later, xrefs and web
 

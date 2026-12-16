@@ -1,8 +1,8 @@
 # `docsx`: the commands
 
-The contract of `bin/docsx` (version 4): each command, what it prints, its exit codes, the repo's settings
-(`.docsx.toml`), the known list (`.docsx-known`), how a section reference is read and how a table is held
-against the code (`facts`). The script's head carries
+The contract of `bin/docsx` (version 5): each command, what it prints, its exit codes, the repo's settings
+(`.docsx.toml`), the known list (`.docsx-known`), how a section reference is read, how a table is held
+against the code (`facts`) and how a by-hand command is read (`commands`). The script's head carries
 the same rules in short; its tests are `tests/docsx_test.py`. The rule for sessions is `rules/docs.md`.
 
 `docsx` is one Python file, standard library only, Python 3.11 or newer. It runs from anywhere inside a repo: the
@@ -46,13 +46,13 @@ first line `---` followed by prose is a horizontal rule, not a header.
 | `docsx map <doc>` | one line per heading, indented two spaces a level: `<from>-<to>  <text>` (the file's own line numbers, so `sed -n '<from>,<to>p'` gives the section) | 0; 1 the file cannot be read; 3 no such file |
 | `docsx section <doc> "<Heading>"` | the section's lines, its heading to the line before the next heading of the same or a higher level; `'"Parent" > "Heading"'` picks one of several | 0; 3 no such heading, or several (each listed on stderr with its lines and parent) |
 | `docsx head [<doc>...]` | a markdown table `path \| status \| checked \| summary`; no argument: every doc with a header | 0; 1 a file cannot be read or a header is malformed (said on stderr, the rest printed) |
-| `docsx check [--full] [--list] [--only <c>[,<c>]] [--write-known]` (the checks: `header`, `links`, `refs`, `gen`, `facts`) | one line per failure, `<check> <path>: <what>`, only those not in `.docsx-known`; a fixed known line as `known <path>: fixed, take it out: <check> <what>`; last `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)` | 0 nothing new; 1 a new failure or a fixed known line (`--full`: any failure) |
+| `docsx check [--full] [--list] [--only <c>[,<c>]] [--write-known]` (the checks: `header`, `links`, `refs`, `gen`, `facts`, `commands`) | one line per failure, `<check> <path>: <what>`, only those not in `.docsx-known`; a fixed known line as `known <path>: fixed, take it out: <check> <what>`; last `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)` | 0 nothing new; 1 a new failure or a fixed known line (`--full`: any failure) |
 | `docsx gen [--check]` | nothing; the block of `[gen] file` written between its markers, and each generated table (below) between its own. `--check`: a unified diff for each that differs | 0; 1 one differs (`--check`); 2 no `[gen] file` and no generated table, no markers, a `[[facts]]` entry that cannot be done |
 | `docsx propose [--write] [--index <file> "<Heading>"] <doc>...` | for each doc with no header, a unified diff (`--- a/<path>`, `+++ b/<path>`) adding it; `--write`: written, one line `<path>: header written` each. A doc left as it is is a line on stderr | 0; 1 a doc cannot be read (the others still done); 3 a doc, the index file or its heading not there (nothing done) |
-| `docsx --version` | a whole number (`4`) | 0 |
+| `docsx --version` | a whole number (`5`) | 0 |
 
 Every command: 2 for a command line it cannot do, a `.docsx.toml` it cannot read or one that `needs` a newer
-`docsx`, a `[names] hosts` command that fails, or a `[[facts]]` entry that cannot be done (a bad key, its
+`docsx`, a `[names] hosts` or `[commands] tags` command that fails, a `[commands]` key it does not know, or a `[[facts]]` entry that cannot be done (a bad key, its
 command failing or printing no JSON, its doc, heading, table or column not there). A file that is not clean text (CRLF line ends, a BOM, bytes that
 are not UTF-8, an empty file, a symlink) is one line naming it, never a traceback.
 
@@ -65,6 +65,7 @@ are not UTF-8, an empty file, a symlink) is one line naming it, never a tracebac
 | `refs` | a quoted section reference (below) whose heading is not in that file, or whose file is not there |
 | `gen` | the generated block differs from what the headers give |
 | `facts` | a table held against the code (below): a name of the code with no row; a row whose name the code has not (`rule = "both"`); a value that differs from the row's `value_column` (`pairs`); a generated table that differs from what `gen` writes, or a row of it whose hand-written cells are all empty ("no account yet") |
+| `commands` | on a current page only (below): a fence's `host=` that is no name of `[names] hosts` nor of `[names] places`; a fence with no `host=` under a heading with "by hand"; in a fence tagged with a place, a playbook, a `--limit` name, a `--tags` word or a tool that is not there |
 
 In a record (a file of a `records` folder, or `status: record`) `refs` is not checked and `links` checks the file
 only. `--list` prints the checks that would run, one a line with what each fails on. `--only` runs the named
@@ -113,8 +114,10 @@ a typo would otherwise do nothing.
 | `[gen] extra` | hand-written lines, `[{ path = "...", line = "..." }]`, each sorted in by its `path`, the line as written | `[]` |
 | `[names] hosts` | a command (run by the shell, once per run) printing JSON: every key but those starting with `_`, and every member of a `hosts` list, is a name | none: `hosts` not checked |
 | `[names] cwd` | the folder the command runs in, from the root | the root |
+| `[names] places` | the places a fence's `host=` may name beside the hosts and groups (`laptop`, `target`, `any`) | `[]` |
 | `[[facts]]` | one entry per table held against the code: the keys in "Facts from code" | `[]` |
-| `[commands]`, `[site]` | read by later versions (the by-hand commands, the site) | |
+| `[commands]` | how a tagged fence's lines are checked: the keys in "By-hand commands" | none: only `host=` and the by-hand rule |
+| `[site]` | read by a later version (the site) | |
 
 ## `.docsx-known`
 
@@ -219,3 +222,59 @@ facts docs/reference.md: "Hosts and addresses": web1: Address is 10.0.0.1, the c
 facts docs/reference.md: "Hosts and addresses": the table differs from the code (docsx gen writes it)
 facts docs/reference.md: "Hosts and addresses": web3: no account yet (its What is empty)
 ```
+
+## By-hand commands
+
+A code block a person is meant to run names its place in the fence's info, after the language:
+
+````
+```sh host=web1
+cd ansible && ansible-playbook site.yml --limit web --check --diff
+```
+````
+
+GitHub ignores the extra word. `host=none` marks a fence that is not run (output, a config file's text, a
+diagram): it is not read. The check `commands` reads current pages only (not a record, not a stale page, not a
+`no_header` doc):
+
+- **The place.** A `host=` value other than `none` must be a name the `[names] hosts` command prints (a host or a
+  group) or one of `[names] places`. No `[names] hosts` command: the value is not checked.
+- **By hand.** A fence under a heading whose text holds "by hand" (case ignored), or under any heading below one,
+  must carry `host=`. One line per section, however many of its fences lack it.
+- **The lines** of a fence tagged with a place. A `\` at a line's end joins the next; a `#` at a line's start or
+  after a blank ends it (a comment); a leading `$ ` (a prompt) is dropped; a line is split at `&&`, `||`, `;` and
+  `|`, and each part read as words (shell quoting; unbalanced quotes: split at blanks). In each part, `sudo` (with
+  its options) and leading `VAR=value` words are dropped. `cd <dir>` moves the folder the rest of the fence runs in
+  (from the root at its start; `cd` out of the repo ends the reading). Then by the first word:
+  - `ansible-playbook`: each argument ending in `.yml`/`.yaml` (not an option's value) is a file from the current
+    folder or from `[commands] playbooks`; each `--limit`/`-l` name (split at `,` and `:`, `!` and `&` dropped; a
+    name with `*`, starting with `@` or `~` skipped) is a name of `[names] hosts`; each `--tags`/`-t` word (split at
+    `,`; `all`, `always`, `never`, `tagged`, `untagged` pass) is a tag the `[commands] tags` command prints for one
+    of the line's playbooks.
+  - a path (a word with `/`) under a folder of `[commands] tools`: the file is there.
+  - a name of `[commands] names`: a file of that name in a folder of `tools`, or the name is in `elsewhere`.
+  - anything else passes. A word with a `<placeholder>`, a `$` or `{{` is skipped (as a first word: the part is).
+
+| Key of `[commands]` | Value |
+|---|---|
+| `playbooks` | the folder of the playbooks, from the root; none: a playbook is not checked |
+| `tools` | folders (globs allowed: `roles/*/files/`) whose files are tools: a path under one must be there |
+| `names` | the repo's own tools as typed on a `PATH` (first words checked) |
+| `elsewhere` | the names of `names` that live in another repo (not looked for) |
+| `tags` | a command (by the shell, from `playbooks`; `{}` the playbook's path from there, quoted) printing its tags: the words of every `TAGS: [...]` list (`ansible-playbook {} --list-tags`), else every word; run once per playbook in a run; none: `--tags` not checked |
+
+The failures (`commands <doc>: ...`), one a line, the section's heading first:
+
+```text
+commands docs/run.md: "Setup by hand": a fence with no host= in a by-hand section (host=<place>, or host=none when it is not run)
+commands docs/run.md: "Setup by hand": host=web9: no such host, group or place
+commands docs/run.md: "Setup by hand": ansible-playbook gone.yml: no such playbook
+commands docs/run.md: "Setup by hand": --limit web9: no such host or group
+commands docs/run.md: "Setup by hand": --tags nope: no such tag of site.yml
+commands docs/run.md: "Setup by hand": tools/gone: no such file
+commands docs/run.md: "Setup by hand": netx: no such tool in tools/ nor elsewhere
+```
+
+The cost: the `[names] hosts` command is the header check's, run once; the lines themselves are read in a
+fraction of a second. A `tags` command runs once per playbook named with `--tags`: an `ansible-playbook
+--list-tags` takes seconds, so a repo with a tight budget leaves `tags` out.

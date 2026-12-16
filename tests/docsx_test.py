@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Offline tests of bin/docsx: reading a doc (the header's subset, headings, fences), the config, and the commands
-`map`, `section`, `head`, `--version`; the checks (`check`: `header`, `links`, `refs`, `gen`, `facts`; the known
+`map`, `section`, `head`, `--version`; the checks (`check`: `header`, `links`, `refs`, `gen`, `facts`, `commands`; the known
 list), `gen` (the block and the generated tables), and `propose` (a fixture git repo of three commits, one a mass
 edit, made in a temporary folder). The fixture repos are tests/fixtures/docsx/repo/ (six small docs, one of each
 kind, for reading) and tests/fixtures/docsx/check/ (every check passes, one failure known; each failing case is a
 copy of it in a temporary folder with one change; `facts` adds a reference page and four [[facts]] entries to its
-copy); files that are not clean text (CRLF, a BOM, bytes that are not UTF-8, an empty file, a symlink) are made in
+copy; `commands` adds a page with a by-hand section, a playbook and a fake tags command); files that are not clean text (CRLF, a BOM, bytes that are not UTF-8, an empty file, a symlink) are made in
 a temporary folder, so the fixture stays plain text.
     python3 tests/docsx_test.py        (from the repo root; tests/docsx_test.sh runs it for ./test)"""
 import datetime
@@ -224,7 +224,7 @@ class ConfigTest(unittest.TestCase):
 
 class CommandTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(run("--version"), (0, "4\n", ""))
+        self.assertEqual(run("--version"), (0, "5\n", ""))
 
     def test_usage(self):
         rc, out, err = run()
@@ -420,7 +420,7 @@ class CheckFixtureTest(CheckRepo):
     def test_list(self):
         rc, out, err = self.check("--list")
         self.assertEqual(rc, 0)
-        self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["header", "links", "refs", "gen", "facts"])
+        self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["header", "links", "refs", "gen", "facts", "commands"])
         rc, out, err = self.check("--list", "--only", "refs,links")
         self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["links", "refs"])
 
@@ -434,7 +434,7 @@ class CheckFixtureTest(CheckRepo):
         self.assertEqual(out, "docsx check: ok (0 known)\n")
 
     def test_checks_table(self):
-        self.assertEqual(list(dx.CHECKS), ["header", "links", "refs", "gen", "facts"])
+        self.assertEqual(list(dx.CHECKS), ["header", "links", "refs", "gen", "facts", "commands"])
         f = dx.Failure("links", "docs/a.md", "x.md: no such file")
         self.assertEqual(f.line, "links docs/a.md: x.md: no such file")
 
@@ -1047,6 +1047,237 @@ Also `built/out.txt` `built/out.txt` `built/`, `tools/netx`, `lib/c.py`, `lib/a.
 tools/netx up
 ```
 """
+
+
+RUN_PAGE = """---
+summary: Running it
+status: current
+checked: 2026-01-02
+covers: []
+---
+
+# Running it
+
+An untagged fence outside a by-hand section passes:
+
+```sh
+ansible-playbook gone.yml
+```
+
+## Setup by hand
+
+```sh host=web1
+tools/deploy now
+deploy --fast
+cd ansible && ansible-playbook site.yml --limit web,web1 --tags web
+```
+
+```text host=none
+ansible-playbook gone.yml
+```
+
+## Later
+
+```sh host=laptop
+ansible-playbook ansible/site.yml -l '!web2,web:&web1,web*,<host>' --tags=web,db
+```
+"""
+
+COMMANDS = """
+[commands]
+playbooks = "ansible/"
+tools = ["tools/"]
+names = ["deploy", "netx", "jobx"]
+elsewhere = ["jobx"]
+tags = "sh ../tags.sh {}"
+"""
+
+TAGS_SH = """#!/bin/sh
+# a fake of `ansible-playbook <x> --list-tags`: its form, two plays
+[ -f "$1" ] || exit 4
+echo "playbook: $1"
+echo "  play #1 (web): web	TAGS: []"
+echo "      TASK TAGS: [web, db]"
+echo "  play #2 (all): all	TAGS: [base]"
+echo "      TASK TAGS: [base, time]"
+"""
+
+
+class CommandsTest(CheckRepo):
+    """The check fixture with docs/run.md (a by-hand section), ansible/site.yml, a fake tags command and a
+    [commands] table; `[names] places` gains `laptop`."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("docs/run.md", RUN_PAGE)
+        self.write("ansible/site.yml", "---\n")
+        self.write("tags.sh", TAGS_SH)
+        os.chmod(self.root / "tools/deploy", 0o755)
+        self.edit(".docsx.toml", "needs = 2\n", "needs = 5\n")
+        self.edit(".docsx.toml", 'hosts = "cat inventory.json"\n',
+                  'hosts = "cat inventory.json"\nplaces = ["laptop", "any"]\n')
+        self.write(".docsx.toml", self.read(".docsx.toml") + COMMANDS)
+
+    def fails(self, *lines, args=("--only", "commands")):
+        rc, out, err = self.check(*args)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(out.splitlines(), [*lines, f"docsx check: failed: {len(lines)} new (0 known)"])
+
+    def passes(self, *args):
+        return super().passes(*(args or ("--only", "commands")))
+
+    def run_line(self, line, host="web1"):
+        """docs/run.md's first tagged fence with one more line."""
+        self.edit("docs/run.md", "deploy --fast\n", f"deploy --fast\n{line}\n")
+        if host != "web1":
+            self.edit("docs/run.md", "```sh host=web1", f"```sh host={host}")
+
+    def test_passes(self):
+        self.assertEqual(self.passes(), "docsx check: ok (0 known)\n")
+
+    def test_listed(self):
+        rc, out, err = self.check("--list")
+        self.assertIn("commands", out)
+
+    def test_host_not_a_name(self):
+        self.edit("docs/run.md", "```sh host=web1", "```sh host=web9")
+        self.fails('commands docs/run.md: "Setup by hand": host=web9: no such host, group or place')
+
+    def test_host_a_group_or_place(self):
+        self.edit("docs/run.md", "```sh host=web1", "```sh host=web")
+        self.edit("docs/run.md", "```sh host=laptop", "```sh host=any")
+        self.passes()
+
+    def test_host_outside_by_hand_checked_too(self):
+        self.edit("docs/run.md", "```sh host=laptop", "```sh host=desk")
+        self.fails('commands docs/run.md: "Later": host=desk: no such host, group or place')
+
+    def test_by_hand_needs_a_tag(self):
+        self.edit("docs/run.md", "```text host=none", "```text")
+        self.fails('commands docs/run.md: "Setup by hand": a fence with no host= in a by-hand section '
+                   '(host=<place>, or host=none when it is not run)')
+
+    def test_by_hand_in_a_parent_heading_any_case(self):
+        self.edit("docs/run.md", "## Setup by hand\n", "## Done BY HAND\n\n### Setup\n")
+        self.edit("docs/run.md", "```text host=none", "```")
+        self.fails('commands docs/run.md: "Setup": a fence with no host= in a by-hand section '
+                   '(host=<place>, or host=none when it is not run)')
+
+    def test_host_none_is_not_read(self):
+        self.edit("docs/run.md", "```text host=none\nansible-playbook gone.yml",
+                  "```text host=none\nansible-playbook gone.yml --limit nohost\ntools/gone")
+        self.passes()
+
+    def test_a_playbook_not_there(self):
+        self.run_line("ansible-playbook gone.yml --check")
+        self.fails('commands docs/run.md: "Setup by hand": ansible-playbook gone.yml: no such playbook')
+
+    def test_a_playbook_from_the_root_or_after_cd(self):
+        self.run_line("ansible-playbook ansible/site.yml && cd ansible && ansible-playbook site.yml")
+        self.passes()
+
+    def test_cd_holds_for_the_fence(self):
+        self.run_line("cd ansible\n../tools/deploy\n../tools/gone")
+        self.fails('commands docs/run.md: "Setup by hand": tools/gone: no such file')
+
+    def test_cd_back_out(self):
+        self.run_line("cd ansible && ansible-playbook site.yml\ncd .. && tools/deploy")
+        self.passes()
+        self.run_line("cd /tmp && tools/gone")
+        self.passes()  # outside the repo: not read
+
+    def test_a_limit_not_a_name(self):
+        self.run_line("ansible-playbook site.yml --limit web1,web9")
+        self.fails('commands docs/run.md: "Setup by hand": --limit web9: no such host or group')
+
+    def test_a_limit_with_equals_and_short(self):
+        self.run_line("ansible-playbook site.yml --limit=web8 -l web7")
+        self.fails('commands docs/run.md: "Setup by hand": --limit web7: no such host or group',
+                   'commands docs/run.md: "Setup by hand": --limit web8: no such host or group')
+
+    def test_a_tag_not_of_the_playbook(self):
+        self.run_line("ansible-playbook site.yml --tags web,nope")
+        self.fails('commands docs/run.md: "Setup by hand": --tags nope: no such tag of site.yml')
+
+    def test_special_tags_pass(self):
+        self.run_line("ansible-playbook site.yml --tags all,always,tagged -t time")
+        self.passes()
+
+    def test_no_tags_command_no_tag_check(self):
+        self.edit(".docsx.toml", 'tags = "sh ../tags.sh {}"\n', "")
+        self.run_line("ansible-playbook site.yml --tags nope")
+        self.passes()
+
+    def test_a_tags_command_that_fails(self):
+        self.edit(".docsx.toml", 'tags = "sh ../tags.sh {}"\n', 'tags = "exit 3 {}"\n')
+        rc, out, err = self.check("--only", "commands")
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("[commands] tags", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_tool_path_not_there(self):
+        self.run_line("tools/gone --now")
+        self.fails('commands docs/run.md: "Setup by hand": tools/gone: no such file')
+
+    def test_a_tool_path_there(self):
+        self.run_line("./tools/deploy x")
+        self.passes()
+
+    def test_a_named_tool(self):
+        self.run_line("netx read")
+        self.fails('commands docs/run.md: "Setup by hand": netx: no such tool in tools/ nor elsewhere')
+        self.edit("docs/run.md", "netx read", "jobx queue")
+        self.passes()
+
+    def test_a_continued_line(self):
+        self.run_line("ansible-playbook site.yml \\\n  --limit web9")
+        self.fails('commands docs/run.md: "Setup by hand": --limit web9: no such host or group')
+
+    def test_comments_prompts_sudo_and_env(self):
+        self.run_line("# ansible-playbook gone.yml\ntools/deploy  # tools/gone")
+        self.passes()
+        self.run_line("$ sudo -u ops ANSIBLE_X=1 tools/gone")
+        self.fails('commands docs/run.md: "Setup by hand": tools/gone: no such file')
+
+    def test_placeholders_skip_the_word(self):
+        self.run_line("ansible-playbook <playbook>.yml --limit <host>,web1 --tags <role>\ntools/<x> now")
+        self.passes()
+
+    def test_after_a_pipe_or_semicolon(self):
+        self.run_line("echo x | tools/gone; true")
+        self.fails('commands docs/run.md: "Setup by hand": tools/gone: no such file')
+
+    def test_not_on_stale_records_or_no_header(self):
+        self.edit("docs/run.md", "status: current\nchecked: 2026-01-02\ncovers: []\n",
+                  "status: stale\nwhy: moved\n")
+        self.edit("docs/run.md", "```sh host=web1", "```sh host=web9")
+        self.edit("docs/run.md", "```text host=none", "```text")
+        self.passes()
+        self.write("AGENTS.md", self.read("AGENTS.md") + "\n## By hand\n\n```sh host=nowhere\ntools/gone\n```\n")
+        self.passes()
+
+    def test_a_record_page(self):
+        self.write("docs/log/2026-01-02.md", "# A note\n\n## By hand\n\n```sh host=web9\ntools/gone\n```\n")
+        self.passes()
+
+    def test_a_tag_without_a_language(self):
+        self.edit("docs/run.md", "```text host=none", "```host=none")
+        self.passes()
+
+    def test_unknown_commands_key(self):
+        self.write(".docsx.toml", self.read(".docsx.toml") + "toolz = []\n")
+        rc, out, err = self.check("--only", "commands")
+        self.assertEqual(rc, 2)
+        self.assertIn("toolz", err)
+
+    def test_no_commands_table_checks_hosts_and_by_hand_only(self):
+        self.edit(".docsx.toml", COMMANDS, "")
+        self.run_line("ansible-playbook gone.yml\ntools/gone")
+        self.passes()
+        self.edit("docs/run.md", "```text host=none", "```text")
+        self.fails('commands docs/run.md: "Setup by hand": a fence with no host= in a by-hand section '
+                   '(host=<place>, or host=none when it is not run)')
 
 
 class ProposeTest(unittest.TestCase):
