@@ -424,14 +424,26 @@ class TestMessages(Box):
         self.assertIn("work", out)
         self.assertNotIn("fyi", out)
 
-    def test_read_two_at_once(self):
+    def read_two_at_once(self, sessions):
         for i in range(20):
             self.put("lane-b", f"m{i:02d}")
         procs = [subprocess.Popen([TOOL, "read"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                  env=self.as_lane("lane-b", session=f"r{i}")) for i in range(2)]
+                                  env=self.as_lane("lane-b", session=s)) for s in sessions]
         outs = [p.communicate(timeout=30)[0] for p in procs]
-        ids = [line.split("]")[0][1:] for o in outs for line in o.splitlines() if line.startswith("[")]
+        return [[line.split("]")[0][1:] for line in o.splitlines() if line.startswith("[")] for o in outs]
+
+    def test_read_two_at_once(self):
+        # One session reading twice at once: each message exactly once, whether the reads overlap (the row lock)
+        # or not (seen by the session). Two sessions of one lane: each may be shown every message (new to a
+        # session, schema 2), never one twice, and none lost (msgbus flow Task 4: the old assertion held only
+        # when the two sessions' reads overlapped).
+        ids = [i for o in self.read_two_at_once(["r0", "r0"]) for i in o]
         self.assertEqual(sorted(ids, key=int), [str(i) for i in range(1, 21)])
+        self.rows("delete from message_seen; delete from messages")
+        outs = self.read_two_at_once(["r1", "r2"])
+        for o in outs:
+            self.assertEqual(len(o), len(set(o)))
+        self.assertEqual(sorted({i for o in outs for i in o}, key=int), [str(i) for i in range(21, 41)])
 
     def test_read_cuts_at_8000(self):
         for i in range(3):
