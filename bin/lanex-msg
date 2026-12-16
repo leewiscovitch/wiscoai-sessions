@@ -72,6 +72,11 @@ What it carries and why:
   commits, so a message may be shown twice, never marked shown and lost. It never exits but 0 and never writes
   on stderr: a failure is a line in $LANEX_HOME/msg.log. Silent in a job (SLURM_JOB_ID), for a subagent
   (agent_id), with no msg.conf, for a lane msg.conf's lanes= leaves out
+- A hook never asks lanex, but on a folder inbox/.lanes does not know and a $LANEX_HOME/lanes/ newer than it (two
+  stats) it writes the file again from lanes/* as the watcher does: a lane opened after the file was made gets its
+  hooks (the waiter, a turn's end) at once, not at the watcher's next write (a message waited 104 s in a trial).
+  Here, not in `lanex open`: every writer of lanes/ (open, close, state; the Go lanex later) is seen alike, and the
+  file has one writer's code
 - An idle session is woken by a waiter (wait, or the hook Stop-wait): it watches the lane's flag inbox/<lane>
   twice a second, and asks the database only when the flag is there (a flag with nothing unshown behind it is
   removed and waited past, so a stale flag never wakes a session in a loop) or, with the watcher dead or never
@@ -912,12 +917,18 @@ def clean_sessions():
             pass
 
 
-def refresh_lanes():
-    """Write inbox/.lanes: from $LANEX_HOME/lanes/* on the board's own host, else from lanex (build_lanes)."""
+def refresh_lanes(quiet=False):
+    """Write inbox/.lanes: from $LANEX_HOME/lanes/* on the board's own host, else from lanex (build_lanes). From
+    lanes/*, the file's time is set to the folder's as read before it (lanes_newer: a lane written meanwhile is
+    still newer). `quiet`: a hook's, no word on stderr."""
     folder = os.path.join(lanex_home(), "lanes")
     path = os.path.join(lanex_home(), "inbox", ".lanes")
     if not os.path.isdir(folder):
         build_lanes(path)
+        return
+    try:
+        seen = os.stat(folder).st_mtime_ns
+    except OSError:
         return
     lines = []
     for name in sorted(os.listdir(folder)):
@@ -927,9 +938,36 @@ def refresh_lanes():
         if info.get("worktree") and info["worktree"] != "-":
             lines.append(f"{name}\t{info['worktree']}\t{info.get('state', '')}\n")
     try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         write_atomic(path, "".join(lines))
+        os.utime(path, ns=(seen, seen))
     except OSError as e:
-        print(f"lanex msg watch: cannot write .lanes: {e.strerror}", file=sys.stderr)
+        if not quiet:
+            print(f"lanex msg watch: cannot write .lanes: {e.strerror}", file=sys.stderr)
+
+
+def lanes_newer():
+    """True when $LANEX_HOME/lanes/ (the board's own host) changed after inbox/.lanes was written: a lane opened,
+    closed or set since. Two stats; False with no lanes/ folder (another host: a hook never asks lanex)."""
+    try:
+        folder = os.stat(os.path.join(lanex_home(), "lanes")).st_mtime_ns
+    except OSError:
+        return False
+    try:
+        return folder > os.stat(os.path.join(lanex_home(), "inbox", ".lanes")).st_mtime_ns
+    except OSError:
+        return True
+
+
+def hook_lane_by_folder(folder):
+    """The lane of inbox/.lanes for a hook's folder; on a folder the file does not know and a lanes/ folder newer
+    than it, the file is written again from lanes/* first (a lane opened after it was made: else no hook acts
+    for it until the watcher's next write, up to LANES_EVERY)."""
+    lane = lane_by_folder(folder, read_lanes(build=False))
+    if lane is None and folder and lanes_newer():
+        refresh_lanes(quiet=True)
+        lane = lane_by_folder(folder, read_lanes(build=False))
+    return lane
 
 
 class Watcher:
@@ -1227,7 +1265,7 @@ def hook_lane(session, cwd):
     lane = read_kv(os.path.join(lanex_home(), "sessions", session)).get("lane", "")
     if lane:
         return lane
-    return lane_by_folder(cwd, read_lanes(build=False))
+    return hook_lane_by_folder(cwd)
 
 
 def hook_log(event, text):
@@ -1277,7 +1315,7 @@ def hook_body(event, start):
         return
     if event in ("SessionStart", "CwdChanged") and not is_coordinator(session):
         folder = data.get("new_cwd") if isinstance(data.get("new_cwd"), str) else cwd
-        lane = lane_by_folder(folder, read_lanes(build=False))
+        lane = hook_lane_by_folder(folder)
         if lane:
             sessions = os.path.join(lanex_home(), "sessions")
             os.makedirs(sessions, exist_ok=True)

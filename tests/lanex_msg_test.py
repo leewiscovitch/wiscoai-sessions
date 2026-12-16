@@ -961,6 +961,50 @@ class TestHooks(Box):
     def test_hook_in_a_job_is_silent(self):
         self.assert_silent(env=self.hook_env(SLURM_JOB_ID="1"))
 
+    # -- a lane opened after inbox/.lanes was made --
+
+    def open_lane(self, lane, age_lanes_file=10):
+        """lanes/<lane> as `lanex open` writes it, on a worktree of its own, the lanes/ folder newer than
+        inbox/.lanes by `age_lanes_file` seconds; returns the worktree."""
+        wt = tempfile.mkdtemp(prefix="wt.", dir=self.dir)
+        folder = os.path.join(self.h, "lanes")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, lane), "w") as f:
+            f.write(f"repo=/r\nworktree={wt}\nbranch={lane}\nstate=open\nnote=no session yet\n")
+        now = time.time()
+        os.utime(folder, (now, now))
+        old = now - age_lanes_file
+        os.utime(os.path.join(self.h, "inbox", ".lanes"), (old, old))
+        return wt
+
+    def test_hook_finds_a_lane_opened_after_the_lanes_file(self):
+        wt = self.open_lane("lane-c")
+        mid = self.put("lane-c", "to the new lane")
+        out, _ = self.hook("UserPromptSubmit", cwd=wt)
+        self.assertIn("to the new lane", self.text(out, "UserPromptSubmit"))
+        self.assertEqual(self.state(mid)[0], "t")
+        with open(os.path.join(self.h, "inbox", ".lanes")) as f:
+            self.assertEqual(f.read(), f"lane-c\t{wt}\topen\n")
+
+    def test_hook_leaves_the_lanes_file_when_lanes_is_older(self):
+        wt = self.open_lane("lane-c", age_lanes_file=-10)
+        path = os.path.join(self.h, "inbox", ".lanes")
+        with open(path) as f:
+            before = f.read()
+        self.assert_silent(cwd=wt)
+        with open(path) as f:
+            self.assertEqual(f.read(), before)
+
+    def test_hook_known_folder_does_not_rewrite_the_lanes_file(self):
+        self.open_lane("lane-c")
+        path = os.path.join(self.h, "inbox", ".lanes")
+        with open(path) as f:
+            before = f.read()
+        out, _ = self.hook("UserPromptSubmit")       # cwd lane-a's worktree, in the old file
+        self.assertEqual(out, "")
+        with open(path) as f:
+            self.assertEqual(f.read(), before)
+
     def test_hook_lane_not_in_lanes_setting_is_silent(self):
         self.conf("service=box\nlanes=lane-b\n")
         self.assert_silent()
@@ -1682,6 +1726,22 @@ class TestWait(Box):
 
     def test_stop_wait_no_lane_is_silent(self):
         self.assert_gone_at_once(self.stop_wait(cwd="/"))
+
+    def test_stop_wait_for_a_lane_opened_after_the_lanes_file(self):
+        wt = tempfile.mkdtemp(prefix="wt.", dir=self.dir)
+        folder = os.path.join(self.h, "lanes")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "lane-c"), "w") as f:
+            f.write(f"repo=/r\nworktree={wt}\nstate=open\n")
+        old = time.time() - 10
+        os.utime(os.path.join(self.h, "inbox", ".lanes"), (old, old))
+        self.put("lane-c")
+        p = self.stop_wait(cwd=wt)
+        self.still(p, 1)
+        self.touch(self.flag("lane-c"))
+        code, out, err, _ = self.ends(p, 3)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("lane-c", err)
 
     def test_stop_wait_no_box_is_silent(self):
         os.remove(os.path.join(self.h, "msg.conf"))

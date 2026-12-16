@@ -172,7 +172,7 @@ the box into files the hooks can look at with one `stat`:
 |---|---|
 | `<lane>` | made when a message for the lane arrives (its notification) or a sweep finds one unshown; removed by a sweep that finds none (and by `read` and a hook that leave none) |
 | `.watch` | the time (UTC seconds) of the last sweep that **reached the database**; a watcher that cannot see looks dead |
-| `.lanes` | `<lane><TAB><worktree><TAB><state>` a line, at the start and every five minutes: from `$LANEX_HOME/lanes/*` on the board's own host, else from `lanex` and `lanex show <lane>` (under `timeout 60`, in a thread of its own) |
+| `.lanes` | `<lane><TAB><worktree><TAB><state>` a line, at the start and every five minutes: from `$LANEX_HOME/lanes/*` on the board's own host (the file's time set to the folder's as read, so a lane written meanwhile is newer; a hook on a folder the file does not know writes it the same way, when `lanes/` is newer), else from `lanex` and `lanex show <lane>` (under `timeout 60`, in a thread of its own) |
 | `.watch.lock` | held (`flock`) while it runs: a second watcher exits 1, `lanex msg: a watcher runs` |
 
 And `sessions/<id>` files older than thirty days are removed at each sweep (`sessions/coordinator` stays).
@@ -241,7 +241,10 @@ open for an hour, so its end asks the database whatever the flag says. What the 
 
 **Silent** (exit 0, no output, nothing marked): no `msg.conf` (or no `service=`); `SLURM_JOB_ID` set (a job);
 `agent_id` in the input (a subagent's event); no lane (the coordinator mark, `sessions/<id>`, `.lanes` by `cwd`:
-never `lanex`, never the network); a lane not in `msg.conf`'s `lanes=` (the coordinator too: list `coordinator` there for its box); an input that is not a JSON object with
+never `lanex`, never the network; on a folder `.lanes` does not know, when `$LANEX_HOME/lanes/` changed after it
+was written, the hook writes `.lanes` again from `lanes/*` first, as the watcher does, and looks once more: a lane
+opened after the file was made has its hooks at once, not at the watcher's next write up to five minutes later;
+a host with no `lanes/` folder waits for the watcher); a lane not in `msg.conf`'s `lanes=` (the coordinator too: list `coordinator` there for its box); an input that is not a JSON object with
 a `session_id`; an event not in the table. A hook never writes on stderr and never exits but 0: any failure is one
 line in `$LANEX_HOME/msg.log` (the time, the event, the error; cut to its last 200 lines past 1,000).
 
@@ -283,7 +286,7 @@ tail ~/.local/state/lanex/msg.log                                               
 
 What goes wrong: nothing shown in a lane's session: `lanex msg list --unread` from that worktree shows the
 message is there; then `sessions/<id>` or `.lanes` does not name the lane (`lanex msg watch --once` writes
-`.lanes`), or `lanes=` fences it out, or the hooks' lines are not in the settings. Shown in a tool call's text only
+`.lanes`; on the board's host a hook writes it itself once `lanes/` is newer), or `lanes=` fences it out, or the hooks' lines are not in the settings. Shown in a tool call's text only
 at the turn's end: the watcher is dead (`lanex msg status`), so the flag never came.
 
 ## An idle session: `lanex msg wait [<lane>] [--deadline <s>]` and the hook `Stop-wait`

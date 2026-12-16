@@ -504,3 +504,14 @@ Expect: `grep -c "a question box's end" docs/lanex/hooks.md` is not 0.
     their message was in or sent, one picked where text was asked, T3 typed into on the phone, T3 again). A trial's box says in its own
     text what the owner is to do with it
 
+- **2026-12-16, the first new task done** (lane `lanes-file`, model opus; the owner's yes to the coordinator about
+  18:12 UTC: "yes, approved"): the hook, not `lanex open`, writes `inbox/.lanes` again. On a folder the file does
+  not know, when `$LANEX_HOME/lanes/` is newer than the file (two stats), it writes the file from `lanes/*` as the
+  watcher does (`refresh_lanes`, now quiet for a hook and stamping the file with the folder's time as read) and
+  looks once more. Why the hook: every writer of `lanes/` is seen alike (`open`, `close`, `state`, and the Go
+  `lanex` after its switch, with no second copy of the file's code in bash), and a hook still never asks `lanex`.
+  A host with no `lanes/` folder still waits for its watcher (up to five minutes). Tests
+  `test_hook_finds_a_lane_opened_after_the_lanes_file`, `..._leaves_the_lanes_file_when_lanes_is_older`,
+  `..._known_folder_does_not_rewrite_the_lanes_file`, `test_stop_wait_for_a_lane_opened_after_the_lanes_file`
+  (the two that matter seen failing first). The hosts get it through the clone `lanex-msg` is linked from; a
+  running watcher needs no restart
