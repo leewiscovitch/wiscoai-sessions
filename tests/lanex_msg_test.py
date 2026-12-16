@@ -12,6 +12,7 @@ Usage: python3 tests/lanex_msg_test.py (or tests/lanex_msg_test.sh, or ./test).
 import glob
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -26,6 +27,43 @@ SKIP = "skip: no PostgreSQL server programs: tests/lanex_msg_test.py not run"
 
 COLUMNS = ["id", "sent", "from_lane", "from_session", "from_host", "to_lane", "kind", "urgency", "body",
            "reply_to", "owner_words", "shown", "shown_by", "shown_to", "reshown", "acked", "ack_note", "expires"]
+COLUMNS_SEEN = ["message_id", "session", "seen", "seen_by"]
+
+# The box as the schema-1 tool made it (its INIT_SQL, copied, the version 1): a box not yet taken to schema 2.
+SCHEMA_1_SQL = r"""
+begin;
+create table if not exists messages (
+  id           bigint generated always as identity primary key,
+  sent         timestamptz not null default now(),
+  from_lane    text not null,
+  from_session text not null default '',
+  from_host    text not null,
+  to_lane      text not null,
+  kind         text not null default 'note' check (kind in ('note','question','answer','task','nudge')),
+  urgency      text not null default 'next' check (urgency in ('next','later','stop')),
+  body         text not null check (char_length(body) between 1 and 4000),
+  reply_to     bigint references messages (id),
+  owner_words  text not null default '' check (char_length(owner_words) <= 1000),
+  shown        timestamptz, shown_by text, shown_to text,
+  reshown      timestamptz,
+  acked        timestamptz, ack_note text,
+  expires      timestamptz
+);
+create index if not exists messages_unshown on messages (to_lane) where shown is null;
+create index if not exists messages_unacked on messages (to_lane) where shown is not null and acked is null;
+create or replace function lanex_msg_notify() returns trigger language plpgsql as $$
+begin
+  perform pg_notify('lanex_msg', new.to_lane);
+  return null;
+end;
+$$;
+drop trigger if exists messages_notify on messages;
+create trigger messages_notify after insert on messages for each row execute function lanex_msg_notify();
+create table if not exists msg_schema (version int not null);
+insert into msg_schema (version) select 1 where not exists (select 1 from msg_schema);
+commit;
+"""
+FIRST_SHOWN = r"(?m)^\[\d+\] from .* · first shown \d\d:\d\d UTC to another session$"
 
 
 def server_bindir():
@@ -110,7 +148,8 @@ class Box(unittest.TestCase):
         return [line.split("\t") for line in p.stdout.splitlines()]
 
     def drop_all(self):
-        self.rows("drop table if exists messages cascade; drop table if exists msg_schema;"
+        self.rows("drop table if exists message_seen; drop table if exists messages cascade;"
+                  " drop table if exists msg_schema;"
                   " drop function if exists lanex_msg_notify() cascade;")
 
 
@@ -131,11 +170,11 @@ class TestBox(Box):
         self.drop_all()
         for _ in range(2):
             code, out, err = self.run_tool("init")
-            self.assertEqual((code, out, err), (0, "schema 1\n", ""))
+            self.assertEqual((code, out, err), (0, "schema 2\n", ""))
         cols = [r[0] for r in self.rows("select column_name from information_schema.columns"
                                         " where table_name = 'messages' order by ordinal_position")]
         self.assertEqual(cols, COLUMNS)
-        self.assertEqual(self.rows("select version from msg_schema"), [["1"]])
+        self.assertEqual(self.rows("select version from msg_schema"), [["2"]])
 
     def test_init_trigger_notifies(self):
         self.run_tool("init")
@@ -160,7 +199,7 @@ class TestBox(Box):
         self.assertEqual(code, 0, err)
         lines = out.splitlines()
         self.assertIn("database: reachable", lines)
-        self.assertIn("schema: 1", lines)
+        self.assertIn("schema: 2", lines)
         self.assertIn("watcher: none", lines)
         self.assertIn("unread: 0", lines)
 
@@ -444,6 +483,54 @@ class TestMessages(Box):
                            cwd=os.path.join(wt, "sub"), env=self.env())
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.rows("select from_lane from messages"), [["lane-x"]])
+
+    def test_read_by_a_second_session(self):
+        self.put("lane-b", "first")
+        self.put("lane-b", "second")
+        code, out, err = self.run_tool("read", env=self.as_lane("lane-b", session="s2"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("first", out)
+        self.assertIn("second", out)
+        self.assertNotIn("first shown", out)
+        code, out, err = self.run_tool("read", env=self.as_lane("lane-b", session="s3"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("first", out)
+        self.assertIn("second", out)
+        self.assertEqual(len(re.findall(FIRST_SHOWN, out)), 2, out)
+        self.assertEqual(self.run_tool("read", env=self.as_lane("lane-b", session="s3")), (0, "", ""))
+        self.assertEqual(self.rows("select shown_to from messages order by id"), [["s2"], ["s2"]])
+
+    def test_read_without_a_session_id_is_lane_wide(self):
+        self.put("lane-b", "taken an hour ago", col="shown, shown_by, shown_to",
+                 val="now() - interval '1 hour', 'read', 's9'")
+        self.put("lane-b", "never shown")
+        env = self.env(LANEX_LANE="lane-b")
+        code, out, err = self.run_tool("read", env=env)
+        self.assertEqual(code, 0, err)
+        self.assertIn("never shown", out)
+        self.assertNotIn("taken an hour ago", out)
+        self.assertEqual(self.rows("select count(*) from message_seen"), [["0"]])
+        self.assertEqual(self.run_tool("read", env=env), (0, "", ""))
+        self.assertEqual(self.rows("select count(*) from message_seen"), [["0"]])
+
+    def test_senders_side_is_the_first_showing(self):
+        self.put("lane-b", "one")
+        self.assertEqual(self.run_tool("read", env=self.as_lane("lane-b", session="s2"))[0], 0)
+        out = self.run_tool("list", "lane-b", env=self.as_lane("lane-b"))[1]
+        self.assertRegex(out, r"^1 \S+ \S+ lane-a -> lane-b note next shown one\n$")
+        self.assertIn("unread: 0", self.run_tool("status")[1].splitlines())
+        flag = os.path.join(self.home, "inbox", "lane-b")
+        open(flag, "w").close()
+        code, out, err = self.run_tool("watch", "--once")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.exists(flag))
+        p = subprocess.Popen([TOOL, "send", "--wait", "2", "lane-b", "two"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=self.env(LANEX_LANE="lane-a"))
+        time.sleep(0.5)
+        code, out, _ = self.run_tool("read", env=self.as_lane("lane-b", session="s2"))
+        self.assertIn("two", out)
+        out, err = p.communicate(timeout=10)
+        self.assertEqual((p.returncode, out), (0, "2\n"), err)
 
     def test_status_counts_unread(self):
         self.put("lane-b", "one")
@@ -1066,6 +1153,135 @@ class TestHooks(Box):
             lines = f.read().splitlines()
         self.assertLessEqual(len(lines), 201)
         self.assertIn("CwdChanged", lines[-1])
+
+
+class TestSeen(TestHooks):
+    """A mark per session (schema 2, plan 2026-12-16-msgbus-flow.md Task 1): a message shown to one session of a
+    lane is new to the lane's other sessions for SEEN_WINDOW_H hours, until it is acknowledged. The hooks of
+    TestHooks; its own tests are not run again here (see below the class)."""
+
+    OLD = "sess-old"
+    NEW = "sess-new"
+
+    def text(self, out, event):
+        self.assertNotEqual(out, "", f"{event}: nothing shown")
+        return super().text(out, event)
+
+    def seen(self, mid):
+        return self.rows(f"select session, seen_by from message_seen where message_id = {mid} order by seen")
+
+    def log_lines(self):
+        try:
+            with open(os.path.join(self.h, "msg.log")) as f:
+                return len(f.read().splitlines())
+        except OSError:
+            return 0
+
+    def test_init_makes_schema_2(self):
+        self.drop_all()
+        for _ in range(2):
+            self.assertEqual(self.run_tool("init"), (0, "schema 2\n", ""))
+        cols = [r[0] for r in self.rows("select column_name from information_schema.columns"
+                                        " where table_name = 'message_seen' order by ordinal_position")]
+        self.assertEqual(cols, COLUMNS_SEEN)
+
+    def test_init_takes_a_schema_1_box_to_2(self):
+        self.drop_all()
+        self.rows(SCHEMA_1_SQL)
+        self.put("lane-a", "from before", shown="now()", shown_by="UserPromptSubmit", shown_to=self.OLD)
+        before = self.rows("select * from messages order by id")
+        self.assertEqual(self.run_tool("init"), (0, "schema 2\n", ""))
+        self.assertEqual(self.rows("select * from messages order by id"), before)
+        self.assertEqual(self.rows("select count(*) from message_seen"), [["0"]])
+        self.assertEqual(self.rows("select version from msg_schema"), [["2"]])
+
+    def test_shown_to_one_session_is_new_to_another(self):
+        mid = self.put("lane-a", "for the lane")
+        text = self.text(self.hook("UserPromptSubmit", session_id=self.OLD)[0], "UserPromptSubmit")
+        self.assertIn("for the lane", text)
+        self.assertNotIn("first shown", text)
+        text = self.text(self.hook("UserPromptSubmit", session_id=self.NEW)[0], "UserPromptSubmit")
+        self.assertIn("for the lane", text)
+        self.assertRegex(text, FIRST_SHOWN)
+        self.assertEqual(self.state(mid), ["t", "UserPromptSubmit", self.OLD, "f"])
+        self.assertEqual(sorted(r[0] for r in self.seen(mid)), [self.NEW, self.OLD])
+        self.assertEqual(self.hook("UserPromptSubmit", session_id=self.NEW)[0], "")
+
+    def test_same_session_is_shown_once(self):
+        self.put("lane-a", "once")
+        self.assertIn("once", self.text(self.hook("UserPromptSubmit", session_id=self.OLD)[0], "UserPromptSubmit"))
+        self.assertEqual(self.hook("UserPromptSubmit", session_id=self.OLD)[0], "")
+
+    def test_acked_is_not_shown_to_another(self):
+        mid = self.put("lane-a", "the answer", kind="answer")
+        self.hook("UserPromptSubmit", session_id=self.OLD)
+        self.rows(f"update messages set acked = now() where id = {mid}")
+        self.assertEqual(self.hook("UserPromptSubmit", session_id=self.NEW)[0], "")
+
+    def test_first_shown_long_ago_is_not_new(self):
+        old = self.put("lane-a", "from last week")
+        self.rows(f"update messages set shown = now() - interval '25 hours', shown_to = '{self.OLD}'"
+                  f" where id = {old}")
+        self.assertEqual(self.hook("UserPromptSubmit", session_id=self.NEW)[0], "")
+        recent = self.put("lane-a", "from this morning")
+        self.rows(f"update messages set shown = now() - interval '23 hours', shown_to = '{self.OLD}'"
+                  f" where id = {recent}")
+        text = self.text(self.hook("UserPromptSubmit", session_id=self.NEW)[0], "UserPromptSubmit")
+        self.assertIn("from this morning", text)
+        self.assertNotIn("from last week", text)
+
+    def test_a_mark_of_the_old_tool_counts(self):
+        self.put("lane-a", "marked the old way", shown="now()", shown_by="UserPromptSubmit", shown_to="sess-1")
+        self.assertEqual(self.hook("UserPromptSubmit", session_id="sess-1")[0], "")
+
+    def test_stop_shows_what_another_session_took(self):
+        self.put("lane-a", "taken by the old one")
+        self.hook("UserPromptSubmit", session_id=self.OLD)
+        out, _ = self.hook("Stop", session_id=self.NEW, stop_hook_active=False)
+        self.assertIn("taken by the old one", self.text(out, "Stop"))
+        out, _ = self.hook("Stop", session_id="sess-third", stop_hook_active=True)
+        self.assertIn("taken by the old one", self.text(out, "Stop"))
+
+    def test_session_start_shows_what_another_session_took(self):
+        self.put("lane-a", "taken by the old one")
+        self.hook("UserPromptSubmit", session_id=self.OLD)
+        out, _ = self.hook("SessionStart", session_id=self.NEW, source="startup")
+        self.assertIn("taken by the old one", self.text(out, "SessionStart"))
+
+    def test_tool_call_does_not_ask_for_it(self):
+        self.put("lane-a", "taken by the old one")
+        self.hook("UserPromptSubmit", session_id=self.OLD)
+        if os.path.exists(self.flag()):
+            os.remove(self.flag())
+        out, _ = self.hook("PostToolUse", env=self.psql_env(SLOW_PSQL), session_id=self.NEW, tool_name="Bash")
+        self.assertEqual(out, "")
+        self.assertEqual(self.calls(), 0)
+
+    def test_flag_is_removed_though_another_session_has_not_seen(self):
+        self.put("lane-a", "for the lane")
+        self.touch(self.flag(), age=5)
+        self.hook("UserPromptSubmit", session_id=self.OLD)
+        self.assertFalse(os.path.exists(self.flag()))
+
+    def test_tool_on_a_schema_1_box(self):
+        self.drop_all()
+        self.rows(SCHEMA_1_SQL)
+        mid = self.put("lane-a", "not yet")
+        code, out, err = self.run_tool("read", env=self.hook_env(LANEX_LANE="lane-a",
+                                                                 CLAUDE_CODE_SESSION_ID=self.OLD))
+        self.assertEqual((code, out, err),
+                         (3, "", "lanex msg: the box is at schema 1, this tool needs 2: lanex msg init\n"))
+        before = self.log_lines()
+        self.assertEqual(self.hook("UserPromptSubmit", session_id=self.OLD)[0], "")
+        self.assertEqual(self.state(mid)[0], "f")
+        self.assertEqual(self.log_lines(), before + 1)
+        with open(os.path.join(self.h, "msg.log")) as f:
+            self.assertIn("the box is at schema 1, this tool needs 2: lanex msg init", f.read().splitlines()[-1])
+
+
+# TestSeen takes TestHooks' helpers, not its tests: they ran once already.
+for _name in [n for n in vars(TestHooks) if n.startswith("test_")]:
+    setattr(TestSeen, _name, None)
 
 
 class TestWait(Box):
