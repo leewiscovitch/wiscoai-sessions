@@ -480,3 +480,9 @@ Expect: `grep -c "a question box's end" docs/lanex/hooks.md` is not 0.
 - **2026-12-16, the plan written** as a job (plan `2026-12-16-msgbus-flow-plan-job.md` Task 1, model fable, on
   the API credit). Nothing is submitted: the plan and its six questions go to the owner first; his answers are
   written here, quoted, before Task 1 is submitted (Task 3 reads them)
+- **2026-12-16 about 01:02 UTC, the owner's answers** to the coordinator, on "approve it with all six open
+  questions as recommended?": "Approve as is". So: 1 item 3 is the rule, item 1 the net; 2 the strict pick
+  (owner's words, not acknowledged, names its question; acked once taken); 3 `SEEN_WINDOW_H` 24; 4
+  `coordinator.md` keeps 860, the six files raised by what the text needs, at most 80; 5 the box's new table
+  made before the merge (Task 4 Step 3); 6 the archiving practice ends with Task 5's record. Tasks 1 to 3 go as
+  jobs on the credit, one after another
