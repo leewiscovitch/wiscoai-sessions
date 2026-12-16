@@ -6,7 +6,8 @@ edit, made in a temporary folder). The fixture repos are tests/fixtures/docsx/re
 kind, for reading) and tests/fixtures/docsx/check/ (every check passes, one failure known; each failing case is a
 copy of it in a temporary folder with one change; `facts` adds a reference page and four [[facts]] entries to its
 copy; `commands` adds a page with a by-hand section, a playbook and a fake tags command); files that are not clean text (CRLF, a BOM, bytes that are not UTF-8, an empty file, a symlink) are made in
-a temporary folder, so the fixture stays plain text.
+a temporary folder, so the fixture stays plain text. `site` reads tests/fixtures/docsx/site/ (two repos' clones and
+its site.toml) copied into a temporary folder, and a throwaway clone of a throwaway origin for the fetch.
     python3 tests/docsx_test.py        (from the repo root; tests/docsx_test.sh runs it for ./test)"""
 import datetime
 import http.server
@@ -229,7 +230,7 @@ class ConfigTest(unittest.TestCase):
 
 class CommandTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(run("--version"), (0, "7\n", ""))
+        self.assertEqual(run("--version"), (0, "8\n", ""))
 
     def test_usage(self):
         rc, out, err = run()
@@ -1964,6 +1965,402 @@ class WebPartsTest(unittest.TestCase):
         port = s.getsockname()[1]
         s.close()
         self.assertIsNone(dx.web_status(f"http://127.0.0.1:{port}/x"))
+
+
+SITE = HERE / "fixtures" / "docsx" / "site"
+
+
+def parse_yaml(text):
+    """The subset `docsx site` writes into mkdocs.yml: `# ` comments, `key: <scalar>`, `key:` with a block under it
+    (a map or a list, indented more), `- <scalar>`, `- <key>: <scalar>` and `- <key>:` with a block; a scalar is
+    JSON (strings double-quoted) or `true`/`false`; a key plain or JSON-quoted."""
+    lines = [ln for ln in text.split("\n") if ln.strip() and not ln.lstrip().startswith("#")]
+
+    def scalar(s):
+        return {"true": True, "false": False}.get(s) if s in ("true", "false") else json.loads(s)
+
+    def key(s):
+        return json.loads(s) if s.startswith('"') else s
+
+    def split(s):
+        if s.startswith('"'):
+            k, rest = json.JSONDecoder().raw_decode(s)
+            assert rest < len(s) and s[rest] == ":", s
+            return k, s[rest + 1:].strip()
+        k, _, v = s.partition(":")
+        return k, v.strip()
+
+    def block(i, indent):
+        if lines[i].startswith(" " * indent + "- "):
+            out = []
+            while i < len(lines) and lines[i].startswith(" " * indent + "- "):
+                item = lines[i][indent + 2:]
+                if item.startswith('"') and json.JSONDecoder().raw_decode(item)[1] == len(item):
+                    out.append(json.loads(item))
+                    i += 1
+                    continue
+                k, v = split(item)
+                if v:
+                    out.append({key(k) if not k.startswith('"') else k: scalar(v)})
+                    i += 1
+                else:
+                    sub_indent = len(lines[i + 1]) - len(lines[i + 1].lstrip())
+                    assert sub_indent > indent, lines[i + 1]
+                    val, i = block(i + 1, sub_indent)
+                    out.append({k: val})
+            return out, i
+        out = {}
+        while i < len(lines) and len(lines[i]) - len(lines[i].lstrip()) == indent:
+            k, v = split(lines[i][indent:])
+            if v:
+                out[key(k) if not isinstance(k, str) or not k.startswith('"') else k] = scalar(v)
+                i += 1
+            else:
+                sub_indent = len(lines[i + 1]) - len(lines[i + 1].lstrip())
+                assert sub_indent > indent, lines[i + 1]
+                out[k], i = block(i + 1, sub_indent)
+        return out, i
+
+    val, end = block(0, 0)
+    assert end == len(lines), lines[end:]
+    return val
+
+
+def tree(root):
+    """{path: bytes} of every file under root."""
+    root = pathlib.Path(root)
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+UNPLACED = [
+    "one/README.md: docs/nope.md: no such file",
+    "two/README.md: src/main.c: not on the site, and two has no url in site.toml",
+    "docsx site: 2 links not placed, left as text; built 13 pages from 2 repos",
+]
+
+
+class SiteTest(unittest.TestCase):
+    """`docsx site --no-fetch` over the two fixture repos copied into a temporary folder: `one` with a
+    `.docsx.toml` (its docs, records, skip, `[site] add`, decisions) and headers of each status, `two` with neither;
+    the clones' folders are named apart from the repos, so a link between them is rewritten; both have
+    `docs/log.md` (Review Focus 6)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = pathlib.Path(self.tmp.name)
+        shutil.copytree(SITE, self.base / "site")
+        self.out = self.base / "out"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def site(self, *extra, config=None):
+        rc, out, err = run("site", "--config", str(config or self.base / "site" / "site.toml"), "--out",
+                           str(self.out), *(extra or ("--no-fetch",)), cwd=self.base)
+        self.assertNotIn("Traceback", err)
+        return rc, out, err
+
+    def page(self, rel):
+        return (self.out / "src" / rel).read_text()
+
+    def test_the_tree(self):
+        rc, out, err = self.site()
+        self.assertEqual((rc, out.splitlines()), (1, UNPLACED), err)
+        self.assertEqual(sorted(tree(self.out / "src")), [
+            "decisions.md", "index.md", "llms.txt",
+            "one/AGENTS.md", "one/docs/install.md", "one/docs/log.md",
+            "one/docs/log/2025-12-30-a.md", "one/docs/log/2026-01-05-b.md", "one/docs/old.md",
+            "one/docs/proposed.md", "one/docs/web.md", "one/index.md", "one/llms.txt", "one/roles/web/README.md",
+            "two/docs/log.md", "two/docs/notes.md", "two/index.md", "two/llms.txt",
+        ])
+        self.assertTrue((self.out / "mkdocs.yml").is_file())
+        self.assertFalse((self.out / "worktrees").exists())  # --no-fetch reads the clone as it is
+
+    def test_same_path_in_both_repos(self):
+        self.site()
+        self.assertIn("# The old log", self.page("one/docs/log.md"))
+        self.assertIn("# Two's log", self.page("two/docs/log.md"))
+
+    def test_links_rewritten(self):
+        self.site()
+        self.assertEqual(self.page("one/index.md").split("\n## Pages\n")[0], """---
+tags:
+  - "current"
+---
+
+# One
+
+*current, checked 2026-01-02*
+
+See [the web page](docs/web.md#ports), [two's notes](../two/docs/notes.md), [the tool](https://git.example.org/one/blob/main/tools/deploy),
+[the roles](https://git.example.org/one/tree/main/roles), gone and `[code](docs/web.md)`.
+""")
+        self.assertEqual(self.page("two/index.md").split("\n## Pages\n")[0], """# Two
+
+See [notes](docs/notes.md), code and [one's web](../one/docs/web.md).
+""")
+
+    def test_page_with_fences_image_definition(self):
+        self.site()
+        self.assertEqual(self.page("one/docs/web.md"), """---
+tags:
+  - "web1"
+  - "current"
+---
+
+# Web
+
+*current, checked 2026-01-02*
+
+The proxies (Ann, 2026-01-02: "yes, two") stand in front.
+
+## Ports
+
+```sh title="on web1"
+tools/deploy --port 80   # see [x](docs/nope.md)
+```
+
+```sh
+echo hi
+```
+
+![the rack](https://git.example.org/one/raw/main/docs/rack.png) and [a page of two](../../two/index.md) and [back](../index.md#one).
+
+[def]: https://git.example.org/one/blob/main/tools/deploy
+""")
+
+    def test_stale_record_proposed(self):
+        self.site()
+        self.assertEqual(self.page("one/docs/old.md"),
+                         '---\ntags:\n  - "stale"\n---\n\n# Old\n\n!!! warning "STALE"\n    the ports moved\n\n'
+                         'Text.\n')
+        self.assertEqual(self.page("one/docs/install.md"),
+                         '---\ntags:\n  - "record"\n---\n\n# Install\n\n!!! note "record since 2025-12-31"\n\n'
+                         'Kept as it was.\n')
+        self.assertIn("\n*current, checked 2026-01-03 (proposed)*\n", self.page("one/docs/proposed.md"))
+
+    def test_no_header_and_no_config_left_as_is(self):
+        self.site()
+        for rel in ("one/AGENTS.md", "one/roles/web/README.md", "one/docs/log/2026-01-05-b.md",
+                    "two/docs/notes.md", "two/docs/log.md"):
+            src = rel.replace("one/", "one-clone/", 1).replace("two/", "two-clone/", 1)
+            self.assertEqual(self.page(rel), (self.base / "site" / src).read_text(), rel)
+
+    def test_record_link_rewritten(self):
+        self.site()
+        self.assertEqual(self.page("one/docs/log/2025-12-30-a.md"), "# Then\n\nSee [web](../web.md).\n")
+
+    def test_link_not_gathered_without_url_reported(self):
+        rc, out, _ = self.site()
+        self.assertIn("two/README.md: src/main.c: not on the site, and two has no url in site.toml", out)
+        self.assertIn("See [notes](docs/notes.md), code and", self.page("two/index.md"))
+
+    def test_all_placed_exit_0(self):
+        for rel, old, new in (("one-clone/README.md", "[gone](docs/nope.md)", "gone"),
+                              ("two-clone/README.md", "[code](src/main.c)", "code")):
+            p = self.base / "site" / rel
+            p.write_text(p.read_text().replace(old, new))
+        rc, out, err = self.site()
+        self.assertEqual((rc, out, err), (0, "docsx site: built 13 pages from 2 repos\n", ""))
+
+    def test_mkdocs_yml(self):
+        self.site()
+        text = (self.out / "mkdocs.yml").read_text()
+        got = parse_yaml(text)
+        self.assertEqual(got, {
+            "site_name": "Example docs",
+            "site_url": "https://docs.example.org",
+            "docs_dir": "src",
+            "strict": True,
+            "theme": {"name": "material"},
+            "markdown_extensions": ["admonition", "attr_list", "pymdownx.highlight", "pymdownx.superfences"],
+            "nav": [
+                {"Home": "index.md"},
+                {"Repo one": [
+                    "one/index.md", "one/AGENTS.md", "one/docs/install.md", "one/docs/old.md",
+                    "one/docs/proposed.md", "one/docs/web.md", "one/roles/web/README.md",
+                    {"Records": [
+                        {"2026": [{"2026-01": ["one/docs/log/2026-01-05-b.md"]}]},
+                        {"2025": [{"2025-12": ["one/docs/log/2025-12-30-a.md"]}]},
+                        {"docs": ["one/docs/log.md"]},
+                    ]},
+                ]},
+                {"two": ["two/index.md", "two/docs/log.md", "two/docs/notes.md"]},
+                {"Decisions": "decisions.md"},
+            ],
+        })
+
+    def test_nav_records_by_month_newest_first(self):
+        for name in ("2026-01-01-c.md", "2026-01-09-d.md", "2025-11-02-e.md"):
+            (self.base / "site" / "one-clone" / "docs" / "log" / name).write_text("# E\n")
+        self.site()
+        nav = parse_yaml((self.out / "mkdocs.yml").read_text())["nav"][1]["Repo one"][-1]["Records"]
+        self.assertEqual(nav, [
+            {"2026": [{"2026-01": ["one/docs/log/2026-01-09-d.md", "one/docs/log/2026-01-05-b.md",
+                                   "one/docs/log/2026-01-01-c.md"]}]},
+            {"2025": [{"2025-12": ["one/docs/log/2025-12-30-a.md"]},
+                      {"2025-11": ["one/docs/log/2025-11-02-e.md"]}]},
+            {"docs": ["one/docs/log.md"]},
+        ])
+
+    def test_index_pages(self):
+        self.site()
+        self.assertEqual(self.page("index.md"), "# Example docs\n\n- [Repo one](one/index.md)\n- [two](two/index.md)\n"
+                         "- [Decisions](decisions.md)\n")
+        one = self.page("one/index.md")
+        self.assertTrue(one.startswith('---\ntags:\n  - "current"\n---\n\n# One\n'), one)
+        self.assertEqual(one.split("\n## Pages\n")[1], """
+| path | status | checked | summary |
+|---|---|---|---|
+| [docs/install.md](docs/install.md) | record |  | How it was installed |
+| [docs/old.md](docs/old.md) | stale |  | An old page |
+| [docs/proposed.md](docs/proposed.md) | current | 2026-01-03 | A page nobody held yet |
+| [docs/web.md](docs/web.md) | current | 2026-01-02 | The web tier: proxies |
+
+### Other pages
+
+- [Agents](AGENTS.md)
+- [Role web](roles/web/README.md)
+""")
+        self.assertEqual(self.page("two/index.md"), "# Two\n\nSee [notes](docs/notes.md), code and [one's web]"
+                         "(../one/docs/web.md).\n\n## Pages\n\n- [Two's log](docs/log.md)\n- [Notes](docs/notes.md)\n")
+
+    def test_index_without_readme(self):
+        (self.base / "site" / "two-clone" / "README.md").unlink()
+        self.site()
+        self.assertEqual(self.page("two/index.md"), "# two\n\n- [Two's log](docs/log.md)\n- [Notes](docs/notes.md)\n")
+        nav = parse_yaml((self.out / "mkdocs.yml").read_text())["nav"][2]
+        self.assertEqual(nav, {"two": ["two/index.md", "two/docs/log.md", "two/docs/notes.md"]})
+
+    def test_decisions_page(self):
+        self.site()
+        self.assertEqual(self.page("decisions.md"), """# Decisions
+
+The owner's decisions as the docs write them, `(<Name>, <date>[, <how>]: "<words>")`, newest first, each with \
+the places it stands in.
+
+- **2026-01-02** Ann: "yes, two": [one/docs/web.md](one/docs/web.md) "Web"
+""")
+
+    def test_decision_words_lose_their_links(self):
+        p = self.base / "site" / "one-clone" / "docs" / "old.md"
+        p.write_text(p.read_text() + '\nThen (Ann, 2026-01-04: "as [the page](web.md) says").\n')
+        self.site()
+        self.assertIn('- **2026-01-04** Ann: "as the page says": [one/docs/old.md](one/docs/old.md) "Old"\n',
+                      self.page("decisions.md"))
+
+    def test_llms_txt_byte_for_byte(self):
+        self.site()
+        self.assertEqual((self.out / "src" / "llms.txt").read_bytes(), b"""# Example docs
+
+- [one/AGENTS.md](one/AGENTS.md): Agents
+- [one/README.md](one/index.md): Repo one's front page
+- [one/docs/install.md](one/docs/install.md): How it was installed
+- [one/docs/old.md](one/docs/old.md): An old page
+- [one/docs/proposed.md](one/docs/proposed.md): A page nobody held yet
+- [one/docs/web.md](one/docs/web.md): The web tier: proxies
+- [one/roles/web/README.md](one/roles/web/README.md): Role web
+- [one/docs/log.md](one/docs/log.md): The old log
+- [one/docs/log/2025-12-30-a.md](one/docs/log/2025-12-30-a.md): Then
+- [one/docs/log/2026-01-05-b.md](one/docs/log/2026-01-05-b.md): Later
+- [two/README.md](two/index.md): Two
+- [two/docs/log.md](two/docs/log.md): Two's log
+- [two/docs/notes.md](two/docs/notes.md): Notes
+""")
+        self.assertEqual((self.out / "src" / "two" / "llms.txt").read_bytes(),
+                         b"# two\n\n- [README.md](index.md): Two\n- [docs/log.md](docs/log.md): Two's log\n"
+                         b"- [docs/notes.md](docs/notes.md): Notes\n")
+
+    def test_markdown_copies(self):
+        self.site()
+        md = tree(self.out / "md")
+        src = {k: v for k, v in tree(self.out / "src").items() if k.endswith(".md")}
+        self.assertEqual(md, src)
+
+    def test_twice_the_same_tree(self):
+        self.site()
+        first = tree(self.out)
+        (self.base / "site" / "one-clone" / "docs" / "proposed.md").unlink()
+        self.site()
+        self.assertNotIn("src/one/docs/proposed.md", tree(self.out))
+        (self.base / "site" / "one-clone" / "docs" / "proposed.md").write_text(
+            (SITE / "one-clone" / "docs" / "proposed.md").read_text())
+        self.site()
+        self.assertEqual(tree(self.out), first)
+
+    def test_bad_site_toml(self):
+        cases = (('name = "x"\n', "no [[repo]]"),
+                 ('name = "x"\n[[repo]]\nname = "a/b"\nclone = "c"\n', "name"),
+                 ('name = "x"\n[[repo]]\nname = "a"\n', "clone"),
+                 ('name = "x"\nbogus = 1\n[[repo]]\nname = "a"\nclone = "c"\n', "bogus"),
+                 ('name = "x"\n[[repo]]\nname = "a"\nclone = "one-clone"\n[[repo]]\nname = "a"\nclone = "c"\n',
+                  "twice"))
+        for text, word in cases:
+            cfg = self.base / "site" / "bad.toml"
+            cfg.write_text(text)
+            rc, out, err = self.site(config=cfg)
+            self.assertEqual(rc, 2, (text, out, err))
+            self.assertIn(word, err)
+
+    def test_clone_not_there(self):
+        cfg = self.base / "site" / "gone.toml"
+        cfg.write_text('name = "x"\n[[repo]]\nname = "a"\nclone = "nowhere"\n')
+        rc, out, err = self.site(config=cfg)
+        self.assertEqual(rc, 3, err)
+        self.assertIn("nowhere", err)
+
+
+class SiteGitTest(unittest.TestCase):
+    """Gather from git: the clone fetched, `origin/<branch>` checked out into `<out>/worktrees/<name>` (an old one
+    removed first); what is only in the clone's checkout is not on the site."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = pathlib.Path(self.tmp.name)
+        self.up = self.base / "up"
+        self.up.mkdir()
+        git(self.up, "init", "-q", "-b", "main")
+        (self.up / "docs").mkdir()
+        (self.up / "docs" / "a.md").write_text("# A\n\nSee [code](../x.c).\n")
+        (self.up / "x.c").write_text("int x;\n")
+        git(self.up, "add", "-A")
+        git(self.up, "commit", "-qm", "one", date="2026-01-02")
+        git(self.base, "clone", "-q", str(self.up), "clone")
+        (self.base / "site.toml").write_text('name = "S"\n[[repo]]\nname = "r"\nclone = "clone"\n'
+                                             'url = "https://git.example.org/r"\n')
+        self.out = self.base / "out"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def site(self):
+        rc, out, err = run("site", "--config", str(self.base / "site.toml"), "--out", str(self.out), cwd=self.base)
+        self.assertNotIn("Traceback", err)
+        return rc, out, err
+
+    def test_fetch_and_worktree(self):
+        (self.up / "docs" / "b.md").write_text("# B\n")
+        git(self.up, "add", "-A")
+        git(self.up, "commit", "-qm", "two", date="2026-01-03")
+        (self.base / "clone" / "docs" / "local.md").write_text("# Only here\n")
+        rc, out, err = self.site()
+        self.assertEqual((rc, out), (0, "docsx site: built 2 pages from 1 repo\n"), err)
+        self.assertEqual(sorted(tree(self.out / "src")), ["decisions.md", "index.md", "llms.txt", "r/docs/a.md",
+                                                          "r/docs/b.md", "r/index.md", "r/llms.txt"])
+        self.assertIn("(https://git.example.org/r/blob/main/x.c)", (self.out / "src/r/docs/a.md").read_text())
+        self.assertTrue((self.out / "worktrees" / "r" / "docs" / "b.md").is_file())
+        first = tree(self.out / "src")
+        rc, out, err = self.site()  # the worktree is made again
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(tree(self.out / "src"), first)
+        p = subprocess.run(["git", "worktree", "list"], cwd=self.base / "clone", capture_output=True, text=True)
+        self.assertEqual(len(p.stdout.splitlines()), 2, p.stdout)
+
+    def test_fetch_fails(self):
+        shutil.rmtree(self.up)
+        rc, out, err = self.site()
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("r: git fetch", err)
 
 
 if __name__ == "__main__":

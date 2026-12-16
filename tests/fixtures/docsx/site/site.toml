@@ -1,0 +1,14 @@
+# The site of two fixture repos (tests/docsx_test.py SiteTest): their clones sit beside this file under other
+# names than the repos', so a link between them is rewritten
+name = "Example docs"
+url = "https://docs.example.org"
+
+[[repo]]
+name = "one"
+clone = "one-clone"
+url = "https://git.example.org/one/"
+title = "Repo one"
+
+[[repo]]
+name = "two"
+clone = "two-clone"

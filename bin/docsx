@@ -2,7 +2,8 @@
 """docsx: a repo's docs read by their parts and checked: a doc's headings with their line ranges, one section,
 the headers as a table; the checks (headers, links, section references, the generated block, tables held against
 the code, the by-hand commands) against a list of known failures that may only shrink; the generated "Where things are" block and the
-generated tables; a header proposed for a doc that has none (the migration).
+generated tables; a header proposed for a doc that has none (the migration); the site's source (several repos'
+docs gathered, rewritten, and the builder's files).
 
   docsx map <doc>                       one line per heading, indented by level: `<from>-<to>  <text>`
   docsx section <doc> "<Heading>"       that section's lines (its heading to the line before the next heading of
@@ -35,6 +36,11 @@ generated tables; a header proposed for a doc that has none (the migration).
                                         `<path>  <covers-path>  <commit>  <days>`, the most days first; always 0
   docsx search [--status <s>] [--kind <k>] <words>...
                                         sections holding every word: `<path> "<Heading>" <from>-<to>`, ranked
+  docsx site --config <site.toml> --out <dir> [--no-fetch]
+                                        the site's source: each repo's docs gathered from origin/<branch> into
+                                        <dir>/src/<repo>/, rewritten (links, `host=`, the header), and the index
+                                        pages, decisions.md, llms.txt, md/ and mkdocs.yml generated; one line per
+                                        link not placed; last `docsx site: built <n> pages from <m> repos`
   docsx --version                       a whole number (a repo's `needs` is compared with it)
 
 A <doc> is a path from the current folder; the repo's root is the nearest folder up with `.docsx.toml` or `.git`,
@@ -47,7 +53,9 @@ is no generated table either), a `[[facts]]` entry that cannot be done (a bad ke
 heading, table or column not there); 3 a file or a section that is not there (an ambiguous heading too: each is
 listed with its lines and its parent). `propose`: 1 when a doc cannot be read (the others are still done); 3 a
 doc, the index file or its heading not there (nothing is done). `decisions`: 1 a file cannot be read (the rest
-printed). `stale`: always 0 (a problem said on stderr). `search`: 1 nothing found.
+printed). `stale`: always 0 (a problem said on stderr). `search`: 1 nothing found. `site`: 1 a link not placed
+(the tree still written); 2 a `site.toml` or `.docsx.toml` that cannot be read, a git command failing; 3 `site.toml`
+or a clone not there.
 
 What it carries and why:
 - The header is YAML frontmatter, but read by a parser of its own for the subset the header uses (plain and
@@ -168,6 +176,18 @@ What it carries and why:
 - `search`: a section is a heading's own text to the next heading of any level (a parent is not matched by its
   children's words); every word in its heading or text, case ignored; ranked a word in the heading, then a
   current page, then the words' count; records last.
+- `site` (site.toml: `name`, `url`, `[[repo]]` `name`, `clone` from the file's folder, `branch`, `url`, `title`):
+  each clone fetched and origin/<branch> put in a fresh worktree `<dir>/worktrees/<repo>` (--no-fetch: the clone's
+  checkout as it is); the files `docs`, `records` and `[site] add` match, less `skip` (no `.docsx.toml`: `docs/`,
+  `README.md`, `AGENTS.md`), copied to `src/<repo>/`. Outside fences and code, a relative link (resolved against
+  the clones' places, so between repos too) to a gathered file becomes the site's relative link; to a file not
+  gathered `<url>/blob|tree|raw/<branch>/<path>`; with no url, not there or outside every repo: its text, and
+  reported. `host=<x>` becomes `title="on <x>"`; the header becomes `tags` and a line under the title. A repo's root
+  README.md is its index.md (a builder makes a folder's README its index). mkdocs.yml is block YAML of JSON
+  strings; `md/` holds each page again, for the build to copy over the built site (`<page>.md` served as markdown).
+  Why all here: the builder (Zensical, a young beta, or Material for MkDocs as its fallback) is used with no plugin,
+  so either builds the same tree. `src/` and `md/` are written anew each run, sorted, untimed: the same commits give
+  the same tree.
 - The files of a git repo are git's (tracked and untracked, not ignored), so a build folder or a venv is never
   read; elsewhere the folder is walked. Docs are sorted by the bytes of their path (no locale).
 """
@@ -184,9 +204,8 @@ import shlex
 import subprocess
 import sys
 import tomllib
-import urllib.parse
 
-VERSION = 7
+VERSION = 8
 
 FIELDS = ("summary", "status", "checked", "covers", "hosts", "since", "why")
 LIST_FIELDS = ("covers", "hosts")
@@ -1127,6 +1146,7 @@ URL_TRAIL = ".,;:!?*_'\""
 def http_links(doc):
     """The doc's http(s) links outside fences and inline code (a markdown link, a definition, `<url>`, a bare
     URL), without their `#fragment`, each once, sorted."""
+    import urllib.parse  # here, not at the top: it costs every run about 14 ms
     text = prose(doc)
     found = [m.group(1) for m in LINK_RE.finditer(text)] + [m.group(1) for m in DEF_RE.finditer(text)]
     found += [m.group(0).rstrip(URL_TRAIL) for m in URL_RE.finditer(text)]
@@ -1175,6 +1195,7 @@ def check_web(config, docs_):
     pattern holding `/` is matched against host and path: a private repo's pages answer 404 to a stranger): a
     404 or 410 is a warning per page that has it. Why only those: a link that answers otherwise (a timeout, a 403 to a
     robot, a 500) says nothing sure about the page, and a nightly warning must be worth reading."""
+    import urllib.parse  # here, not at the top: it costs every run about 14 ms
     skip = [s.lower() for s in config.web.get("skip", [])]
     cites = {}
     for d in docs_:
@@ -2513,6 +2534,498 @@ def cmd_search(root, args):
     return 0 if hits else 1
 
 
+# ---- the site: the repos' docs gathered, rewritten and the builder's files generated -------------------------
+
+SITE_KEYS = ("name", "url", "repo")
+SITE_REPO_KEYS = ("name", "clone", "branch", "url", "title")
+SITE_DEFAULT = ["docs/", "README.md", "AGENTS.md"]  # a repo with no .docsx.toml
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+LEADING_DATE = re.compile(r"(\d{4})-(\d{2})-\d{2}")
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
+SITE_EXTENSIONS = ["admonition", "attr_list", "pymdownx.highlight", "pymdownx.superfences"]
+HOST_ATTR = re.compile(r"([ \t])host=(\S+)")
+
+
+@dataclasses.dataclass(eq=False)
+class SiteRepo:
+    name: str
+    clone: pathlib.Path  # resolved: a link between repos is resolved against the clones' places
+    branch: str
+    url: str | None
+    title: str
+    source: pathlib.Path | None = None  # the worktree (or the clone with --no-fetch)
+    config: Config | None = None
+    files: list = dataclasses.field(default_factory=list)  # gathered, paths from the root, by bytes
+    docs: dict = dataclasses.field(default_factory=dict)  # path: Doc, for the gathered `.md` that read clean
+    records: set = dataclasses.field(default_factory=set)
+
+
+def read_site(path):
+    """(name, url, [SiteRepo]) from site.toml; UsageError when it cannot be read or a key is wrong."""
+    path = pathlib.Path(path)
+    if not path.is_file():
+        raise MissingError(f"{path}: no such file")
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise UsageError(f"{path}: cannot be read: {e}") from None
+    bad = sorted(set(data) - set(SITE_KEYS))
+    if bad:
+        raise UsageError(f"{path}: unknown key {', '.join(bad)} (known: {', '.join(SITE_KEYS)})")
+    name, url = data.get("name"), data.get("url")
+    if not (isinstance(name, str) and name.strip()):
+        raise UsageError(f"{path}: name: the site's name, a string")
+    if url is not None and not (isinstance(url, str) and url):
+        raise UsageError(f"{path}: url: the site's address, a string")
+    entries = data.get("repo")
+    if not (isinstance(entries, list) and entries):
+        raise UsageError(f"{path}: no [[repo]] (the repos on the site, in their order)")
+    repos, seen = [], set()
+    for e in entries:
+        if not isinstance(e, dict):
+            raise UsageError(f"{path}: [[repo]]: a table")
+        bad = sorted(set(e) - set(SITE_REPO_KEYS))
+        if bad:
+            raise UsageError(f"{path}: [[repo]]: unknown key {', '.join(bad)} (known: {', '.join(SITE_REPO_KEYS)})")
+        for k in SITE_REPO_KEYS:
+            if k in e and not (isinstance(e[k], str) and e[k]):
+                raise UsageError(f"{path}: [[repo]] {k}: a string")
+        rname = e.get("name")
+        if not rname or not REPO_NAME.fullmatch(rname):
+            raise UsageError(f"{path}: [[repo]] name: letters, digits, `.`, `_`, `-` (it is a folder of the site)")
+        if rname in seen:
+            raise UsageError(f"{path}: [[repo]] name {rname} twice")
+        seen.add(rname)
+        if "clone" not in e:
+            raise UsageError(f"{path}: [[repo]] {rname}: no clone (its path, from site.toml's folder)")
+        clone = pathlib.Path(os.path.normpath(path.resolve().parent / e["clone"]))
+        repos.append(SiteRepo(name=rname, clone=clone, branch=e.get("branch", "main"),
+                              url=e["url"].rstrip("/") if "url" in e else None, title=e.get("title", rname)))
+    return name, url, repos
+
+
+def _git_site(repo, *args):
+    p = subprocess.run(["git", "-C", str(repo.clone), *args], capture_output=True, text=True)
+    if p.returncode != 0:
+        why = (p.stderr.strip().splitlines() or ["exit " + str(p.returncode)])[-1]
+        raise UsageError(f"site: {repo.name}: git {' '.join(args[:1])}: {why}")
+    return p
+
+
+def site_gather(repo, out, fetch):
+    """The repo's source (a fresh worktree of origin/<branch>, or the clone as it is) and its gathered files."""
+    import shutil
+    if not repo.clone.is_dir():
+        raise MissingError(f"site: {repo.name}: no clone at {repo.clone}")
+    if fetch:
+        _git_site(repo, "fetch", "-q")
+        wt = out / "worktrees" / repo.name
+        _git_site(repo, "worktree", "prune")
+        if wt.exists():
+            subprocess.run(["git", "-C", str(repo.clone), "worktree", "remove", "--force", str(wt)],
+                           capture_output=True)
+            if wt.exists():
+                shutil.rmtree(wt)
+            _git_site(repo, "worktree", "prune")
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        _git_site(repo, "worktree", "add", "--detach", "-q", str(wt), f"origin/{repo.branch}")
+        repo.source = wt
+    else:
+        repo.source = repo.clone
+    try:
+        repo.config = load_config(repo.source)
+    except ConfigError as e:
+        raise ConfigError(f"site: {repo.name}: {e}") from None
+    if (repo.source / ".docsx.toml").is_file():
+        add = repo.config.site.get("add", [])
+        if not (isinstance(add, list) and all(isinstance(x, str) for x in add)):
+            raise ConfigError(f"site: {repo.name}: .docsx.toml: [site] add: a list of globs")
+        want, skip = repo.config.docs + repo.config.records + add, repo.config.skip
+    else:
+        want, skip = SITE_DEFAULT, []
+    for f in _files(repo.source):
+        if not matches(f, want) or matches(f, skip):
+            continue
+        if os.path.islink(repo.source / f):
+            _say(f"site: {repo.name}/{f}: a symlink, not gathered")
+            continue
+        repo.files.append(f)
+    repo.files.sort(key=_bytes)
+    for f in repo.files:
+        if not f.endswith(".md"):
+            continue
+        try:
+            d = load_doc(repo.source, f)
+        except DocError as e:
+            _say(f"site: {repo.name}/{e} (copied as it is)")
+            continue
+        d.config = repo.config
+        repo.docs[f] = d
+        if matches(f, repo.config.records):
+            repo.records.add(f)
+
+
+class _Placer:
+    """A link's target on the site: a link between the gathered files (of any repo) stays relative; one to a file
+    not gathered goes to the repo's web address; what cannot be placed is left as text and reported."""
+
+    def __init__(self, repos):
+        self.repos = sorted(repos, key=lambda r: -len(str(r.clone)))  # the deepest clone owns a path
+        self.gathered = {r.name: set(r.files) for r in repos}
+        self.unplaced = []
+
+    @staticmethod
+    def site_path(repo, rel):
+        """A gathered file's path in the repo's folder of the site: the root README is the repo's index.md (a
+        builder makes a folder's README.md its index, which the generated index would clash with)."""
+        return "index.md" if rel == "README.md" and rel in repo.docs else rel
+
+    def owner(self, p):
+        for r in self.repos:
+            if _inside(r.clone, p):
+                return r
+        return None
+
+    def place(self, repo, page, target, image=False):
+        """None (left as it is), ("to", new target) or ("text", why)."""
+        import urllib.parse  # here, not at the top: it costs every run about 14 ms
+        t = target[1:-1] if target.startswith("<") and target.endswith(">") else target
+        if not t or t.startswith("#") or SCHEME_RE.match(t) or t.startswith("//"):
+            return None
+        path, hashmark, frag = t.partition("#")
+        path = _unquote(path)
+        base = repo.clone if path.startswith("/") else (repo.clone / page).parent
+        p = pathlib.Path(os.path.normpath(base / path.lstrip("/")))
+        owner = self.owner(p)
+        frag = hashmark + frag
+        if owner is None:
+            return self.text(repo, page, target, "outside every repo")
+        rel = p.relative_to(owner.clone).as_posix()
+        if rel in self.gathered[owner.name]:
+            import posixpath
+            new = posixpath.relpath(f"{owner.name}/{self.site_path(owner, rel)}",
+                                    posixpath.dirname(f"{repo.name}/{self.site_path(repo, page)}"))
+            return ("to", urllib.parse.quote(new, safe="/") + frag)
+        src = owner.source / rel
+        if not os.path.lexists(src):
+            return self.text(repo, page, target, "no such file")
+        if owner.url is None:
+            return self.text(repo, page, target, f"not on the site, and {owner.name} has no url in site.toml")
+        way = "tree" if src.is_dir() else ("raw" if image or rel.lower().endswith(IMAGE_SUFFIXES) else "blob")
+        rel = "" if rel == "." else urllib.parse.quote(rel, safe="/")
+        return ("to", f"{owner.url}/{way}/{owner.branch}/{rel}{frag}")
+
+    def text(self, repo, page, target, why):
+        self.unplaced.append(f"{repo.name}/{page}: {target}: {why}")
+        return ("text", why)
+
+
+def _target(new):
+    return f"<{new}>" if re.search(r"[\s()]", new) else new
+
+
+def _link_open(blank, close):
+    """The index of the `[` that the `]` at `close` ends, on the same line; None when it is not there."""
+    depth = 0
+    for i in range(close - 1, -1, -1):
+        if blank[i] == "]":
+            depth += 1
+        elif blank[i] == "[":
+            if depth == 0:
+                return i
+            depth -= 1
+    return None
+
+
+def _site_line(line, place):
+    """The line with its links (outside inline code) placed; None when the line is a definition left as text."""
+    blank = _code_spans(line, lambda c: False)
+    m = DEF_RE.match(blank)
+    if m:
+        got = place(m.group(1), False)
+        if got is None:
+            return line
+        if got[0] == "text":
+            return None
+        return line[:m.start(1)] + _target(got[1]) + line[m.end(1):]
+    edits = []
+    for m in LINK_RE.finditer(blank):
+        o = _link_open(blank, m.start())
+        image = o is not None and o > 0 and blank[o - 1] == "!"
+        got = place(m.group(1), image)
+        if got is None:
+            continue
+        if got[0] == "to":
+            edits.append((m.start(1), m.end(1), _target(got[1])))
+        elif o is not None:
+            edits.append((o - 1 if image else o, m.end(), line[o + 1:m.start()]))
+        else:
+            edits.append((m.start() + 1, m.end(), ""))
+    done = len(line) + 1
+    for a, b, new in sorted(edits, reverse=True):
+        if b > done:
+            continue  # inside an edit made already (a link around an image)
+        line = line[:a] + new + line[b:]
+        done = a
+    return line
+
+
+def _yaml_str(s):
+    return json.dumps(s, ensure_ascii=False)
+
+
+def _title(doc):
+    for h in doc.headings:
+        if h.level == 1:
+            return h.text
+    return doc.headings[0].text if doc.headings else None
+
+
+def site_page(repo, page, place):
+    """A gathered doc's text on the site: links placed, `host=` as the fence's title, the header as tags and a
+    status line under the title. A doc with no header (or a malformed one) keeps its top as it is."""
+    doc = repo.docs[page]
+    start = 0
+    if doc.header is not None:
+        _, _, start = parse_header(doc.lines)
+    opens = {f.line_from for f in doc.fences}
+    body = []
+    for i in range(start, len(doc.lines)):
+        ln = doc.lines[i]
+        if i + 1 in opens:
+            ln = HOST_ATTR.sub(lambda m: "" if m.group(2) == "none" else f'{m.group(1)}title="on {m.group(2)}"',
+                               ln).rstrip()
+        elif not doc.in_fence(i + 1):
+            ln = _site_line(ln, lambda t, image: place(repo, page, t, image))
+            if ln is None:
+                continue
+        body.append(ln)
+    if doc.header is None:
+        return "\n".join(body) + "\n"
+    h = doc.header
+    status = h.get("status")
+    if status == "current":
+        proposed = any(PROPOSED_RE.match(x.strip()) for x in doc.lines[:start])
+        note = [f"*current, checked {h['checked']}{' (proposed)' if proposed else ''}*" if h.get("checked")
+                else "*current*"]
+    elif status == "record":
+        note = [f'!!! note "record since {h["since"]}"' if h.get("since") else '!!! note "record"']
+    elif status == "stale":
+        note = ['!!! warning "STALE"'] + ([f"    {h['why']}"] if h.get("why") else [])
+    else:
+        note = []
+    title = next((k for k, ln in enumerate(body) if HEADING_RE.fullmatch(ln) and ln.lstrip().startswith("# ")),
+                 None)
+    if note:
+        at = title + 1 if title is not None else 0
+        body[at:at] = [""] + note if title is not None else note + [""]
+    tags = list(h.get("hosts") or []) + ([status] if status else [])
+    front = ["---", "tags:"] + [f"  - {_yaml_str(str(t))}" for t in tags] + ["---"] if tags else []
+    return "\n".join(front + body) + "\n"
+
+
+def _yaml_lines(value, indent=0):
+    """Block YAML whose every scalar is JSON (strings double-quoted): no quoting rule of YAML's own to get wrong."""
+    pad = " " * indent
+    out = []
+
+    def scalar(v):
+        return "true" if v is True else "false" if v is False else _yaml_str(v)
+
+    def key(k):
+        return k if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) else _yaml_str(k)
+
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(v, (dict, list)):
+                out.append(f"{pad}{key(k)}:")
+                out.extend(_yaml_lines(v, indent + 2))
+            else:
+                out.append(f"{pad}{key(k)}: {scalar(v)}")
+    else:
+        for item in value:
+            if isinstance(item, dict):
+                (k, v), = item.items()
+                if isinstance(v, (dict, list)):
+                    out.append(f"{pad}- {_yaml_str(k)}:")
+                    out.extend(_yaml_lines(v, indent + 4))
+                else:
+                    out.append(f"{pad}- {_yaml_str(k)}: {scalar(v)}")
+            else:
+                out.append(f"{pad}- {scalar(item)}")
+    return out
+
+
+def _records_nav(repo, pages):
+    """Records by year and month from a leading date in the file's name (newest first), else by folder."""
+    years, folders = {}, {}
+    for p in pages:
+        m = LEADING_DATE.match(p.rsplit("/", 1)[-1])
+        if m:
+            years.setdefault(m.group(1), {}).setdefault(f"{m.group(1)}-{m.group(2)}", []).append(p)
+        else:
+            folders.setdefault(p.rsplit("/", 1)[0] if "/" in p else ".", []).append(p)
+    out = []
+    for y in sorted(years, reverse=True):
+        months = years[y]
+        out.append({y: [{mo: [f"{repo.name}/{p}" for p in sorted(months[mo], key=_bytes, reverse=True)]}
+                        for mo in sorted(months, reverse=True)]})
+    for f in sorted(folders, key=_bytes):
+        out.append({f: [f"{repo.name}/{p}" for p in sorted(folders[f], key=_bytes)]})
+    return out
+
+
+def _pages(repo):
+    """(pages, records): the repo's gathered markdown, by bytes."""
+    md = [f for f in repo.files if f.endswith(".md")]
+    return [f for f in md if f not in repo.records], [f for f in md if f in repo.records]
+
+
+def _doc_line(repo, f):
+    """A doc's summary, else its title, else nothing."""
+    d = repo.docs.get(f)
+    if d is None:
+        return None
+    if d.header and d.header.get("summary"):
+        return str(d.header["summary"])
+    return _title(d)
+
+
+def site_index(repo, readme=None):
+    """The repo's index page: its README's text (as `site_page` gives it) and the pages under "Pages", or the
+    title and the pages when there is no README."""
+    import urllib.parse  # here, not at the top: it costs every run about 14 ms
+    pages, _ = _pages(repo)
+    rows, others = [], []
+    for f in pages:
+        if readme is not None and f == "README.md":
+            continue
+        d = repo.docs.get(f)
+        if d is not None and d.header is not None:
+            h = d.header
+            rows.append(f"| [{_cell(f)}]({urllib.parse.quote(f)}) | {_cell(h.get('status'))} | "
+                        f"{_cell(h.get('checked'))} | {_cell(h.get('summary'))} |")
+        else:
+            others.append(f"- [{(_title(d) if d else None) or f}]({urllib.parse.quote(f)})")
+    out = [f"# {repo.title}", ""] if readme is None else [readme.rstrip("\n"), "", "## Pages", ""]
+    if rows:
+        out += ["| path | status | checked | summary |", "|---|---|---|---|"] + rows + [""]
+        if others:
+            out += ["### Other pages" if readme is not None else "## Other pages", ""]
+    out += others + ([""] if others else [])
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def site_decisions(repos):
+    import urllib.parse  # here, not at the top: it costs every run about 14 ms
+    found = []
+    for r in repos:
+        if not r.config.decisions.get("who"):
+            continue
+        entries, _ = decisions(r.config, [r.docs[f] for f in r.files if f in r.docs])
+        found += [(r, e) for e in entries]
+    found.sort(key=lambda x: x[1]["date"], reverse=True)  # stable: a day's entries keep their order
+    out = ["# Decisions", "",
+           'The owner\'s decisions as the docs write them, `(<Name>, <date>[, <how>]: "<words>")`, newest first, '
+           "each with the places it stands in.", ""]
+    for r, e in found:
+        places = "; ".join(f'[{r.name}/{p["path"]}]({urllib.parse.quote(r.name + "/" + p["path"])})'
+                           + (f' "{p["heading"]}"' if p["heading"] else "") for p in e["places"])
+        words = LINK_TEXT.sub(r"\1", e["words"]).replace("<", "&lt;")
+        out.append(f'- **{e["date"]}** {e["who"]}: "{words}": {places}')
+    if not found:
+        out.append("None written yet.")
+    return "\n".join(out) + "\n"
+
+
+def _llms(title, items):
+    import urllib.parse  # here, not at the top: it costs every run about 14 ms
+    lines = [f"# {title}", ""]
+    for path, link, what in items:
+        lines.append(f"- [{path}]({urllib.parse.quote(link)})" + (f": {what}" if what else ""))
+    return "\n".join(lines) + "\n"
+
+
+def site_build(name, url, repos, out, fetch):
+    """Gather, rewrite, generate into `out`; returns (pages, unplaced lines)."""
+    import shutil
+    for r in repos:
+        site_gather(r, out, fetch)
+    place = _Placer(repos)
+    files = {}  # path under src/: str (a page) or pathlib.Path (a file copied as it is)
+    pages_n = 0
+    for r in repos:
+        if "index.md" in r.files:
+            raise UsageError(f"site: {r.name}: its own index.md is where the repo's index goes")
+        readme = None
+        for f in r.files:
+            if f in r.docs:
+                text = site_page(r, f, place.place)
+                pages_n += 1
+                if f == "README.md":
+                    readme = text
+                    continue
+                files[f"{r.name}/{f}"] = text
+            else:
+                files[f"{r.name}/{f}"] = r.source / f
+                pages_n += f.endswith(".md")
+        files[f"{r.name}/index.md"] = site_index(r, readme)
+        pages, records = _pages(r)
+        files[f"{r.name}/llms.txt"] = _llms(r.title, [(f, _Placer.site_path(r, f), _doc_line(r, f))
+                                                      for f in pages + records])
+    files["index.md"] = "\n".join([f"# {name}", ""] + [f"- [{r.title}]({r.name}/index.md)" for r in repos]
+                                  + ["- [Decisions](decisions.md)"]) + "\n"
+    files["decisions.md"] = site_decisions(repos)
+    items = []
+    for r in repos:
+        pages, records = _pages(r)
+        items += [(f"{r.name}/{f}", f"{r.name}/{_Placer.site_path(r, f)}", _doc_line(r, f))
+                  for f in pages + records]
+    files["llms.txt"] = _llms(name, items)
+    nav = [{"Home": "index.md"}]
+    for r in repos:
+        pages, records = _pages(r)
+        entry = [f"{r.name}/index.md"] + [f"{r.name}/{f}" for f in pages if _Placer.site_path(r, f) != "index.md"]
+        if records:
+            entry.append({"Records": _records_nav(r, records)})
+        nav.append({r.title: entry})
+    nav.append({"Decisions": "decisions.md"})
+    conf = {"site_name": name}
+    if url:
+        conf["site_url"] = url
+    conf.update({"docs_dir": "src", "strict": True, "theme": {"name": "material"},
+                 "markdown_extensions": SITE_EXTENSIONS, "nav": nav})
+    out.mkdir(parents=True, exist_ok=True)
+    for sub in ("src", "md"):
+        if (out / sub).exists():
+            shutil.rmtree(out / sub)
+    for rel, what in sorted(files.items()):
+        for top in ("src", "md") if rel.endswith(".md") else ("src",):
+            p = out / top / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(what, str):
+                p.write_text(what, encoding="utf-8")
+            else:
+                shutil.copyfile(what, p)
+    (out / "mkdocs.yml").write_text("# Written by docsx site from site.toml: not edited by hand\n"
+                                    + "\n".join(_yaml_lines(conf)) + "\n", encoding="utf-8")
+    return pages_n, place.unplaced
+
+
+def cmd_site(args):
+    name, url, repos = read_site(args.config)
+    pages, unplaced = site_build(name, url, repos, pathlib.Path(os.path.abspath(args.out)), not args.no_fetch)
+    built = f"built {pages} page{'s' if pages != 1 else ''} from {len(repos)} repo{'s' if len(repos) != 1 else ''}"
+    for u in unplaced:
+        print(u)
+    if unplaced:
+        print(f"docsx site: {len(unplaced)} link{'s' if len(unplaced) != 1 else ''} not placed, left as text; "
+              f"{built}")
+        return 1
+    print(f"docsx site: {built}")
+    return 0
+
+
 # ---- the commands --------------------------------------------------------------------------------------------
 
 def _rel(root, arg):
@@ -2639,11 +3152,17 @@ def main(argv=None):
     p.add_argument("--status", choices=STATUSES, help="only pages of this status")
     p.add_argument("--kind", choices=("doc", "record", "no_header"), help="only docs of this kind")
     p.add_argument("words", nargs="*")
+    p = sub.add_parser("site", help="the site's source: the repos' docs gathered and rewritten, mkdocs.yml")
+    p.add_argument("--config", required=True, help="site.toml: the site's name, url and repos")
+    p.add_argument("--out", required=True, help="the folder written: src/, md/, mkdocs.yml, worktrees/")
+    p.add_argument("--no-fetch", action="store_true", help="read each clone's checkout as it is (no fetch)")
     args = ap.parse_args(argv)
     if args.cmd is None:
         ap.print_usage(sys.stderr)
         return 2
     try:
+        if args.cmd == "site":
+            return cmd_site(args)  # its repos are site.toml's, not the current folder's
         root = find_root(pathlib.Path.cwd())
         if args.cmd == "stale":
             return cmd_stale(root, args)  # always exit 0: it says a refused config on stderr itself

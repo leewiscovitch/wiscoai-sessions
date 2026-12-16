@@ -1,9 +1,9 @@
 # `docsx`: the commands
 
-The contract of `bin/docsx` (version 7): each command, what it prints, its exit codes, the repo's settings
+The contract of `bin/docsx` (version 8): each command, what it prints, its exit codes, the repo's settings
 (`.docsx.toml`), the known list (`.docsx-known`), how a section reference is read, how a table is held
-against the code (`facts`), how a by-hand command is read (`commands`), the nightly's checks (`xrefs`, `web`, `--nightly`), and the readers `decisions`, `stale` and
-`search`. The script's head carries
+against the code (`facts`), how a by-hand command is read (`commands`), the nightly's checks (`xrefs`, `web`, `--nightly`), the readers `decisions`, `stale` and
+`search`, and the site's source (`site`). The script's head carries
 the same rules in short; its tests are `tests/docsx_test.py`. The rule for sessions is `rules/docs.md`.
 
 `docsx` is one Python file, standard library only, Python 3.11 or newer. It runs from anywhere inside a repo: the
@@ -53,7 +53,8 @@ first line `---` followed by prose is a horizontal rule, not a header.
 | `docsx decisions [--json] [--near] [<words>...]` | one line per decision (below, "Decisions"): `<date>  <Name>: "<words>"  <path>:<line> "<Heading>"[; ...]`, its places oldest file first; `<words>`: only entries holding each (case ignored; the words, a place's path, sentence or how). `--json`: a list of `{who, date, words, places: [{path, line, heading, how, sentence}]}`. `--near`: what almost matches, `<path>:<line> "<Heading>": <the line>` (`--json`: `{path, line, heading, text}`) | 0; 1 a file cannot be read (said on stderr, the rest printed); 2 no `[decisions] who` |
 | `docsx stale [--json]` | one line per current page whose code changed after it was checked (below, "Stale pages"): `<path>  <covers-path>  <commit>  <days>`, the most days first. `--json`: `{path, covers, commit, date, checked, days}` | always 0 (a warning, never a failure: a refused `.docsx.toml`, a file that cannot be read, no git, each said on stderr) |
 | `docsx search [--status <s>] [--kind <k>] <words>...` | one line per section holding every word, `<path> "<Heading>" <from>-<to>` (the section's lines as `map` gives them), ranked (below, "Search"). `--status`: `current`, `record` or `stale` (a record folder's file is `record`); `--kind`: `doc`, `record` (a record folder's) or `no_header` | 0 found; 1 nothing found; 2 no words |
-| `docsx --version` | a whole number (`7`) | 0 |
+| `docsx site --config <site.toml> --out <dir> [--no-fetch]` | the site's source written into `<dir>` (below, "The site"); one line per link it could not place, `<repo>/<path>: <target>: <why>`; last `docsx site: built <n> pages from <m> repos`, or `docsx site: <k> links not placed, left as text; built ...` | 0 built; 1 a link not placed (the tree is still written); 2 `site.toml` or a repo's `.docsx.toml` that cannot be read, a key it does not know, a git command that fails (said with git's last line), a repo with its own root `index.md`; 3 `site.toml` or a clone not there |
+| `docsx --version` | a whole number (`8`) | 0 |
 
 Every command: 2 for a command line it cannot do, a `.docsx.toml` it cannot read or one that `needs` a newer
 `docsx`, a `[names] hosts` or `[commands] tags` command that fails, a `[commands]` key it does not know, or a `[[facts]]` entry that cannot be done (a bad key, its
@@ -129,7 +130,7 @@ a typo would otherwise do nothing.
 | `[xrefs] repos` | the other repos a reference may name, a table of a repo's name to its clone's path from this root (`{ rules = "../rules" }`) | none: every reference skipped, said |
 | `[web] skip` | host patterns (`*` and `?`, case ignored) whose links `web` never asks; a pattern holding `/` is matched against the host and the path (`git.example.org/owner/*`: a private repo's pages answer 404 to a stranger) | `[]` |
 | `[decisions] who` | the names whose decisions `decisions` collects, a list (`["<owner>"]`) | none: `decisions` exits 2 |
-| `[site]` | read by a later version (the site) | |
+| `[site] add` | globs gathered onto the site beside `docs` and `records` (the roles' READMEs, `rules/`) | `[]` |
 
 ## `.docsx-known`
 
@@ -348,3 +349,61 @@ children's words). It matches when its heading or its text holds every word (cas
 argument is one word). Ranked: a word in the heading first; then a current page; then by how often the words
 stand in it; then path and line. Records (a record folder's file or `status: record`) come last whatever else. The
 printed range is the whole section, as `map` and `section` give it.
+
+## The site
+
+`docsx site` writes the source a static-site builder (Zensical, or Material for MkDocs with the same file) turns
+into the site; the build and the publishing are the project's own (a script job). Nothing the site needs depends
+on a builder's plugin: everything special happens here, before the builder runs. It runs from any folder.
+
+**`site.toml`**: `name` (the site's name), `url` (its address, optional), and one `[[repo]]` per repo in the
+site's order: `name` (its folder on the site: letters, digits, `.`, `_`, `-`), `clone` (its clone's path, from
+`site.toml`'s folder), `branch` (default `main`), `url` (its web address, for links into code; `/blob/`,
+`/tree/` and `/raw/` are put after it, as GitHub and Gitea serve them), `title` (default the name). An unknown key
+is refused.
+
+**Gather.** Each clone: `git fetch`, then `origin/<branch>` checked out into `<dir>/worktrees/<name>` (`git
+worktree add --detach`; an old one removed first, so a run always reads what was pushed). `--no-fetch` reads the
+clone's checkout as it is (no git, a plain folder too: the tests). The repo's files that its `.docsx.toml`'s
+`docs`, `records` or `[site] add` match, less `skip`, are copied to `src/<name>/`, the tree kept; a repo with no
+`.docsx.toml`: `docs/`, `README.md`, `AGENTS.md`. A symlink is not gathered (said on stderr); a `.md` that is not
+clean text is copied as it is (said). So each repo has a folder of its own, and the same path in two repos (a
+`docs/log.md` in each) are two pages.
+
+**Rewrite**, a page at a time, outside fences and inline code:
+
+- **A relative link** (`[x](path#anchor)`, `![x](path)`, a `[x]: path` definition) is resolved against the clone's
+  place, so a link that leaves one repo for a sibling clone finds the other repo. A file gathered (of this repo or
+  another) becomes the site's relative link, the anchor kept. A file not gathered becomes
+  `<url>/blob/<branch>/<path>` (`/tree/` for a folder, `/raw/` for an image). With no `url`, a file that is not
+  there, or a path outside every repo: the link is left as its text (an image as its alt text, a definition line
+  dropped) and reported. Links with a scheme, `//` and `#` alone are left as they are.
+- **A fence's `host=<x>`** becomes `title="on <x>"` (`host=none` is dropped).
+- **The header** becomes the page's `tags` (its `hosts`, then its `status`) in a frontmatter of only that, and a
+  line under the title: `*current, checked <date>*` (` (proposed)` after a `# proposed` date), a `!!! note
+  "record since <date>"`, or a `!!! warning "STALE"` holding the `why`. A doc with no header (or a malformed one)
+  keeps its top as it is: a repo that has not taken the header on is on the site with its titles.
+- **The repo's root `README.md`** is its `index.md` on the site (a builder makes a folder's `README.md` its index,
+  which the generated one would clash with), and links to it go there. A repo with its own root `index.md` is
+  refused.
+
+**Generate:**
+
+- `src/<name>/index.md`: the README's page, then `## Pages`: the `head` table of the repo's pages with a header,
+  the path a link, then the pages with none (`### Other pages`, by title). No README: `# <title>` and the same.
+- `src/index.md`: the site's name, each repo's index, the decisions.
+- `src/decisions.md`: every repo's decisions (`[decisions] who`), newest first, each with its places as links; a
+  link inside the quoted words is its text (its target was the quoting page's).
+- `src/llms.txt` and `src/<name>/llms.txt`: a title, then ``- [<path>](<page>.md): <summary>`` per doc (the pages,
+  then the records), its title when it has no summary.
+- `<dir>/md/`: a copy of each page of `src/` as written, so that the build, after the builder ran, copies it over
+  the built site and `.../network.md` is served as markdown beside `.../network/` (a builder makes every `.md` under
+  its `docs_dir` a page, so the copies cannot stand in `src/`).
+- `<dir>/mkdocs.yml`: `site_name`, `site_url`, `docs_dir: "src"`, `strict: true`, `theme: material`, the
+  extensions `admonition`, `attr_list`, `pymdownx.highlight`, `pymdownx.superfences` (the status notes and the
+  fences' titles; extensions of the markdown, not plugins), and `nav`: Home; per repo its index and its pages by
+  path, then `Records`: by year and month from a leading date in the file's name (newest first), else by folder;
+  then Decisions. Block YAML whose every value is a JSON string: no quoting rule of YAML's to get wrong.
+
+`src/` and `md/` are written anew on every run, every list sorted, nothing timed: two runs over the same commits
+write the same tree.

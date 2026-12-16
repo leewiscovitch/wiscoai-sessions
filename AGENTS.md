@@ -58,11 +58,12 @@ read-only; this repo follows its own rules.
   for a doc that has none, its `checked` marked `# proposed`, which only `check --full` fails; the readers
   `decisions` (the owner's `(<Name>, <date>: "<words>")`, one entry per decision with its places; `--near`),
   `stale` (current pages whose `covers` changed after `checked`; always exit 0) and `search` (sections by words,
-  ranked)): one Python file,
+  ranked); `site` (several repos' docs gathered from their clones into a site's source, rewritten, and the
+  builder's `mkdocs.yml`, the index pages, `decisions.md`, `llms.txt` generated; fixtures `tests/fixtures/docsx/site/`)): one Python file,
   standard library, Python 3.11 or newer, its head the rules it carries, no value of any lab. Its tests are
   `tests/docsx_test.py` (fixtures `tests/fixtures/docsx/repo/` and `check/`), run by `tests/docsx_test.sh`. Its
   contract is `docs/docsx/commands.md` (each command, exit codes, `.docsx.toml`, `.docsx-known`, references). Its
-  plan is in the owner's lab repo (Part 1 of the docs plan, Tasks 1 to 3 done; Task 9a, `facts`, docsx 4; Task 10, `commands`, docsx 5; Task 12a, `decisions`, `stale`, `search`, docsx 6; Task 13a, `xrefs`, `web`, `--nightly`, docsx 7)
+  plan is in the owner's lab repo (Part 1 of the docs plan, Tasks 1 to 3 done; Task 9a, `facts`, docsx 4; Task 10, `commands`, docsx 5; Task 12a, `decisions`, `stale`, `search`, docsx 6; Task 13a, `xrefs`, `web`, `--nightly`, docsx 7; Task 14, `site`, docsx 8)
 - **`bin/lanex-msg`** (reached as `lanex msg`) is the message box between sessions in a PostgreSQL database: `init`,
   `status`, `send`, `read`, `ack`, `list`, `coordinator`, `watch` (its unit `template/lanex-msg-watch.service`), `wait`. A lane reports and answers through it (`rules/lanes.md`: `lanex msg send coordinator`, `lanex msg ack`; its question
   to the owner is plain text, never a question box, and a box shown all the same carries "As the coordinator

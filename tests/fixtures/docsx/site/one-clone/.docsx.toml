@@ -1,0 +1,10 @@
+docs = ["docs/**/*.md", "README.md", "AGENTS.md"]
+records = ["docs/log/", "docs/log.md"]
+skip = ["docs/skipme/"]
+no_header = ["AGENTS.md"]
+
+[decisions]
+who = ["Ann"]
+
+[site]
+add = ["roles/*/README.md"]
