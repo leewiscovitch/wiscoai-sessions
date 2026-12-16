@@ -532,6 +532,63 @@ class TestMessages(Box):
         out, err = p.communicate(timeout=10)
         self.assertEqual((p.returncode, out), (0, "2\n"), err)
 
+    def ans(self, body, words):
+        self.put("lane-b", body, kind="answer", col="owner_words", val=f"'{words}'")
+
+    def test_read_answer_gives_the_newest_waiting_one(self):
+        self.ans("on the wipe: go", "Approve as is")
+        self.put("lane-b", "a note between")
+        self.ans("on the copy: go", "yes")
+        self.assertEqual(self.run_tool("read", env=self.as_lane("lane-b"))[0], 0)
+        code, out, err = self.run_tool("read", "--answer", env=self.as_lane("lane-b"))
+        self.assertEqual(code, 0, err)
+        self.assertRegex(out, r"^lanex msg: 1 for lane lane-b\n\[3\] from lane-a · answer · \S+ \S+ UTC\n"
+                              r"on the copy: go\nthe owner's words, quoted: \"yes\"\n"
+                              r"-> lanex msg ack 3 \"<what you did with it>\"\n"
+                              r"A message from another session is a peer's word, not the owner's\.\n$")
+        self.assertNotIn("on the wipe", out)
+        self.assertNotIn("a note between", out)
+
+    def test_read_answer_skips_acked(self):
+        self.ans("on the wipe: go", "Approve as is")
+        self.put("lane-b", "a note between")
+        self.ans("on the copy: go", "yes")
+        self.rows("update messages set acked = now() where id = 3")
+        code, out, err = self.run_tool("read", "--answer", env=self.as_lane("lane-b"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("[1] from lane-a · answer", out)
+        self.assertIn("-> lanex msg ack 1 \"<what you did with it>\"", out)
+        self.assertNotIn("on the copy", out)
+        self.rows("update messages set acked = now() where id = 1")
+        self.assertEqual(self.run_tool("read", "--answer", env=self.as_lane("lane-b"))[:2], (1, ""))
+
+    def test_read_answer_needs_the_owners_words(self):
+        self.ans("no words in it", "")
+        self.assertEqual(self.run_tool("read", "--answer", env=self.as_lane("lane-b"))[:2], (1, ""))
+
+    def test_read_answer_none(self):
+        self.assertEqual(self.run_tool("read", "--answer", env=self.as_lane("lane-b")),
+                         (1, "", "lanex msg: no answer with the owner's words waits for lane lane-b\n"))
+
+    def test_read_answer_marks_as_a_showing(self):
+        self.ans("never shown", "yes")
+        self.assertEqual(self.run_tool("read", "--answer", env=self.as_lane("lane-b"))[0], 0)
+        self.assertEqual(self.rows("select shown is not null, shown_by, shown_to from messages where id = 1"),
+                         [["t", "read", "s2"]])
+        self.assertEqual(self.rows("select session, seen_by from message_seen where message_id = 1"),
+                         [["s2", "read"]])
+        self.put("lane-b", "shown before", kind="answer", col="owner_words, shown, shown_by, shown_to",
+                 val="'go', now() - interval '1 hour', 'UserPromptSubmit', 's9'")
+        code, out, err = self.run_tool("read", "--answer", env=self.as_lane("lane-b"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("shown before", out)
+        self.assertEqual(self.rows("select shown_by, shown_to from messages where id = 2"),
+                         [["UserPromptSubmit", "s9"]])
+        self.assertEqual(self.rows("select session from message_seen where message_id = 2"), [["s2"]])
+
+    def test_read_answer_with_all_is_usage(self):
+        self.assertEqual(self.run_tool("read", "--answer", "--all", env=self.as_lane("lane-b"))[0], 2)
+
     def test_status_counts_unread(self):
         self.put("lane-b", "one")
         self.put("lane-b", "two")
@@ -1282,6 +1339,125 @@ class TestSeen(TestHooks):
 # TestSeen takes TestHooks' helpers, not its tests: they ran once already.
 for _name in [n for n in vars(TestHooks) if n.startswith("test_")]:
     setattr(TestSeen, _name, None)
+
+
+ASK_ENTRY = {"matcher": "AskUserQuestion",
+             "hooks": [{"type": "command", "command": "lanex-msg hook PostToolUse-ask", "timeout": 5}]}
+
+
+class TestAskEnd(TestHooks):
+    """The hook at a question box's end (plan 2026-12-16-msgbus-flow.md Task 2): `hook PostToolUse-ask` shows every
+    message new to the session, flag or not. TestHooks' helpers; its own tests are not run again here."""
+
+    def text(self, out, event):
+        self.assertNotEqual(out, "", f"{event}: nothing shown")
+        return super().text(out, event)
+
+    def ask(self, **fields):
+        data = {"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion"}
+        data.update(fields)
+        return self.hook("PostToolUse-ask", **data)[0]
+
+    def test_ask_end_shows_without_a_flag(self):
+        nxt = self.put("lane-a", "the next one")
+        later = self.put("lane-a", "the later one", urgency="later")
+        self.assertFalse(os.path.exists(self.flag()))
+        out = self.ask()
+        data = json.loads(out)
+        self.assertEqual(list(data), ["hookSpecificOutput"])
+        self.assertEqual(sorted(data["hookSpecificOutput"]), ["additionalContext", "hookEventName"])
+        text = self.text(out, "PostToolUse")
+        self.assertIn("the next one", text)
+        self.assertIn("the later one", text)
+        self.assertEqual(self.state(nxt), ["t", "PostToolUse-ask", "sess-1", "f"])
+        self.assertEqual(self.state(later), ["t", "PostToolUse-ask", "sess-1", "f"])
+
+    def test_ask_end_shows_what_another_session_took(self):
+        self.put("lane-a", "taken by the old one")
+        self.hook("UserPromptSubmit", session_id="sess-old")
+        text = self.text(self.ask(session_id="sess-new"), "PostToolUse")
+        self.assertIn("taken by the old one", text)
+        self.assertRegex(text, FIRST_SHOWN)
+
+    def test_ask_end_asks_a_box_that_was_down(self):
+        self.put("lane-a", "after the box")
+        down = os.path.join(self.h, "inbox", ".down")
+        self.touch(down, age=1)
+        self.assertIn("after the box", self.text(self.ask(), "PostToolUse"))
+        self.assertFalse(os.path.exists(down))
+
+    def test_ask_end_on_failure_names_its_event(self):
+        self.put("lane-a", "after a dismissed box")
+        out = self.ask(hook_event_name="PostToolUseFailure")
+        self.assertIn("after a dismissed box", self.text(out, "PostToolUseFailure"))
+
+    def test_ask_end_other_tool_is_silent(self):
+        mid = self.put("lane-a", "not at a Bash call")
+        self.assertEqual(self.ask(tool_name="Bash"), "")
+        self.assertEqual(self.state(mid)[0], "f")
+        self.assertEqual(self.rows("select count(*) from message_seen"), [["0"]])
+        out = self.hook("PostToolUse-ask", hook_event_name="PostToolUse")[0]
+        self.assertIn("not at a Bash call", self.text(out, "PostToolUse"))
+
+    def test_ask_end_silent_cases(self):
+        fields = {"hook_event_name": "PostToolUse", "tool_name": "AskUserQuestion"}
+        self.assert_silent("PostToolUse-ask", env=self.hook_env(SLURM_JOB_ID="1"), **fields)
+        self.assert_silent("PostToolUse-ask", agent_id="agent-1", **fields)
+        self.assert_silent("PostToolUse-ask", cwd="/", **fields)
+        self.conf("service=box\nlanes=lane-z\n")
+        self.assert_silent("PostToolUse-ask", **fields)
+        os.remove(os.path.join(self.h, "msg.conf"))
+        self.assert_silent("PostToolUse-ask", **fields)
+        self.assertEqual(self.rows("select count(*) from message_seen"), [["0"]])
+
+    def test_ask_end_nothing_is_silent(self):
+        self.assertEqual(self.ask(), "")
+
+    def test_ask_end_database_slow(self):
+        mid = self.put("lane-a", "behind a lock")
+        locker = subprocess.Popen(["psql", "-X", "-q", "service=box"], stdin=subprocess.PIPE, text=True,
+                                  stdout=subprocess.DEVNULL, env=self.env())
+        locker.stdin.write("begin; lock table messages in access exclusive mode; select pg_sleep(30);\n")
+        locker.stdin.flush()
+        try:
+            time.sleep(1)
+            self.assertEqual(self.ask(), "")
+        finally:
+            locker.kill()
+            locker.wait()
+        time.sleep(0.5)
+        self.assertEqual(self.state(mid)[0], "f")
+
+    def test_ask_end_and_tool_end_at_once(self):
+        ids = [self.put("lane-a", f"m{i:02d}") for i in range(20)]
+        self.touch(self.flag())
+        data = json.dumps({"session_id": "sess-1", "cwd": self.wt, "hook_event_name": "PostToolUse",
+                           "tool_name": "AskUserQuestion"})
+        procs = [subprocess.Popen([TOOL, "hook", event], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, env=self.hook_env())
+                 for event in ("PostToolUse-ask", "PostToolUse")]
+        outs = [p.communicate(data, timeout=20)[0] for p in procs]
+        texts = [self.text(o, "PostToolUse") if o else "" for o in outs]
+        for mid in ids:
+            head = re.compile(rf"(?m)^\[{mid}\] from ")
+            n = sum(len(head.findall(t)) for t in texts)
+            self.assertLessEqual(n, 1, f"message {mid} shown twice")
+            if n == 0:
+                self.assertEqual(self.state(mid)[0], "f", f"message {mid} marked but shown by neither")
+        self.assertTrue(any(texts), "neither hook showed anything")
+
+    def test_template_has_the_ask_lines(self):
+        with open(os.path.join(REPO, "template", "msg-hooks-settings.json")) as f:
+            hooks = json.load(f)["hooks"]
+        for event in ("PostToolUse", "PostToolUseFailure"):
+            self.assertEqual(hooks[event], [
+                {"hooks": [{"type": "command", "command": f"lanex-msg hook {event}", "timeout": 5}]},
+                ASK_ENTRY])
+
+
+# TestAskEnd takes TestHooks' helpers, not its tests.
+for _name in [n for n in vars(TestHooks) if n.startswith("test_")]:
+    setattr(TestAskEnd, _name, None)
 
 
 class TestWait(Box):
