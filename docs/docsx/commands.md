@@ -1,7 +1,8 @@
 # `docsx`: the commands
 
-The contract of `bin/docsx` (version 3): each command, what it prints, its exit codes, the repo's settings
-(`.docsx.toml`), the known list (`.docsx-known`) and how a section reference is read. The script's head carries
+The contract of `bin/docsx` (version 4): each command, what it prints, its exit codes, the repo's settings
+(`.docsx.toml`), the known list (`.docsx-known`), how a section reference is read and how a table is held
+against the code (`facts`). The script's head carries
 the same rules in short; its tests are `tests/docsx_test.py`. The rule for sessions is `rules/docs.md`.
 
 `docsx` is one Python file, standard library only, Python 3.11 or newer. It runs from anywhere inside a repo: the
@@ -45,13 +46,14 @@ first line `---` followed by prose is a horizontal rule, not a header.
 | `docsx map <doc>` | one line per heading, indented two spaces a level: `<from>-<to>  <text>` (the file's own line numbers, so `sed -n '<from>,<to>p'` gives the section) | 0; 1 the file cannot be read; 3 no such file |
 | `docsx section <doc> "<Heading>"` | the section's lines, its heading to the line before the next heading of the same or a higher level; `'"Parent" > "Heading"'` picks one of several | 0; 3 no such heading, or several (each listed on stderr with its lines and parent) |
 | `docsx head [<doc>...]` | a markdown table `path \| status \| checked \| summary`; no argument: every doc with a header | 0; 1 a file cannot be read or a header is malformed (said on stderr, the rest printed) |
-| `docsx check [--full] [--list] [--only <c>[,<c>]] [--write-known]` | one line per failure, `<check> <path>: <what>`, only those not in `.docsx-known`; a fixed known line as `known <path>: fixed, take it out: <check> <what>`; last `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)` | 0 nothing new; 1 a new failure or a fixed known line (`--full`: any failure) |
-| `docsx gen [--check]` | nothing; the block of `[gen] file` written between its markers. `--check`: a unified diff when it differs | 0; 1 it differs (`--check`); 2 no `[gen] file` or no markers |
+| `docsx check [--full] [--list] [--only <c>[,<c>]] [--write-known]` (the checks: `header`, `links`, `refs`, `gen`, `facts`) | one line per failure, `<check> <path>: <what>`, only those not in `.docsx-known`; a fixed known line as `known <path>: fixed, take it out: <check> <what>`; last `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)` | 0 nothing new; 1 a new failure or a fixed known line (`--full`: any failure) |
+| `docsx gen [--check]` | nothing; the block of `[gen] file` written between its markers, and each generated table (below) between its own. `--check`: a unified diff for each that differs | 0; 1 one differs (`--check`); 2 no `[gen] file` and no generated table, no markers, a `[[facts]]` entry that cannot be done |
 | `docsx propose [--write] [--index <file> "<Heading>"] <doc>...` | for each doc with no header, a unified diff (`--- a/<path>`, `+++ b/<path>`) adding it; `--write`: written, one line `<path>: header written` each. A doc left as it is is a line on stderr | 0; 1 a doc cannot be read (the others still done); 3 a doc, the index file or its heading not there (nothing done) |
-| `docsx --version` | a whole number (`3`) | 0 |
+| `docsx --version` | a whole number (`4`) | 0 |
 
 Every command: 2 for a command line it cannot do, a `.docsx.toml` it cannot read or one that `needs` a newer
-`docsx`, or a `[names] hosts` command that fails. A file that is not clean text (CRLF line ends, a BOM, bytes that
+`docsx`, a `[names] hosts` command that fails, or a `[[facts]]` entry that cannot be done (a bad key, its
+command failing or printing no JSON, its doc, heading, table or column not there). A file that is not clean text (CRLF line ends, a BOM, bytes that
 are not UTF-8, an empty file, a symlink) is one line naming it, never a traceback.
 
 ### `check`
@@ -62,6 +64,7 @@ are not UTF-8, an empty file, a symlink) is one line naming it, never a tracebac
 | `links` | a relative link (`[x](path#anchor)`, `![x](path)`, a `[x]: path` definition) to a file or an anchor that is not there, or that leaves the repo. Any `scheme:` and `#` alone are skipped; a link in a fence or in inline code is none; an anchor is compared lower-cased and %-decoded with GitHub's anchors |
 | `refs` | a quoted section reference (below) whose heading is not in that file, or whose file is not there |
 | `gen` | the generated block differs from what the headers give |
+| `facts` | a table held against the code (below): a name of the code with no row; a row whose name the code has not (`rule = "both"`); a value that differs from the row's `value_column` (`pairs`); a generated table that differs from what `gen` writes, or a row of it whose hand-written cells are all empty ("no account yet") |
 
 In a record (a file of a `records` folder, or `status: record`) `refs` is not checked and `links` checks the file
 only. `--list` prints the checks that would run, one a line with what each fails on. `--only` runs the named
@@ -110,7 +113,8 @@ a typo would otherwise do nothing.
 | `[gen] extra` | hand-written lines, `[{ path = "...", line = "..." }]`, each sorted in by its `path`, the line as written | `[]` |
 | `[names] hosts` | a command (run by the shell, once per run) printing JSON: every key but those starting with `_`, and every member of a `hosts` list, is a name | none: `hosts` not checked |
 | `[names] cwd` | the folder the command runs in, from the root | the root |
-| `[[facts]]`, `[commands]`, `[site]` | read by later versions (facts from code, the by-hand commands, the site) | |
+| `[[facts]]` | one entry per table held against the code: the keys in "Facts from code" | `[]` |
+| `[commands]`, `[site]` | read by later versions (the by-hand commands, the site) | |
 
 ## `.docsx-known`
 
@@ -145,3 +149,73 @@ trailing ` (...)` group, or with the dates taken out of that group (`## The chec
 quoted like a heading, its parent the heading it sits under. A name that fits several headings passes. Why the
 subtitle, date and bold-lead rules: on a real repo of about 500 docs, the plain rule left 515 failures, these
 readings 258, and outside the records 14, which were real.
+
+## Facts from code
+
+A `[[facts]]` entry holds one table of a doc against the names the code has, so a row for a role that is gone, or
+a role with no row, fails the merge. Only the names (and one value) are checked: what a row says about its thing
+stays a person's sentence.
+
+```toml
+[[facts]]
+name = "roles"                      # the entry's name; also the generated table's marker
+doc = "docs/reference.md"
+heading = "Roles"                   # the section; as a section reference reads it ("Roles" for "Roles (`roles/`)")
+column = "Role"                     # the column that holds the name
+glob = "roles/*/"                   # or: command = [...]
+
+[[facts]]
+name = "hosts"
+doc = "docs/reference.md"
+heading = "Hosts and addresses"
+column = "Name"
+command = ["cat", "hosts.json"]     # a list runs as it is; a string by the shell
+pairs = true                        # a JSON object: name -> value
+value_column = "Address"
+rule = "rows"
+match = '^[a-z][a-z0-9-]*'
+name_format = "{}"
+```
+
+| Key | What | Default |
+|---|---|---|
+| `name`, `doc`, `heading`, `column` | the entry, its doc, the section (matched as written, else as a section reference's name: one heading only), the column with the names | required |
+| `glob` | the code's names are the matches' last path part (files of git, or of the folder when no git); a pattern ending in `/` matches folders | one of `glob` and `command` |
+| `strip` | a suffix taken off each match's name (`".yml"`) | none |
+| `executable` | only the matches that are executable | `false` |
+| `command`, `cwd` | run once per run from `cwd` (from the root); its output is JSON: a list of names, or an object whose keys are the names; keys starting with `_` are left out | |
+| `key` | take this key of the printed object first (dotted for deeper: `vars.hosts`) | none |
+| `pairs`, `value_column` | the object's values too: each held against the row's `value_column` cell (backticks out); a value that is not a string is compared as its JSON | `false` |
+| `ignore` | names of the code left out | `[]` |
+| `rule` | `both`: every name a row and every row a name; `rows`: every name a row (a table that also lists other things) | `both` |
+| `match` | a regular expression each part of a name cell goes through: the name is its group 1, else the whole match; a part that does not match is no name | none: the part itself |
+| `sort` | a generated table's order: `source` (the glob's by bytes, the command's as printed), `name`, `value` (numbers within compared as numbers) | `source` |
+| `name_format`, `value_format` | how a generated table writes the name and value cells; one `{}` | `` `{}` `` |
+
+**The table** is the first in the section (its subsections included) whose header row has `column` (backticks
+out), so a small table above it does not count; when the section holds `<!-- docsx:table <name> -->` and
+`<!-- /docsx:table <name> -->`, the table between them, which is then **generated**. A doc, heading, table or column
+that is not there is exit 2: the entry is wrong, not the docs.
+
+**A row's names:** the `column` cell with backticks taken out and `\|` read as `|`, split at `, `, each part
+through `match`. `` `web`, `db` `` is two names; `` `tools/deploy up \| down`, `other words` `` with
+`match = '^tools/(\S+)'` is one, `deploy`; `(reserved)` with a `match` for names is none, so a row that is not a
+name of the code stays. **A placeholder:** a name with `<...>` in it (`vault_sql_<database>_password`) stands for
+every name of the code it fits (each `<...>` one or more characters), so a family of files is one row; under
+`rule = "both"` it must fit at least one. Not in a generated table, whose rows are the code's names.
+
+**A generated table** keeps its header and separator lines and has one row per name of the code: the `column` cell
+by `name_format`, the `value_column` cell by `value_format` (with `pairs`), every other cell kept from the row
+that held that name (so the hand-written "What" survives the regeneration). A name gone takes its row with it; a
+new name gets empty cells, and `facts` fails with `"<heading>": <name>: no account yet (its <columns> are empty)`
+until a person writes them. Only the code's rows stand between the markers; other rows go in a table of their own.
+
+The failures (`facts <doc>: ...`), one a line, with no line numbers:
+
+```
+facts docs/reference.md: "Roles": cache: no row, though the code has it
+facts docs/reference.md: "Roles": db: a row, though the code has none
+facts docs/reference.md: "Hosts and addresses": web1: Address is 10.0.0.1, the code says 10.0.0.7
+facts docs/reference.md: "Hosts and addresses": the table differs from the code (docsx gen writes it)
+facts docs/reference.md: "Hosts and addresses": web3: no account yet (its What is empty)
+```

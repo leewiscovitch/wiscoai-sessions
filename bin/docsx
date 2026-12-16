@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """docsx: a repo's docs read by their parts and checked: a doc's headings with their line ranges, one section,
-the headers as a table; the checks (headers, links, section references, the generated block) against a list of
-known failures that may only shrink; the generated "Where things are" block; a header proposed for a doc that has
-none (the migration).
+the headers as a table; the checks (headers, links, section references, the generated block, tables held against
+the code) against a list of known failures that may only shrink; the generated "Where things are" block and the
+generated tables; a header proposed for a doc that has none (the migration).
 
   docsx map <doc>                       one line per heading, indented by level: `<from>-<to>  <text>`
   docsx section <doc> "<Heading>"       that section's lines (its heading to the line before the next heading of
@@ -11,13 +11,14 @@ none (the migration).
   docsx head [<doc>...]                 the headers as a table: path | status | checked | summary; no argument:
                                         every doc of the repo that has a header
   docsx check [--full] [--list] [--only <check>[,<check>]] [--write-known]
-                                        the checks (`header`, `links`, `refs`, `gen`); one line per failure,
+                                        the checks (`header`, `links`, `refs`, `gen`, `facts`); one line per failure,
                                         `<check> <path>: <what>`, only those not in `.docsx-known`; the last line
                                         `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)`.
                                         --full: every failure, the known ones too (exit 1 when any); --list: the
                                         checks that would run; --write-known: today's failures into the list
-  docsx gen [--check]                   write the generated block of `[gen] file` between its markers; --check:
-                                        exit 1 with a diff when it differs
+  docsx gen [--check]                   write the generated block of `[gen] file` between its markers, and each
+                                        table between `docsx:table <name>` markers; --check: exit 1 with a diff
+                                        when one differs
   docsx propose [--write] [--index <file> "<Heading>"] <doc>...
                                         a header for each doc that has none, as a diff (`--- a/<path>`); --write:
                                         written into the doc, one line `<path>: header written` each; --index:
@@ -27,11 +28,13 @@ none (the migration).
 A <doc> is a path from the current folder; the repo's root is the nearest folder up with `.docsx.toml` or `.git`,
 and paths are printed from there.
 
-Exit codes: 0 done; 1 a check failed, the generated block differs (`gen --check`), a file that cannot be read as
-a doc, or a malformed header (`head`); 2 usage, a `.docsx.toml` that cannot be read or asks for a newer docsx, the
-`[names] hosts` command failing, no `[gen] file` or no markers in it; 3 a file or a section that is not there (an
-ambiguous heading too: each is listed with its lines and its parent). `propose`: 1 when a doc cannot be read (the
-others are still done); 3 a doc, the index file or its heading not there (nothing is done).
+Exit codes: 0 done; 1 a check failed, the generated block or a generated table differs (`gen --check`), a file
+that cannot be read as a doc, or a malformed header (`head`); 2 usage, a `.docsx.toml` that cannot be read or asks
+for a newer docsx, the `[names] hosts` command failing, no `[gen] file` or no markers in it (for `gen`: when there
+is no generated table either), a `[[facts]]` entry that cannot be done (a bad key, its command failing, its doc,
+heading, table or column not there); 3 a file or a section that is not there (an ambiguous heading too: each is
+listed with its lines and its parent). `propose`: 1 when a doc cannot be read (the others are still done); 3 a
+doc, the index file or its heading not there (nothing is done).
 
 What it carries and why:
 - The header is YAML frontmatter, but read by a parser of its own for the subset the header uses (plain and
@@ -50,7 +53,7 @@ What it carries and why:
   line naming it and what is wrong, never a traceback; the other files go on.
 - `.docsx.toml` (the repo's facts for docsx): `needs` (the least docsx version), `docs` (globs that are docs,
   default every `*.md`), `records` (folders or globs whose files are records: no header), `skip` (never read),
-  `no_header` (docs checked without one), `big`, `summary_max`, and the tables `gen`, `names`, `facts`,
+  `no_header` (docs checked without one), `big`, `summary_max`, the tables `gen`, `names`, `facts`, and
   `commands`, `site` that later versions read. An unknown key is refused (a typo would otherwise do nothing).
   Without the file: the defaults. A repo that needs a newer docsx is refused rather than half-checked.
 - The checks. `header`: a doc (not a record by folder, not `no_header`) with no header or a malformed one; no
@@ -84,6 +87,22 @@ What it carries and why:
   summary, `(record since <date>) ` before a record's; and each `[gen] extra` line (`{ path, line }`, the line as
   written) sorted in by its `path`. Sorted by the bytes of the path, so two branches that each add a page change
   different lines and git's merge is what `gen` writes. The summary comes through unchanged.
+- `facts`: each `[[facts]]` entry holds one table of a doc against the code. The table: between
+  `<!-- docsx:table <name> -->` and `<!-- /docsx:table <name> -->` in the section `heading` (generated), else the
+  first table in that section whose header has `column`. The names of a row: its `column` cell, backticks out,
+  `\\|` as `|`, split at `, `, each part through `match` when set (group 1, else the whole match; a part that does
+  not match is no name, so a row like `(reserved)` is none). The code's names: `glob` (the matches' last path
+  part; a pattern ending in `/` the folders; `strip` off the end; `executable` only those) or `command` (a list:
+  run as it is; a string: by the shell; from `cwd`; its JSON, `key` (dotted) taken first, a list of names or an
+  object's keys, `_` keys out; `pairs`: the object's values too, held against `value_column`, backticks out);
+  `ignore` names left out. `rule = "both"`: every name a row and every row a name; `"rows"`: every name a row.
+  A row's name with a placeholder (`key_<host>`) stands for every name of the code it fits (`<...>` one or more
+  characters) and passes `both` when it fits one; why: a family of 80 files is one row, not 80.
+  A generated table: one row per name (`sort`: the source's order, `name` or `value`, numbers by value), the
+  name and value cells written by `name_format`/`value_format` (default `` `{}` ``), every other cell kept from
+  the row that held the name, so a hand-written column survives; a new name gets empty cells and the failure "no
+  account yet" until a person writes them. The command runs once per run. Why a fixed table and not a template:
+  the table stays plain markdown that a person edits, and only the columns the code owns are written.
 - `check --full` (the nightly's) also fails a `checked` still marked `# proposed`: the nightly counts the pages
   nobody has held against their systems yet, and a merge never waits for them. A known line of that kind is left
   alone without `--full`.
@@ -118,7 +137,7 @@ import subprocess
 import sys
 import tomllib
 
-VERSION = 3
+VERSION = 4
 
 FIELDS = ("summary", "status", "checked", "covers", "hosts", "since", "why")
 LIST_FIELDS = ("covers", "hosts")
@@ -1010,12 +1029,340 @@ def check_gen(config, docs_):
     return []
 
 
+# ---- facts from code: a table of a doc held against the names the code has ----------------------------------
+
+FACT_KEYS = {"name": str, "doc": str, "heading": str, "column": str, "glob": str, "strip": str, "executable": bool,
+             "command": (str, list), "cwd": str, "key": str, "pairs": bool, "value_column": str, "rule": str,
+             "match": str, "ignore": list, "sort": str, "name_format": str, "value_format": str}
+FACT_NEEDED = ("name", "doc", "heading", "column")
+RULES = ("both", "rows")
+SORTS = ("source", "name", "value")
+TABLE_ROW = re.compile(r" {0,3}\|.*")
+TABLE_SEP = re.compile(r" {0,3}\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*")
+
+
+def fact_entries(config):
+    """The `[[facts]]` entries, each checked (ConfigError on a bad one) and with its defaults filled in."""
+    out = []
+    seen = set()
+    for i, e in enumerate(config.facts):
+        where = f".docsx.toml: [[facts]] {e.get('name', i + 1) if isinstance(e, dict) else i + 1}"
+        if not isinstance(e, dict):
+            raise ConfigError(f"{where}: a table")
+        unknown = sorted(set(e) - set(FACT_KEYS))
+        if unknown:
+            raise ConfigError(f"{where}: unknown key {', '.join(unknown)} (known: {', '.join(FACT_KEYS)})")
+        for k, v in e.items():
+            if not isinstance(v, FACT_KEYS[k]) or (FACT_KEYS[k] is str and isinstance(v, bool)):
+                raise ConfigError(f"{where}: {k}: the wrong kind of value")
+        for k in FACT_NEEDED:
+            if k not in e:
+                raise ConfigError(f"{where}: no {k}")
+        if ("glob" in e) == ("command" in e):
+            raise ConfigError(f"{where}: one of glob and command")
+        if isinstance(e.get("command"), list) and not all(isinstance(x, str) for x in e["command"]):
+            raise ConfigError(f"{where}: command: a string or a list of strings")
+        if e.get("pairs") and "value_column" not in e:
+            raise ConfigError(f"{where}: pairs needs a value_column")
+        if e.get("pairs") and "glob" in e:
+            raise ConfigError(f"{where}: pairs come from a command, not a glob")
+        if e.get("rule", "both") not in RULES:
+            raise ConfigError(f"{where}: rule: one of {', '.join(RULES)}")
+        if e.get("sort", "source") not in SORTS:
+            raise ConfigError(f"{where}: sort: one of {', '.join(SORTS)}")
+        for k in ("name_format", "value_format"):
+            if k in e and e[k].count("{}") != 1:
+                raise ConfigError(f"{where}: {k}: one {{}} where the value goes")
+        if "match" in e:
+            try:
+                re.compile(e["match"])
+            except re.error as err:
+                raise ConfigError(f"{where}: match: {err}") from None
+        if e["name"] in seen:
+            raise ConfigError(f"{where}: a second entry of that name")
+        seen.add(e["name"])
+        f = {"rule": "both", "sort": "source", "name_format": "`{}`", "value_format": "`{}`", "ignore": [],
+             "strip": "", "executable": False, "pairs": False, **e}
+        out.append(f)
+    return out
+
+
+_CODE = {}
+
+
+def code_names(config, fact):
+    """What the code has: {name: value} (value None unless pairs), in the source's order. A glob: the matches'
+    last path part (a pattern ending in `/`: the folders), `strip` taken off its end, only executables when
+    `executable`. A command: its JSON (`key`: that key of an object, dotted for deeper), a list of names or an
+    object whose keys are the names (keys starting with `_` left out); `pairs`: the object's values too."""
+    ck = (str(config.root), fact["name"])
+    if ck in _CODE:
+        return _CODE[ck]
+    found = {}
+    if "glob" in fact:
+        pat = fact["glob"]
+        files = _files(config.root)
+        if pat.endswith("/"):
+            dirs = {str(pathlib.PurePosixPath(f).parent) for f in files}
+            for d in list(dirs):
+                dirs.update(str(p) for p in pathlib.PurePosixPath(d).parents)
+            got = [d for d in dirs if _glob_re(pat[:-1]).fullmatch(d)]
+        else:
+            got = [f for f in files if _glob_re(pat).fullmatch(f)]
+            if fact["executable"]:
+                got = [f for f in got if os.access(config.root / f, os.X_OK)]
+        for p in sorted(got, key=_bytes):
+            n = p.rsplit("/", 1)[-1]
+            if fact["strip"] and n.endswith(fact["strip"]):
+                n = n[:-len(fact["strip"])]
+            found[n] = None
+    else:
+        cmd = fact["command"]
+        what = f".docsx.toml: [[facts]] {fact['name']}: command"
+        try:
+            p = subprocess.run(cmd, shell=isinstance(cmd, str), cwd=config.root / fact.get("cwd", "."),
+                               capture_output=True, text=True)
+        except OSError as e:
+            raise ConfigError(f"{what}: {e}") from None
+        if p.returncode != 0:
+            raise ConfigError(f"{what} failed with exit {p.returncode}: {p.stderr.strip()[-200:]}")
+        try:
+            data = json.loads(p.stdout)
+        except json.JSONDecodeError as e:
+            raise ConfigError(f"{what} printed no JSON: {e}") from None
+        for k in fact.get("key", "").split(".") if fact.get("key") else []:
+            if not isinstance(data, dict) or k not in data:
+                raise ConfigError(f"{what}: its JSON has no key {fact['key']}")
+            data = data[k]
+        if isinstance(data, list):
+            if fact["pairs"]:
+                raise ConfigError(f"{what}: pairs need a JSON object, it printed a list")
+            items = [(str(x), None) for x in data]
+        elif isinstance(data, dict):
+            items = [(str(k), (v if isinstance(v, str) else json.dumps(v)) if fact["pairs"] else None)
+                     for k, v in data.items()]
+        else:
+            raise ConfigError(f"{what}: its JSON is neither a list nor an object")
+        for n, v in items:
+            if not n.startswith("_"):
+                found[n] = v
+    for n in fact["ignore"]:
+        found.pop(n, None)
+    _CODE[ck] = found
+    return found
+
+
+def split_row(line):
+    """A table row's cells, split at each `|` not escaped by a backslash; the outer pipes dropped."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
+
+
+def cell_names(fact, cell):
+    """The names a cell holds: backticks taken out, `\\|` read as `|`, split at `, `; with `match`, each part's
+    first match (its group 1 when it has one), parts that do not match left out."""
+    text = cell.replace("\\|", "|").replace("`", "")
+    out = []
+    for part in text.split(", "):
+        part = part.strip()
+        if not part:
+            continue
+        if "match" in fact:
+            m = re.search(fact["match"], part)
+            if not m:
+                continue
+            part = m.group(1) if m.re.groups else m.group(0)
+        out.append(part)
+    return out
+
+
+@dataclasses.dataclass
+class Table:
+    doc: Doc
+    start: int  # index (from 0) of the header line
+    end: int  # index after the last row
+    columns: list
+    rows: list  # [(line index, cells)]
+    generated: bool
+
+
+def _col(cells):
+    return [c.replace("`", "").strip() for c in cells]
+
+
+def find_table(config, fact):
+    """The table a fact names, its columns checked (ConfigError when the name or the value column is missing)."""
+    table = _find_table(config, fact)
+    for col in (fact["column"], fact["value_column"] if fact["pairs"] else None):
+        if col is not None and col not in table.columns:
+            raise ConfigError(f'.docsx.toml: [[facts]] {fact["name"]}: {fact["doc"]} "{fact["heading"]}": the '
+                              f'table has no column {col}')
+    return table
+
+
+def _find_table(config, fact):
+    """The table a fact names: between its `<!-- docsx:table <name> -->` markers when the section has them (then
+    `generated`), else the first table in the section whose header has the column. ConfigError (exit 2) when the
+    doc, the heading or the table is not there."""
+    where = f".docsx.toml: [[facts]] {fact['name']}"
+    try:
+        d = load_doc(config.root, fact["doc"])
+    except (MissingError, DocError) as e:
+        raise ConfigError(f"{where}: {e}") from None
+    want = _norm(fact["heading"])
+    hs = [h for h in d.headings if _norm(h.text) == want] or [h for h in d.headings if _quotes(want, h.text)]
+    if not hs:
+        raise ConfigError(f'{where}: {fact["doc"]}: no heading "{fact["heading"]}"')
+    if len(hs) > 1:
+        raise ConfigError(f'{where}: {fact["doc"]}: {len(hs)} headings "{fact["heading"]}" (lines '
+                          f'{", ".join(str(h.line_from) for h in hs)})')
+    h = hs[0]
+    lo, hi = h.line_from, h.line_to  # the section's lines as indexes lo..hi-1
+    lines = d.lines
+    start_m, end_m = f"<!-- docsx:table {fact['name']} -->", f"<!-- /docsx:table {fact['name']} -->"
+    marks = [i for i in range(lo, hi) if lines[i].strip() in (start_m, end_m)]
+    if marks:
+        try:
+            a = next(i for i in range(lo, hi) if lines[i].strip() == start_m)
+            b = next(i for i in range(a + 1, hi) if lines[i].strip() == end_m)
+        except StopIteration:
+            raise ConfigError(f"{where}: {fact['doc']}: no markers {start_m} and {end_m} in "
+                              f'"{fact["heading"]}"') from None
+        if b - a < 3 or not TABLE_ROW.fullmatch(lines[a + 1]) or not TABLE_SEP.fullmatch(lines[a + 2]):
+            raise ConfigError(f"{where}: {fact['doc']}: no table header between {start_m} and {end_m}")
+        cols = _col(split_row(lines[a + 1]))
+        rows = [(i, split_row(lines[i])) for i in range(a + 3, b) if lines[i].strip()]
+        return Table(d, a + 1, b, cols, rows, True)
+    i = lo
+    while i < hi - 1:
+        if d.in_fence(i + 1) or not TABLE_ROW.fullmatch(lines[i]) or not TABLE_SEP.fullmatch(lines[i + 1]):
+            i += 1
+            continue
+        j = i + 2
+        while j < hi and TABLE_ROW.fullmatch(lines[j]):
+            j += 1
+        cols = _col(split_row(lines[i]))
+        if fact["column"] in cols:
+            return Table(d, i, j, cols, [(k, split_row(lines[k])) for k in range(i + 2, j)], False)
+        i = j
+    raise ConfigError(f'{where}: {fact["doc"]} "{fact["heading"]}": no table with a column {fact["column"]}')
+
+
+PLACEHOLDER = re.compile(r"<[^<>\s]+>")
+
+
+def placeholder_re(name):
+    """A row's name with placeholders (`vault_sql_<database>_password`) as a pattern: each `<...>` stands for one
+    or more characters, the rest as written."""
+    parts = PLACEHOLDER.split(name)
+    return re.compile(".+?".join(re.escape(x) for x in parts))
+
+
+def _natural(s):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
+
+
+def table_lines(fact, table, code):
+    """The generated table's lines (header and separator as they are): one row per name of the code, its name
+    (and value) columns from the code, every other cell kept from the row that held the name (empty for a new
+    name)."""
+    ni = table.columns.index(fact["column"])
+    vi = table.columns.index(fact["value_column"]) if fact["pairs"] else None
+    old = {}
+    for _, cells in table.rows:
+        for n in cell_names(fact, cells[ni] if ni < len(cells) else ""):
+            old.setdefault(n, cells)
+    names_ = list(code)
+    if fact["sort"] == "name":
+        names_.sort(key=_natural)
+    elif fact["sort"] == "value":
+        names_.sort(key=lambda n: (_natural(code[n] or ""), _natural(n)))
+    lines = table.doc.lines
+    out = [lines[table.start], lines[table.start + 1]]
+    for n in names_:
+        prev = old.get(n, [])
+        cells = []
+        for c in range(len(table.columns)):
+            if c == ni:
+                cells.append(fact["name_format"].replace("{}", n.replace("|", "\\|")))
+            elif c == vi:
+                cells.append(fact["value_format"].replace("{}", (code[n] or "").replace("|", "\\|")))
+            else:
+                cells.append(prev[c] if c < len(prev) else "")
+        out.append("| " + " | ".join(cells) + " |")
+    return out
+
+
+def check_facts(config, docs_):
+    out = []
+    for fact in fact_entries(config):
+        table = find_table(config, fact)
+        code = code_names(config, fact)
+        path = fact["doc"]
+        t = f'"{fact["heading"]}"'
+        fail = lambda what: out.append(Failure("facts", path, f"{t}: {what}"))  # noqa: E731
+        if table.generated and table.doc.lines[table.start:table.end] != table_lines(fact, table, code):
+            fail("the table differs from the code (docsx gen writes it)")
+        ni = table.columns.index(fact["column"])
+        vi = table.columns.index(fact["value_column"]) if fact["pairs"] else None
+        rows = {}
+        for _, cells in table.rows:
+            for n in cell_names(fact, cells[ni] if ni < len(cells) else ""):
+                rows.setdefault(n, cells)
+        patterns = {} if table.generated else {n: placeholder_re(n) for n in rows if PLACEHOLDER.search(n)}
+        used = set()
+        for n, v in code.items():
+            if n not in rows:
+                hit = [r for r, rx in patterns.items() if rx.fullmatch(n)]
+                used.update(hit)
+                if not hit:
+                    fail(f"{n}: no row, though the code has it")
+                continue
+            cells = rows[n]
+            if vi is not None:
+                have = (cells[vi] if vi < len(cells) else "").replace("`", "").replace("\\|", "|").strip()
+                if have != (v or ""):
+                    fail(f"{n}: {fact['value_column']} is {have}, the code says {v}")
+            if table.generated:
+                hand = [c for c in range(len(table.columns)) if c not in (ni, vi)]
+                if hand and all(not (cells[c] if c < len(cells) else "") for c in hand):
+                    fail(f"{n}: no account yet (its {', '.join(table.columns[c] for c in hand)} "
+                         f"{'is' if len(hand) == 1 else 'are'} empty)")
+        if fact["rule"] == "both":
+            for n in rows:
+                if n not in code and n not in used:
+                    fail(f"{n}: a row, though the code has none")
+    return out
+
+
+def gen_tables(config):
+    """[(a doc's path, its lines now, its lines with its generated tables written)] for each doc that has one."""
+    docs_ = {}
+    for fact in fact_entries(config):
+        table = find_table(config, fact)
+        if table.generated:
+            lines = table_lines(fact, table, code_names(config, fact))
+            docs_.setdefault(fact["doc"], (table.doc.lines, []))[1].append((table.start, table.end, lines))
+    out = []
+    for path, (cur, parts) in docs_.items():
+        new = list(cur)
+        for a, b, lines in sorted(parts, reverse=True):
+            new[a:b] = lines
+        out.append((path, cur, new))
+    return out
+
+
 # Each check takes (config, docs) and returns its failures; later versions add facts, commands, xrefs, web.
 CHECKS = {
     "header": check_header,
     "links": check_links,
     "refs": check_refs,
     "gen": check_gen,
+    "facts": check_facts,
 }
 CHECK_INFO = {
     "header": "a doc with no header, a malformed one, a field missing for its status, a covers path or a hosts "
@@ -1023,6 +1370,8 @@ CHECK_INFO = {
     "links": "a relative link to a file or an anchor that is not there (a record: the file only)",
     "refs": 'a quoted section reference (`path.md` "Heading") whose heading is not in that file',
     "gen": "the generated block differs from what the headers give",
+    "facts": "a table held against the code ([[facts]]): a name with no row, a row with no name, a value that "
+             "differs, a generated table that differs or has a new name with no account yet",
 }
 NIGHTLY_ONLY = ()  # checks that run only with --full (the nightly's) join here: later, xrefs and web
 
@@ -1083,23 +1432,45 @@ def cmd_check(root, args):
     return 0
 
 
+def _write_lines(config, path, lines):
+    p = config.root / path
+    end = "\n" if p.read_text(encoding="utf-8").endswith("\n") else ""
+    p.write_text("\n".join(lines) + end, encoding="utf-8")
+
+
+def _diff(cur, new, path, source):
+    sys.stdout.writelines(difflib.unified_diff([ln + "\n" for ln in cur], [ln + "\n" for ln in new],
+                                               f"{path} (as it is)", f"{path} (from {source})"))
+
+
 def cmd_gen(root, args):
     config = load_config(root)
-    gfile, lines, start, end = _gen_parts(config)
-    errors = []
-    block = gen_lines(config, docs(config, errors=errors))
-    for e in errors:
-        _say(e)
-    if lines[start:end] == block:
-        return 0
-    if args.check:
-        sys.stdout.writelines(difflib.unified_diff([ln + "\n" for ln in lines[start:end]],
-                                                   [ln + "\n" for ln in block],
-                                                   f"{gfile} (as it is)", f"{gfile} (from the headers)"))
-        return 1
-    new = lines[:start] + block + lines[end:]
-    (config.root / gfile).write_text("\n".join(new), encoding="utf-8")
-    return 0
+    rc = 0
+    if config.gen.get("file"):
+        gfile, lines, start, end = _gen_parts(config)
+        errors = []
+        block = gen_lines(config, docs(config, errors=errors))
+        for e in errors:
+            _say(e)
+        if lines[start:end] != block:
+            if args.check:
+                _diff(lines[start:end], block, gfile, "the headers")
+                rc = 1
+            else:
+                (config.root / gfile).write_text("\n".join(lines[:start] + block + lines[end:]), encoding="utf-8")
+    tables = gen_tables(config)  # after the block is written: a table in the same file is read as it now is
+    if not config.gen.get("file") and not tables:
+        _gen_parts(config)  # neither a block nor a table: its ConfigError says there is no [gen] file
+    for path, cur, new in tables:
+        if cur != new:
+            if args.check:
+                _diff(cur, new, path, "the code")
+                rc = 1
+            else:
+                p = config.root / path
+                end = "\n" if p.read_text(encoding="utf-8").endswith("\n") else ""
+                p.write_text("\n".join(new) + end, encoding="utf-8")
+    return rc
 
 
 # ---- propose: a header for a doc that has none (the migration) ------------------------------------------------

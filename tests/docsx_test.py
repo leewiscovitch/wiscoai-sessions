@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Offline tests of bin/docsx: reading a doc (the header's subset, headings, fences), the config, and the commands
-`map`, `section`, `head`, `--version`; the checks (`check`: `header`, `links`, `refs`, `gen`; the known list),
-`gen`, and `propose` (a fixture git repo of three commits, one a mass edit, made in a temporary folder). The
-fixture repos are tests/fixtures/docsx/repo/ (six small docs, one of each kind, for reading) and
-tests/fixtures/docsx/check/ (every check passes, one failure known; each failing case is a copy of it in a temporary
-folder with one change); files that are not clean text (CRLF, a BOM, bytes that are not UTF-8, an empty file, a symlink) are made in
+`map`, `section`, `head`, `--version`; the checks (`check`: `header`, `links`, `refs`, `gen`, `facts`; the known
+list), `gen` (the block and the generated tables), and `propose` (a fixture git repo of three commits, one a mass
+edit, made in a temporary folder). The fixture repos are tests/fixtures/docsx/repo/ (six small docs, one of each
+kind, for reading) and tests/fixtures/docsx/check/ (every check passes, one failure known; each failing case is a
+copy of it in a temporary folder with one change; `facts` adds a reference page and four [[facts]] entries to its
+copy); files that are not clean text (CRLF, a BOM, bytes that are not UTF-8, an empty file, a symlink) are made in
 a temporary folder, so the fixture stays plain text.
     python3 tests/docsx_test.py        (from the repo root; tests/docsx_test.sh runs it for ./test)"""
 import datetime
@@ -223,7 +224,7 @@ class ConfigTest(unittest.TestCase):
 
 class CommandTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(run("--version"), (0, "3\n", ""))
+        self.assertEqual(run("--version"), (0, "4\n", ""))
 
     def test_usage(self):
         rc, out, err = run()
@@ -419,7 +420,7 @@ class CheckFixtureTest(CheckRepo):
     def test_list(self):
         rc, out, err = self.check("--list")
         self.assertEqual(rc, 0)
-        self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["header", "links", "refs", "gen"])
+        self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["header", "links", "refs", "gen", "facts"])
         rc, out, err = self.check("--list", "--only", "refs,links")
         self.assertEqual([ln.split()[0] for ln in out.splitlines()], ["links", "refs"])
 
@@ -433,15 +434,15 @@ class CheckFixtureTest(CheckRepo):
         self.assertEqual(out, "docsx check: ok (0 known)\n")
 
     def test_checks_table(self):
-        self.assertEqual(list(dx.CHECKS), ["header", "links", "refs", "gen"])
+        self.assertEqual(list(dx.CHECKS), ["header", "links", "refs", "gen", "facts"])
         f = dx.Failure("links", "docs/a.md", "x.md: no such file")
         self.assertEqual(f.line, "links docs/a.md: x.md: no such file")
 
     def test_old_needs(self):
-        self.edit(".docsx.toml", "needs = 2", "needs = 4")
+        self.edit(".docsx.toml", "needs = 2", f"needs = {dx.VERSION + 1}")
         rc, out, err = self.check()
         self.assertEqual(rc, 2)
-        self.assertIn("needs docsx 4", err)
+        self.assertIn(f"needs docsx {dx.VERSION + 1}", err)
 
 
 class HeaderCheckTest(CheckRepo):
@@ -748,6 +749,279 @@ class ProposedCheckTest(CheckRepo):
         self.write(".docsx-known", self.read(".docsx-known") + "header docs/new.md: " + dx.PROPOSED_WHAT + "\n")
         out = self.passes()
         self.assertEqual(out, LAST_OK + "\n")
+
+
+REF = """---
+summary: Reference
+status: current
+checked: 2026-01-01
+covers: []
+---
+
+# Reference
+
+## Roles (`roles/`)
+
+Some text, then a small table that is not the one.
+
+| Flag | Shows |
+|---|---|
+| `-v` | more |
+
+| Role | What |
+|---|---|
+| `web` | The web tier |
+| `db` | The database |
+
+## Tools
+
+| Script | What |
+|---|---|
+| `tools/deploy up \\| down`, `other words` | Deploys |
+
+## Playbooks
+
+| Playbook | What |
+|---|---|
+| `site`, `bench` | Everything; the bench |
+
+## Hosts and addresses
+
+| Address | Name | What |
+|---|---|---|
+| `10.0.0.1` | web1 | The first |
+| `10.0.0.2` | web2 (and `web2b`) | The second |
+| `10.0.0.9` | (reserved) | A VIP |
+"""
+
+FACTS = """
+[[facts]]
+name = "roles"
+doc = "docs/ref.md"
+heading = "Roles"
+column = "Role"
+glob = "roles/*/"
+
+[[facts]]
+name = "tools"
+doc = "docs/ref.md"
+heading = "Tools"
+column = "Script"
+glob = "tools/*"
+executable = true
+match = '^tools/(\\S+)'
+
+[[facts]]
+name = "playbooks"
+doc = "docs/ref.md"
+heading = "Playbooks"
+column = "Playbook"
+glob = "plays/*.yml"
+strip = ".yml"
+
+[[facts]]
+name = "hosts"
+doc = "docs/ref.md"
+heading = "Hosts and addresses"
+column = "Name"
+command = ["cat", "hosts.json"]
+pairs = true
+value_column = "Address"
+rule = "rows"
+match = '^[a-z][a-z0-9-]*'
+name_format = "{}"
+"""
+
+HOSTS = '{"web1": "10.0.0.1", "web2": "10.0.0.2"}\n'
+GEN_TABLE = """<!-- docsx:table hosts -->
+| Address | Name | What |
+|---|---|---|
+| `10.0.0.1` | web1 | The first |
+| `10.0.0.2` | web2 | The second |
+<!-- /docsx:table hosts -->
+"""
+
+
+class FactsTest(CheckRepo):
+    """The check fixture with docs/ref.md (four tables), roles/db/, plays/, an executable tool and hosts.json; its
+    `.docsx.toml` gains four [[facts]] entries."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("docs/ref.md", REF)
+        self.write("roles/db/main.yml", "---\n")
+        self.write("plays/site.yml", "---\n")
+        self.write("plays/bench.yml", "---\n")
+        self.write("hosts.json", HOSTS)
+        os.chmod(self.root / "tools/deploy", 0o755)
+        self.edit(".docsx.toml", "needs = 2\n", "needs = 4\n")
+        self.write(".docsx.toml", self.read(".docsx.toml") + FACTS)
+
+    def facts(self, *lines):
+        return self.fails(*lines, args=("--only", "facts"))
+
+    def test_passes(self):
+        self.assertEqual(self.passes("--only", "facts"), "docsx check: ok (0 known)\n")
+
+    def fails(self, *lines, args=()):
+        rc, out, err = self.check(*args)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(rc, 1, out + err)
+        self.assertEqual(out.splitlines(), [*lines, f"docsx check: failed: {len(lines)} new (0 known)"])
+
+    def test_a_row_with_no_file(self):
+        shutil.rmtree(self.root / "roles/db")
+        self.facts('facts docs/ref.md: "Roles": db: a row, though the code has none')
+
+    def test_a_file_with_no_row(self):
+        self.write("roles/cache/main.yml", "---\n")
+        self.facts('facts docs/ref.md: "Roles": cache: no row, though the code has it')
+
+    def test_a_cell_with_two_names(self):
+        os.remove(self.root / "plays/bench.yml")
+        self.facts('facts docs/ref.md: "Playbooks": bench: a row, though the code has none')
+        self.edit("docs/ref.md", "| `web` | The web tier |\n| `db` | The database |\n",
+                  "| `web`, `db` | The tiers |\n")
+        self.write("plays/bench.yml", "---\n")
+        self.passes("--only", "facts")
+
+    def test_a_placeholder_row(self):
+        self.edit("docs/ref.md", "| `db` | The database |", "| `db_<n>` | The databases |")
+        self.facts('facts docs/ref.md: "Roles": db: no row, though the code has it',
+                   'facts docs/ref.md: "Roles": db_<n>: a row, though the code has none')
+        shutil.rmtree(self.root / "roles/db")
+        self.facts('facts docs/ref.md: "Roles": db_<n>: a row, though the code has none')
+        self.write("roles/db_main/main.yml", "---\n")
+        self.write("roles/db_copy/main.yml", "---\n")
+        self.passes("--only", "facts")
+
+    def test_only_executables(self):
+        self.write("tools/notes", "text\n")
+        self.passes("--only", "facts")
+        os.chmod(self.root / "tools/notes", 0o755)
+        self.facts('facts docs/ref.md: "Tools": notes: no row, though the code has it')
+
+    def test_pairs_value_held_against_the_column(self):
+        self.write("hosts.json", '{"web1": "10.0.0.7", "web2": "10.0.0.2"}\n')
+        self.facts('facts docs/ref.md: "Hosts and addresses": web1: Address is 10.0.0.1, the code says 10.0.0.7')
+
+    def test_rows_rule(self):
+        self.write("hosts.json", '{"web1": "10.0.0.1", "web2": "10.0.0.2", "web3": "10.0.0.3"}\n')
+        self.facts('facts docs/ref.md: "Hosts and addresses": web3: no row, though the code has it')
+
+    def test_ignore_and_key(self):
+        self.write("hosts.json", '{"vars": {"web1": "10.0.0.1", "web2": "10.0.0.2", "lo": "127.0.0.1"}}\n')
+        self.edit(".docsx.toml", 'rule = "rows"\n', 'rule = "rows"\nkey = "vars"\nignore = ["lo"]\n')
+        self.passes("--only", "facts")
+
+    def test_a_list_command(self):
+        self.write("roles.json", '["web", "db", "_meta"]\n')
+        self.edit(".docsx.toml", 'glob = "roles/*/"\n', 'command = "cat roles.json"\nrule = "rows"\n')
+        self.passes("--only", "facts")
+
+    def assert_exit_2(self, word):
+        rc, out, err = self.check("--only", "facts")
+        self.assertEqual(rc, 2, out + err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn(word, err)
+
+    def test_a_table_not_found(self):
+        self.edit(".docsx.toml", 'heading = "Tools"', 'heading = "Gone"')
+        self.assert_exit_2('"Gone"')
+
+    def test_a_column_not_found(self):
+        self.edit(".docsx.toml", 'column = "Script"', 'column = "Tool"')
+        self.assert_exit_2("Tool")
+
+    def test_a_value_column_not_found(self):
+        self.edit(".docsx.toml", 'value_column = "Address"', 'value_column = "IP"')
+        self.assert_exit_2("IP")
+
+    def test_a_bad_entry(self):
+        self.edit(".docsx.toml", 'strip = ".yml"', 'strip = ".yml"\nstirp = 1')
+        self.assert_exit_2("stirp")
+
+    def test_glob_and_command(self):
+        self.edit(".docsx.toml", 'strip = ".yml"', 'strip = ".yml"\ncommand = ["true"]')
+        self.assert_exit_2("one of glob and command")
+
+    def test_a_failing_command(self):
+        os.remove(self.root / "hosts.json")
+        self.assert_exit_2("hosts")
+
+    def test_with_the_others(self):
+        self.write("roles/cache/main.yml", "---\n")
+        rc, out, err = self.check("--only", NOT_GEN + ",facts")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.splitlines()[0], 'facts docs/ref.md: "Roles": cache: no row, though the code has it')
+
+
+class FactsGenTest(FactsTest):
+    """The hosts table between `docsx:table hosts` markers: gen writes its Name and Address columns."""
+
+    def setUp(self):
+        super().setUp()
+        text = self.read("docs/ref.md")
+        start = text.index("| Address |")
+        self.write("docs/ref.md", text[:start] + GEN_TABLE)
+        self.assertEqual(run("gen", cwd=self.root)[0], 0)  # AGENTS.md gains docs/ref.md's line; the table holds
+
+    DIFFERS = 'facts docs/ref.md: "Hosts and addresses": the table differs from the code (docsx gen writes it)'
+
+    def test_pairs_value_held_against_the_column(self):
+        self.write("hosts.json", '{"web1": "10.0.0.7", "web2": "10.0.0.2"}\n')
+        self.facts(self.DIFFERS,
+                   'facts docs/ref.md: "Hosts and addresses": web1: Address is 10.0.0.1, the code says 10.0.0.7')
+
+    def test_rows_rule(self):
+        self.write("hosts.json", '{"web1": "10.0.0.1", "web2": "10.0.0.2", "web3": "10.0.0.3"}\n')
+        self.facts(self.DIFFERS, 'facts docs/ref.md: "Hosts and addresses": web3: no row, though the code has it')
+
+    def test_generated_passes(self):
+        self.passes("--only", "facts")
+        self.assertEqual(run("gen", "--check", cwd=self.root)[0], 0)
+
+    def test_regenerated_keeps_the_hand_cells(self):
+        self.write("hosts.json", '{"web1": "10.0.0.1", "web2": "10.0.0.5", "web3": "10.0.0.3"}\n')
+        self.facts(self.DIFFERS,
+                   'facts docs/ref.md: "Hosts and addresses": web2: Address is 10.0.0.2, the code says 10.0.0.5',
+                   'facts docs/ref.md: "Hosts and addresses": web3: no row, though the code has it')
+        rc, out, err = run("gen", "--check", cwd=self.root)
+        self.assertEqual(rc, 1)
+        self.assertIn("-| `10.0.0.2` | web2 | The second |", out)
+        self.assertIn("+| `10.0.0.5` | web2 | The second |", out)
+        self.assertEqual(run("gen", cwd=self.root)[0], 0)
+        self.assertIn("| `10.0.0.1` | web1 | The first |\n| `10.0.0.5` | web2 | The second |\n"
+                      "| `10.0.0.3` | web3 |  |\n<!-- /docsx:table hosts -->", self.read("docs/ref.md"))
+        self.facts('facts docs/ref.md: "Hosts and addresses": web3: no account yet (its What is empty)')
+        self.edit("docs/ref.md", "| web3 |  |", "| web3 | The third |")
+        self.passes("--only", "facts")
+        before = self.read("docs/ref.md")
+        self.assertEqual(run("gen", cwd=self.root)[0], 0)
+        self.assertEqual(self.read("docs/ref.md"), before)
+
+    def test_a_name_gone(self):
+        self.write("hosts.json", '{"web2": "10.0.0.2"}\n')
+        self.assertEqual(run("gen", cwd=self.root)[0], 0)
+        self.assertNotIn("web1", self.read("docs/ref.md"))
+        self.passes("--only", "facts")
+
+    def test_sorted_by_value(self):
+        self.write("hosts.json", '{"web2": "10.0.0.10", "web1": "10.0.0.9"}\n')
+        self.edit(".docsx.toml", 'rule = "rows"\n', 'rule = "rows"\nsort = "value"\n')
+        self.assertEqual(run("gen", cwd=self.root)[0], 0)
+        text = self.read("docs/ref.md")
+        self.assertLess(text.index("10.0.0.9"), text.index("10.0.0.10"))
+
+    def test_gen_without_a_where_file(self):
+        self.edit(".docsx.toml", 'file = "AGENTS.md"\n', "")
+        self.write("hosts.json", '{"web1": "10.0.0.1"}\n')
+        self.assertEqual(run("gen", cwd=self.root)[0], 0)
+        self.assertNotIn("web2", self.read("docs/ref.md"))
+
+    def test_no_header_between_the_markers(self):
+        self.edit("docs/ref.md", "| Address | Name | What |\n|---|---|---|\n", "")
+        self.assert_exit_2("hosts")
 
 
 def git(root, *args, date=None):
