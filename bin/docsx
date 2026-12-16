@@ -103,7 +103,8 @@ What it carries and why:
   the row that held the name, so a hand-written column survives; a new name gets empty cells and the failure "no
   account yet" until a person writes them. The command runs once per run. Why a fixed table and not a template:
   the table stays plain markdown that a person edits, and only the columns the code owns are written.
-- `commands` (current pages only): a fence's info may carry `host=<place>` after its language; a value that is
+- `commands` (current pages only; only in a repo whose `.docsx.toml` has a `[commands]` table, even an empty one,
+  so a repo that adopts a newer docsx is not failed by a check it has not taken on): a fence's info may carry `host=<place>` after its language; a value that is
   not `none` must be a `[names] hosts` name or one of `[names] places`; a fence under a heading holding "by hand"
   (case ignored; that heading or one above it) must carry `host=` (one failure per section). A fence tagged with
   a place is read line by line (`\\` joins, `#` comments and a `$ ` prompt out, split at `&&`, `||`, `;`, `|`;
@@ -224,6 +225,7 @@ class Config:
     commands: dict = dataclasses.field(default_factory=dict)
     site: dict = dataclasses.field(default_factory=dict)
     full: bool = False  # set by `check --full`, never by the file
+    toml_keys: tuple = ()  # the keys `.docsx.toml` sets (a check a repo opts into looks here)
 
 
 # ---- the header ----------------------------------------------------------------------------------------------
@@ -539,6 +541,7 @@ def load_config(root):
         raise ConfigError(".docsx.toml: summary_max: a whole number")
     for key, value in data.items():
         setattr(cfg, key, value)
+    cfg.toml_keys = tuple(data)
     return cfg
 
 
@@ -1592,6 +1595,8 @@ def _heading_at(doc, line):
 
 def check_commands(config, docs_):
     out = []
+    if "commands" not in (config.toml_keys or ()):
+        return out  # a repo opts in with a [commands] table (empty: only host= and the by-hand rule)
     commands_config(config)
     places = set(config.names.get("places", []))
     hosts, hosts_known = None, False

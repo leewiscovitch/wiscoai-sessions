@@ -1271,8 +1271,14 @@ class CommandsTest(CheckRepo):
         self.assertEqual(rc, 2)
         self.assertIn("toolz", err)
 
-    def test_no_commands_table_checks_hosts_and_by_hand_only(self):
+    def test_no_commands_table_no_check(self):
         self.edit(".docsx.toml", COMMANDS, "")
+        self.edit("docs/run.md", "```sh host=web1", "```sh host=web9")
+        self.edit("docs/run.md", "```text host=none", "```text")
+        self.passes()
+
+    def test_an_empty_commands_table_checks_hosts_and_by_hand_only(self):
+        self.edit(".docsx.toml", COMMANDS, "\n[commands]\n")
         self.run_line("ansible-playbook gone.yml\ntools/gone")
         self.passes()
         self.edit("docs/run.md", "```text host=none", "```text")

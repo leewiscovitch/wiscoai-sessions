@@ -65,7 +65,7 @@ are not UTF-8, an empty file, a symlink) is one line naming it, never a tracebac
 | `refs` | a quoted section reference (below) whose heading is not in that file, or whose file is not there |
 | `gen` | the generated block differs from what the headers give |
 | `facts` | a table held against the code (below): a name of the code with no row; a row whose name the code has not (`rule = "both"`); a value that differs from the row's `value_column` (`pairs`); a generated table that differs from what `gen` writes, or a row of it whose hand-written cells are all empty ("no account yet") |
-| `commands` | on a current page only (below): a fence's `host=` that is no name of `[names] hosts` nor of `[names] places`; a fence with no `host=` under a heading with "by hand"; in a fence tagged with a place, a playbook, a `--limit` name, a `--tags` word or a tool that is not there |
+| `commands` | with a `[commands]` table, on a current page only (below): a fence's `host=` that is no name of `[names] hosts` nor of `[names] places`; a fence with no `host=` under a heading with "by hand"; in a fence tagged with a place, a playbook, a `--limit` name, a `--tags` word or a tool that is not there |
 
 In a record (a file of a `records` folder, or `status: record`) `refs` is not checked and `links` checks the file
 only. `--list` prints the checks that would run, one a line with what each fails on. `--only` runs the named
@@ -116,7 +116,7 @@ a typo would otherwise do nothing.
 | `[names] cwd` | the folder the command runs in, from the root | the root |
 | `[names] places` | the places a fence's `host=` may name beside the hosts and groups (`laptop`, `target`, `any`) | `[]` |
 | `[[facts]]` | one entry per table held against the code: the keys in "Facts from code" | `[]` |
-| `[commands]` | how a tagged fence's lines are checked: the keys in "By-hand commands" | none: only `host=` and the by-hand rule |
+| `[commands]` | the check `commands` taken on, and how a tagged fence's lines are checked: the keys in "By-hand commands" | none: `commands` not checked |
 | `[site]` | read by a later version (the site) | |
 
 ## `.docsx-known`
@@ -234,8 +234,9 @@ cd ansible && ansible-playbook site.yml --limit web --check --diff
 ````
 
 GitHub ignores the extra word. `host=none` marks a fence that is not run (output, a config file's text, a
-diagram): it is not read. The check `commands` reads current pages only (not a record, not a stale page, not a
-`no_header` doc):
+diagram): it is not read. The check `commands` runs only in a repo whose `.docsx.toml` has a `[commands]` table
+(an empty one: the place and the by-hand rule only), so a repo that takes a newer `docsx` is not failed by a check
+it has not taken on yet. It reads current pages only (not a record, not a stale page, not a `no_header` doc):
 
 - **The place.** A `host=` value other than `none` must be a name the `[names] hosts` command prints (a host or a
   group) or one of `[names] places`. No `[names] hosts` command: the value is not checked.
