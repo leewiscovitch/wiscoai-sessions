@@ -436,26 +436,26 @@ hand-made `.claude/settings.local.json` of the folder the subject starts in (not
 settings written while sessions run reach them at once), the box fenced to the trial's lane by `msg.conf`'s
 `lanes=` if the host's settings do not hold the box's hooks yet.
 
-- [ ] **Step 1: the set-up.** A lane `flow-trial` (`lanex open flow-trial --repo <this repo>`), the subject
+- [x] **Step 1: the set-up.** A lane `flow-trial` (`lanex open flow-trial --repo <this repo>`), the subject
   started there by the coordinator, told: "show a question box with four options, the fourth 'As the
   coordinator relays', and say what you see after it closes"
-- [ ] **Step 2: T1, an option picked.** While the box stands: `lanex msg send flow-trial --kind answer "on the
+- [x] **Step 2: T1, an option picked.** While the box stands: `lanex msg send flow-trial --kind answer "on the
   trial question: go"` (no `--owner-words`: these are not his words). The owner picks an option. Seen: does
   the subject quote the message as a `PostToolUse:AskUserQuestion` hook's additional context, before its next
   step? `lanex msg list flow-trial` says `shown`; the row's `shown_by` (`psql`) is `PostToolUse-ask` or
   `PostToolUse` (which of the two handlers won)
-- [ ] **Step 3: T2, text typed into the box** instead of an option, a new message sent first: the same looks
-- [ ] **Step 4: T3, the box dismissed,** then a message typed, a new message sent first: which event showed it
+- [x] **Step 3: T2, text typed into the box** instead of an option, a new message sent first: the same looks
+- [x] **Step 4: T3, the box dismissed,** then a message typed, a new message sent first: which event showed it
   (`shown_by`: `PostToolUseFailure`, `PostToolUse-ask` or `UserPromptSubmit`)? This settles what `hooks.md`
   twice calls not documented
-- [ ] **Step 5: T4, two sessions of one lane.** A second session started in the lane while the first is idle; a
+- [x] **Step 5: T4, two sessions of one lane.** A second session started in the lane while the first is idle; a
   message sent; the idle one wakes and is shown it; the working one is asked for a box and shown it at the box's
   end, its header ending `first shown ... to another session`
-- [ ] **Step 6: the record,** `docs/lanex/hooks.md`, a heading "Tried on <date> (a question box's end)": a row a
+- [x] **Step 6: the record,** `docs/lanex/hooks.md`, a heading "Tried on <date> (a question box's end)": a row a
   trial (what was done, what was seen, what it decides), the session program's version; the two "not
   documented" lines above it gain "tried: see below". A trial that did not go as this plan says: say so, and
   what must change, as a new task under "Status notes", not done here
-- [ ] **Step 7: tidy and hand on.** The hand-made settings file removed, `lanex close flow-trial`, the subjects
+- [x] **Step 7: tidy and hand on.** The hand-made settings file removed, `lanex close flow-trial`, the subjects
   archived by the coordinator. `./test`, commit, `lanex merge`, the log entry (`lanex log
   msgbus-flow-tried`). To the coordinator, by `lanex msg send coordinator`: the adopting project's task (the
   template's two lines into its hosts' settings, a (session) task of that project after the owner's yes: it
@@ -486,3 +486,21 @@ Expect: `grep -c "a question box's end" docs/lanex/hooks.md` is not 0.
   `coordinator.md` keeps 860, the six files raised by what the text needs, at most 80; 5 the box's new table
   made before the merge (Task 4 Step 3); 6 the archiving practice ends with Task 5's record. Tasks 1 to 3 go as
   jobs on the credit, one after another
+- **2026-12-16, Task 5 done** (a session, model fable; the owner's "ok, ready", then the boxes): the record is
+  `docs/lanex/hooks.md` "Tried on 2026-12-16 (a question box's end)". T1 to T4 went as the plan says
+  (`shown_by` `PostToolUse-ask` every time). T3 settles what `hooks.md` called not documented: a skipped box
+  fires `PostToolUse` (its result `The user did not answer the questions.`), not `PostToolUseFailure`; tried a
+  second time on the owner's word ("but maybe lets test again, I replied from a phone"), the first try having
+  no skip. **Not as the plan says, each a new task, not done here:**
+  - **A lane opened after `inbox/.lanes` was made has no hooks until the file is made again** (no waiter, no
+    showing at a turn's end: a message to the idle subject waited 104 s). A task: `lanex open` (or the hook, on
+    a folder it does not know) makes the file again. Model: opus · Needs: nothing
+  - **A lane's second session is shown every unacknowledged message of the last 24 hours at once** (twelve in
+    the trial, another session's instructions among them), marked only by `first shown ... to another session`.
+    A task for the owner's look first: whether a note already shown to another session is shown whole, as a
+    count with `lanex msg read --all` to see them, or only kinds `answer` and `question`. Model: fable · Needs:
+    nothing
+  - The plan said three boxes; the owner answered nine (one before the fence held the id, two answered before
+    their message was in or sent, one picked where text was asked, T3 typed into on the phone, T3 again). A trial's box says in its own
+    text what the owner is to do with it
+

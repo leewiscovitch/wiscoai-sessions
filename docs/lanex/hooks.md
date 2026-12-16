@@ -56,7 +56,8 @@ What the reading added to the spec's table, each decided here:
 - **The dialog's answer is not a message.** While the question dialog is open the turn is inside a tool call; the
   answer comes back as the tool's result, and `UserPromptSubmit` does not fire. So `PostToolUse` and
   `PostToolUseFailure` on `AskUserQuestion` call `prompt` too. Whether a dialog the owner dismisses fires
-  `PostToolUseFailure` is not documented; if it fires neither, the lane stays `waiting` until the next message or
+  `PostToolUseFailure` is not documented (tried: see below, "Tried on 2026-12-16 (a question box's end)": a
+  skipped box fires `PostToolUse`); if it fires neither, the lane stays `waiting` until the next message or
   the turn's end (see `turn-end` in `commands.md`)
 - **`UserPromptSubmit` is not only the owner:** it also fires for scheduled prompts, a background subagent's
   report and a message from another session. Each means the session works again, so `running` is right; a
@@ -204,7 +205,7 @@ A dialog with several questions is stored as their texts joined by ` / `.
 | the cost in a hook's input | not there | `lanex spent`; `lanex hook status` from the status line, tried in Task 14 |
 | the transcript's format | not documented | not read by `lanex` |
 | an event when the owner interrupts a turn | none | the lane reads `running` until the next event; `idle_prompt` tried in Task 5 |
-| an event when the dialog is dismissed | not documented | the next message or turn end clears `waiting` |
+| an event when the dialog is dismissed | not documented (tried: see below; a box skipped fires `PostToolUse`, its result `The user did not answer the questions.`) | `PostToolUse` on `AskUserQuestion` clears `waiting`, as for an answer |
 | a question asked in plain text, no dialog | no event can know | `lanex ask "<question>"`, by the session |
 | a session waiting on a permission prompt | the notification `permission_prompt` (after about 6 s) | not in the spec; not used. It would need a hook on every tool's result to clear it; the owner's to add later |
 
@@ -255,3 +256,46 @@ Seen on the way:
   is restarted: the fence is `msg.conf`'s `lanes=` line and nothing else
 - **The hook's wall time,** as its own log shows it for a call it answers nothing to: 65 to 130 ms for a bash
   script that starts `jq` five times, on a host under load; a few calls up to 0.8 s
+
+## Tried on 2026-12-16 (a question box's end)
+
+Task 5 of the message box's flow (plan `docs/superpowers/plans/2026-12-16-msgbus-flow.md`): the hook at a
+question box's end (`lanex-msg hook PostToolUse-ask`, `docs/lanex/msg.md`), tried on live sessions of a host that
+serves them by remote control, the owner answering the boxes in his apps (a phone's, and one with a skip control on the box). The session program's version:
+**2.1.337**. How: the form of the trial above. A trial lane, three subject sessions started in the folder above it
+and told to `cd` into its worktree; the template's two `AskUserQuestion` lines in a hand-made
+`.claude/settings.local.json` of the start folder, their command a script outside every repo that passes the
+input on to `lanex-msg hook PostToolUse-ask` only for the subjects' `session_id`s (the host's own settings
+already held the box's other hooks, so `msg.conf`'s `lanes=` was no fence here). A driver session asked a
+subject for a box by a message, sent the trial's message while the box stood, and read the row (`shown_by`,
+`message_seen`) and the subject's transcript. The file, the script, the lane and the subjects are gone again.
+
+| Trial | What was done | What was seen | What it decides |
+|---|---|---|---|
+| T1 an option picked | a message of kind `answer` (no owner's words) sent while the box stood; the owner picked an option 47 s later (once more, 22 s) | the subject quoted the message as a `PostToolUse:AskUserQuestion` hook's additional context, with the box's result and before its next step. The row: `shown`, `shown_by` `PostToolUse-ask`, both times. The transcript names one handler that answered, the second of the event's two (the matcher's line); the plain `PostToolUse` line left no trace at a box's end | the box's end shows a message, as built. The handler that shows it is the new one: without the two lines a host shows nothing there |
+| T2 text typed into the box | the same, the owner typed words of his own instead of picking | the same: the hook's context came with the result, `shown_by` `PostToolUse-ask`. The result reads `The user answered: "<question>"="<his words>"` | stands; typed text is a `PostToolUse` like a pick |
+| T3 the box dismissed | a third subject's box, the message sent while it stood; the owner pressed the box's skip control 66 s later, then typed a message | the box came back as an ordinary result, not an error: `The user did not answer the questions.` The hook's context came with it as a `PostToolUse:AskUserQuestion` hook's (`seen_by` `PostToolUse-ask`); the hook script's own log names the event `PostToolUse`. The typed message came after and brought nothing more. A first try, from the owner's phone, had no skip: he typed into the box, which was T2 again | **a skipped box fires `PostToolUse`, not `PostToolUseFailure`**: the message is shown at the skip, before the owner's next message. The line under `PostToolUseFailure` was not seen to fire in any trial; it stays, for a box that ends in an error |
+| T4 two sessions of one lane | the second subject stood at a box, the first was idle; one message sent | the idle one woke within one second (the waiter) and was shown it, `shown_by` `UserPromptSubmit`. The second was shown it at its box's end, 66 s later, `seen_by` `PostToolUse-ask`, its header ending `first shown 17:59 UTC to another session` | a message shown to one session reaches the lane's other session at its box's end, marked |
+
+Seen on the way:
+
+- **A message sent after the box closed** (the owner picked within three seconds, the message came two seconds
+  later) was shown at the session's next tool call by the plain `PostToolUse` line: nothing is lost by the race,
+  it is only later. A session that has picked "As the coordinator relays" and runs `lanex msg read --answer` at
+  once can so be told "no answer" and be shown the message with that very call's result
+- **The second session was shown twelve messages at its box's end** (the third fourteen)**,** every message of the lane's last hour that
+  the first session had been shown and not acknowledged, the driver's instructions to the first session among
+  them, each marked `first shown ... to another session`. It is what the 24 hours say; the mark is all that
+  tells a session an instruction was another's. It acted on none
+- **The second session was shown nothing before its box:** not at its start (the folder above the lane) and not
+  at the Bash call that changed into the lane's worktree; the box's end was the first showing
+- **A lane opened minutes before is not known to the hooks:** `inbox/.lanes` is made once, and a hook never
+  makes it. The first subject's first turn end started no waiter (the trial lane was not in the file), and a
+  message sent to it idle waited 104 s, until the owner typed; `send` said `<lane> is not a lane here: the
+  message waits`. The file was made again within the next two minutes, and from then every message woke the
+  idle subject within two seconds
+- **A woken session shows the box at once:** from the message's sending to the standing box 2 to 5 s (the wake,
+  the `UserPromptSubmit` showing, the model's step)
+- **A box's own text is the way to tell the owner what to do with it:** a line in the driver's session reached
+  him after he had answered; two boxes were answered before their message was in
+
