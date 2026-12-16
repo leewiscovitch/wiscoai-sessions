@@ -31,17 +31,19 @@ for f in "${rules[@]}" "$start" "$coord" "$chains" "$docs" "${template[@]}" hook
   grep -nE "$texts" "$f" | sed "s|^|MISS: $f names a lab address: |" | grep . && fail=1
 done
 
-# 3. At most 1653 words, the six files together (1200 for the first five, raised by what lanes.md and the lanes'
+# 3. At most 1733 words, the six files together (1200 for the first five, raised by what lanes.md and the lanes'
 #    lines in the others added, then by the hand-over start's bullet; 1625 until the message box: lanes.md's
 #    "Report to" bullet now names `lanex msg send coordinator` and `lanex msg ack`, 28 more than the 1625 held,
-#    msgbus plan Task 6 Step 3). handover-start.md: at most 560, apart;
+#    msgbus plan Task 6 Step 3; 1653 until the question's rules: lanes.md's "Stopping" bullet now says plain
+#    text, never a question box, and "As the coordinator relays" with `lanex msg read --answer`, 80 more than the
+#    1653 held, msgbus flow plan Task 3 Step 4). handover-start.md: at most 560, apart;
 #    docs.md: at most 200, apart; coordinator.md: at most 860, apart (its two commands and the board's routine, 692 when written; the watch's
 #    lines, the attach check, the reuse of an idle session and the state refresh on a re-sent task, about 850)
 present=()
 for f in "${rules[@]}"; do [ -f "$f" ] && present+=("$f"); done
 if [ "${#present[@]}" -gt 0 ]; then
   n=$(cat "${present[@]}" | wc -w)
-  limit=1653
+  limit=1733
   [ "$n" -le "$limit" ] || miss "the rule files hold $n words (at most $limit)"
 fi
 if [ -f "$start" ]; then
@@ -79,7 +81,7 @@ check "$start" 'Nothing open first' '90 seconds' 'Not now' 'archive nothing' 'do
 check "$coord" 'standard first message' 'send_message' 'lanex state <lane> open' '300k tokens' \
   "Let's talk about" 'End recorded' "Let's work on" 'environment_id' 'Report back' 'approve / edit / cancel' \
   'open "starting"' 'PENDING' 'QUIET' 'fewer than three tasks' 'lanex-watch --carry' \
-  'lanex msg send' '--owner-words' 'nudge'
+  'lanex msg send' '--owner-words' 'nudge' 'never a question box' 'As the coordinator relays' 'plain text'
 # the message box (msgbus plan, Task 6): the relay goes by the box, so the old way's words are gone
 # shellcheck disable=SC2016 # backticks are the text looked for, not a command
 if [ -f "$coord" ] && grep -qF -- 'after `interrupt_session`' "$coord"; then
@@ -98,7 +100,8 @@ check "$docs" 'carries the header' '`summary`' '`status`' '`checked`' '`covers`'
 check rules/working.md 'Automate, and explain' 'comes with its commands' 'The CLI comes first' 'drift' \
   'secrets in plain text' 'Never let a command hang' 'Kill by name or pattern'
 check rules/lanes.md 'A lane is a stream of work' 'One writer per worktree' 'Claim before you touch' 'never taken' \
-  'Any free host' 'lanex merge' 'stopped' 'waiting' 'lanex close' 'lanex msg send coordinator' 'lanex msg ack'
+  'Any free host' 'lanex merge' 'stopped' 'waiting' 'lanex close' 'lanex msg send coordinator' 'lanex msg ack' \
+  'never a question box' 'plain text' 'As the coordinator relays' 'lanex msg read --answer'
 check template/AGENTS.md 'This repo has lanes' 'docs/log/' 'Needs:' '.lanex/check'
 check rules/memory.md 'how the owner works' 'never a secret' 'promoted' 'deleted'
 

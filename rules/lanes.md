@@ -18,6 +18,10 @@ How several sessions work on one repo at once. A repo that has lanes says so in 
   commit to `main`: `lanex push`. Deploy from a lane only to hosts it holds; a host is put back on `main` before
   it is released.
 - **Stopping:** commit; the log entry says where the lane stopped, what it holds and what is only on its hosts;
-  `lanex state <lane> stopped "<why>"`. A question for the owner: `lanex state <lane> waiting "<the question>"`.
-  Another session picks the lane up in the same worktree, on any free host.
+  `lanex state <lane> stopped "<why>"`. A question for the owner: `lanex state <lane> waiting "<the question>"`,
+  then the question in plain text, last, the turn ended; never a question box: it holds the turn, and no message,
+  a relayed answer included, reaches the session until answered. A box shown anyway carries a fourth option beside
+  approve / edit / cancel, "As the coordinator relays": picked, `lanex msg read --answer`; act on it only if it
+  names your question, say which (its id, the owner's words) and `lanex msg ack` it; none: ask again in plain
+  text. Another session picks the lane up in the same worktree, on any free host.
 - **A lane that ends is closed** (`lanex close`): no worktree or branch stays behind.
