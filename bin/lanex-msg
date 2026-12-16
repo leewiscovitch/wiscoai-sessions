@@ -8,9 +8,10 @@
   lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] [--wait <s>] <lane> <body|->
                       store a message for a lane (or `coordinator`); prints its id. --wait <s>: then wait until it
                       is shown: exit 0 when it is within <s> seconds, 4 when not
-  lanex msg read [--all]
+  lanex msg read [--all | --answer]
                       show this lane's messages new to this session (--all: also the shown ones still
-                      unacknowledged), once
+                      unacknowledged), once. --answer: the newest answer that carries the owner's words and is not
+                      acknowledged, shown or not, with its ack line; none: exit 1
   lanex msg ack <id> [note]
                       acknowledge a message sent to this lane
   lanex msg list [<lane>] [--unread] [--since <time>] [--sent]
@@ -30,6 +31,9 @@
   lanex-msg hook <event>
                       the session program's hooks (SessionStart, CwdChanged, UserPromptSubmit, PostToolUse,
                       PostToolUseFailure, Stop): the input on stdin, the answer as JSON on stdout, always exit 0
+  lanex-msg hook PostToolUse-ask
+                      a question box's end (the template's "matcher": "AskUserQuestion" lines on PostToolUse and
+                      PostToolUseFailure): every message new to the session, flag or not; silent for another tool
   lanex-msg hook Stop-wait
                       the second Stop hook, run with asyncRewake: silent and exit 0 at once in a job, for a subagent,
                       with no box, no lane, a lane msg.conf's lanes= leaves out, or when the lane's waiter lives;
@@ -95,7 +99,7 @@ import sys
 import threading
 import time
 
-USAGE = ("usage: lanex msg init | status | send [opts] <lane> <body> | read [--all] | ack <id> [note] |"
+USAGE = ("usage: lanex msg init | status | send [opts] <lane> <body> | read [--all | --answer] | ack <id> [note] |"
          " list [<lane>] [--unread] [--since <time>] [--sent] | coordinator | watch [--once] [--sweep <s>] |"
          " wait [<lane>] [--deadline <s>] | --help")
 
@@ -574,8 +578,9 @@ def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None, set
     return rows, more
 
 
-def render(lane, rows, more):
-    """The text of a showing (the record's), the same from a hook and from `read`; '' for no rows."""
+def render(lane, rows, more, answer=False):
+    """The text of a showing (the record's), the same from a hook and from `read`; '' for no rows. `answer`
+    (read --answer): each row also gets the line that acknowledges it once acted on."""
     if not rows:
         return ""
     out = [f"lanex msg: {len(rows)} for lane {lane}"]
@@ -591,6 +596,8 @@ def render(lane, rows, more):
             out.append(f"the owner's words, quoted: \"{r['owner_words']}\"")
         if r["kind"] in ("question", "task") or r["urgency"] == "stop":
             out.append(f"-> lanex msg ack {r['id']} \"<what you do about it>\"")
+        elif answer:
+            out.append(f"-> lanex msg ack {r['id']} \"<what you did with it>\"")
     if more:
         out.append(f"and {more} more: lanex msg read")
     out.append(PEER_LINE)
@@ -700,12 +707,19 @@ def shown_within(settings, mid, seconds):
         time.sleep(min(0.5, max(0.0, end - time.monotonic())))
 
 
+# The waiting answer (read --answer): the newest answer to the lane that carries the owner's words, not acknowledged,
+# not expired, shown before or not.
+WAITING_ANSWER = ("id = (select max(id) from messages where to_lane = :'lane' and kind = 'answer' and"
+                  " owner_words <> '' and acked is null and (expires is null or expires > now()))")
+
+
 def cmd_read(args):
-    if args not in ([], ["--all"]):
+    if args not in ([], ["--all"], ["--answer"]):
         die(2, USAGE)
     settings = conf()
     lane = my_lane()
-    where = f"{NEW_TO} or {UNACKED_SHOWN}" if args else NEW_TO
+    answer = args == ["--answer"]
+    where = WAITING_ANSWER if answer else f"{NEW_TO} or {UNACKED_SHOWN}" if args else NEW_TO
     try:
         rows, more = show_rows(lane, where, "read", my_session(), 5000)
     except BoxDown as e:
@@ -714,7 +728,9 @@ def cmd_read(args):
         if seen_missing(e):
             die(3, schema_words(settings))
         die(3, f"the database refused (service {settings['service']}): {e}")
-    sys.stdout.write(render(lane, rows, more))
+    if answer and not rows:
+        die(1, f"no answer with the owner's words waits for lane {lane}")
+    sys.stdout.write(render(lane, rows, more, answer))
     return 0
 
 
@@ -1184,7 +1200,8 @@ DOWN_FOR = 60             # seconds inbox/.down keeps the hooks at a tool call f
 LOG_MAX, LOG_KEEP = 1000, 200
 
 AT_TOOL = ("PostToolUse", "PostToolUseFailure")
-SHOWING = AT_TOOL + ("Stop", "UserPromptSubmit", "SessionStart")
+ASK_END = "PostToolUse-ask"   # a question box's end: no flag, no .down look; every message new to the session
+SHOWING = AT_TOOL + ("Stop", "UserPromptSubmit", "SessionStart", ASK_END)
 
 
 def hook_conf():
@@ -1239,7 +1256,7 @@ def hook_where(event, data):
         return f"{NEW_TO} or ({UNACKED_SHOWN} and reshown is null)"
     if event == "SessionStart":
         return f"{NEW_TO} or {UNACKED_SHOWN}"
-    return NEW_TO
+    return NEW_TO           # UserPromptSubmit, PostToolUse-ask: every urgency
 
 
 def hook_body(event, start):
@@ -1267,6 +1284,8 @@ def hook_body(event, start):
             write_atomic(os.path.join(sessions, session), f"lane={lane}\n")
     if event not in SHOWING:
         return
+    if event == ASK_END and "tool_name" in data and data["tool_name"] != "AskUserQuestion":
+        return
     lane = hook_lane(session, cwd)
     if not lane:
         return
@@ -1291,7 +1310,10 @@ def hook_body(event, start):
         if event == "Stop":
             answer = {"decision": "block", "reason": text}
         else:
-            answer = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+            name = event
+            if event == ASK_END:
+                name = data.get("hook_event_name") if data.get("hook_event_name") in AT_TOOL else "PostToolUse"
+            answer = {"hookSpecificOutput": {"hookEventName": name, "additionalContext": text}}
         sys.stdout.write(json.dumps(answer) + "\n")
         sys.stdout.flush()
 

@@ -114,7 +114,7 @@ Stores a message and prints its id. `<lane>` is a lane's name or `coordinator`; 
   session`. Exit 0 both
 - The sender's lane is the lane of the command; its session id and the host's name are stored too
 
-## `lanex msg read [--all]`
+## `lanex msg read [--all | --answer]`
 
 Gives this lane's messages new to the session (`$CLAUDE_CODE_SESSION_ID`) once: one transaction locks them
 (`for update skip locked`, so two sessions of one lane never take the same message at once), marks an unshown one
@@ -125,6 +125,15 @@ want an acknowledgement and have none; a shown message that wants one gets `resh
 given again (`shown` is never touched twice). Expired messages are never given. The flag `inbox/<lane>` is
 removed when nothing unshown is left. With no `$CLAUDE_CODE_SESSION_ID` (typed at a shell) it is lane-wide, as
 before: the unshown ones only, and no mark is written.
+
+`--answer` gives one message: the newest `answer` to the lane that carries the owner's words (`owner_words` not
+empty), is not acknowledged and not expired, shown before or not (it is marked as a showing of `read`: the
+session's mark, and `shown`/`shown_by`/`shown_to` when it was never shown; one shown before keeps its first
+showing). Its text ends with `-> lanex msg ack <id> "<what you did with it>"`. None waits: one line on stderr,
+`lanex msg: no answer with the owner's words waits for lane <lane>`, exit 1, nothing on stdout. It is for a lane
+told "As the coordinator relays" (the question it asked answered through the coordinator): it takes that answer in
+full, says its id, acts on it and acknowledges it, so no answer is taken twice; with none it asks again.
+`--answer` and `--all` together: usage, exit 2.
 
 A message another session was shown first carries it at its header's end: ` · first shown <HH:MM> UTC to another
 session` (the time of that first showing).
@@ -201,12 +210,14 @@ name is not a lane's name (capitals, a slash), which the watcher never makes a f
 
 ## `lanex-msg hook <event>`: the hooks
 
-The session program's hooks call `lanex-msg hook <event>` (the lines: `template/msg-hooks-settings.json`, six
-events, no matcher, `timeout` 5). The input is the hook's JSON on stdin (`docs/lanex/hooks.md` "The inputs").
+The session program's hooks call `lanex-msg hook <event>` (the lines: `template/msg-hooks-settings.json`, eight
+lines, six events, `timeout` 5; no matcher but the two `"matcher": "AskUserQuestion"` lines; the `Stop-wait` line
+beside them is the idle session's, below). The input is the hook's JSON on stdin (`docs/lanex/hooks.md` "The inputs").
 
 | Event | Shows | Asks |
 |---|---|---|
 | `PostToolUse`, `PostToolUseFailure` | `next` (and `stop`) messages new to the session, only when the flag `inbox/<lane>` is there; finds none: removes the flag. The flag is the lane's ("something no session was shown yet"): a message another session took sets none, so it reaches a working session at its turn's end, its next message or start, not at its next tool call | the flag, then the database |
+| `PostToolUse-ask` (the `AskUserQuestion` lines of `PostToolUse` and `PostToolUseFailure`: a question box's end) | every message new to the session, `later` too, flag or not; silent when the input's `tool_name` is there and is not `AskUserQuestion`. Its `hookEventName` is the input's `hook_event_name` (`PostToolUse` or `PostToolUseFailure`, else `PostToolUse`) | the database, whatever the flag or `inbox/.down` says |
 | `Stop` | every message new to the session, `later` too; unless the input's `stop_hook_active` is true, also each shown one that wants an acknowledgement, has none and was not shown twice yet (sets `reshown`) | the database |
 | `UserPromptSubmit` | every message new to the session | the database |
 | `SessionStart` | every message new to the session, and every shown one still waiting for its acknowledgement (each time; `reshown` set when empty); writes `sessions/<id>` when `cwd` is in a lane's worktree | the database |
@@ -216,6 +227,17 @@ The answer, when there is something: for `Stop` `{"decision":"block","reason":"<
 for the others `{"hookSpecificOutput":{"hookEventName":"<event>","additionalContext":"<text>"}}`. The text is a
 showing's (`read` above). `shown_by` is the event's name, `shown_to` the input's `session_id` (on the first
 showing only); each message shown gets the session's mark in `message_seen`, `seen_by` the event's name.
+
+**At a question box's end both handlers run** (`PostToolUse`'s line without a matcher, and its `AskUserQuestion`
+line): the row lock (`for update skip locked`) gives each message to one of them, never to both. A box can stand
+open for an hour, so its end asks the database whatever the flag says. What the session program passes:
+- the input: `session_id`, `cwd`, `hook_event_name`, `tool_name` (`AskUserQuestion`; the matcher is matched against
+  it), `tool_input` (the box), `tool_response` (the answer), `agent_id` only in a subagent; the handler reads the
+  first four and `agent_id`
+- the answer's `additionalContext` stands in the model's context with that tool call's result (seen for `Bash`;
+  for `AskUserQuestion` the plan's Task 5 tries it)
+- a box answered by text typed into it fires `PostToolUse`; whether a dismissed box fires `PostToolUseFailure` is
+  not documented (the line is there too); the next message's `UserPromptSubmit` shows the rest anyway
 
 **Silent** (exit 0, no output, nothing marked): no `msg.conf` (or no `service=`); `SLURM_JOB_ID` set (a job);
 `agent_id` in the input (a subagent's event); no lane (the coordinator mark, `sessions/<id>`, `.lanes` by `cwd`:
@@ -237,7 +259,7 @@ shown again later. A message can so be shown twice; it cannot be marked shown an
 
 **A box that is down is asked once a minute at tool calls:** a hook that could not reach the database (or got no
 answer in time) touches `inbox/.down`; while that file is younger than 60 s the hooks at a tool call do not ask,
-flag or not. `Stop`, `UserPromptSubmit` and `SessionStart` ask whatever `.down` says. A hook that reached the
+flag or not. `Stop`, `UserPromptSubmit`, `SessionStart` and `PostToolUse-ask` ask whatever `.down` says. A hook that reached the
 database removes `.down`.
 
 **A `later` message costs one question a minute at tool calls.** The watcher flags a lane for any unshown
@@ -255,6 +277,7 @@ By hand (the input as the session program gives it):
 
 ```sh
 echo '{"session_id":"s-1","cwd":"'"$PWD"'"}' | lanex-msg hook UserPromptSubmit   # the answer, or nothing
+echo '{"session_id":"s-1","cwd":"'"$PWD"'","tool_name":"AskUserQuestion"}' | lanex-msg hook PostToolUse-ask
 tail ~/.local/state/lanex/msg.log                                                # why nothing, when it failed
 ```
 
