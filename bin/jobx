@@ -71,6 +71,12 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   commits deletes the stale `origin/<lane>` (still that head, by lease; as lanex close does) and pushes its head as
   a new branch: never forced, and the stale commits never reach lanex merge's rebase (a `merge -s ours` would, and
   conflicts once main changes their lines). Plan 2026-12-13-jobx-place (jobs 129, 130).
+- Push or fail: a claude run's commits are pushed and read back from origin (`origin/<lane> holds <sha>`), or the
+  job fails (exit 1 when it would have passed; a stop's exit kept), with the line `the commit is only local: <sha>
+  in <worktree> (<why>); push it by hand: ...` on stdout and stderr, and a chain stopped (its next jobs would start
+  from a branch without it). Never a silent pass: job 356 (2026-12-15) pushed, was refused as not a fast-forward
+  (the lane's own push came first), noted `exit 1` and passed; the next job failed at its start. Never forced, no
+  rebase: the commits stay in the worktree for the owner or the lane.
 - A chain is submitted only when the lane's worktree holds main's plan (its jobs' rules come from main, its
   fingerprint from the worktree). A worktree only left behind by a rebase-merge (clean, its head and `origin/<lane>`
   all on main by content) is first moved to `origin/main` by `submit` and `approve`, as a run's place does.
@@ -2201,11 +2207,12 @@ class Runner:
         HEAD:<lane> is pushed as a new branch. Not a `merge -s ours` of the stale head: that keeps its commits
         reachable from the lane, and lanex merge's rebase replays them, a conflict once main has changed their
         lines since (the approvals lane, 2026-12-13; tests/jobx_test.py's case 5). No commit of the run: nothing
-        pushed and nothing deleted, as before. A delete refused: nothing pushed, the commits stay in the worktree."""
+        pushed and nothing deleted, as before. -> None (nothing to push, or pushed and verified) or why the
+        commits stay only in the worktree (a delete or push refused, origin/<lane> moved): pushed() fails the job."""
         if self.stale_lane:
             ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=self.wt)
             if ahead.returncode != 0 or ahead.stdout.strip() in ("", "0"):
-                return
+                return None
             if run(["git", "merge-base", "--is-ancestor", self.stale_lane, "HEAD"], cwd=self.wt).returncode != 0:
                 run(["git", "fetch", "-q", "origin"], cwd=self.wt)
                 now = run(["git", "rev-parse", "-q", "--verify", f"refs/remotes/origin/{self.lane}"], cwd=self.wt)
@@ -2213,21 +2220,59 @@ class Runner:
                     if now.stdout.strip() != self.stale_lane or not self.all_on_main(self.stale_lane):
                         self.note(f"origin/{self.lane} moved during the run: nothing pushed, the run's commits are "
                                   f"in {self.wt}")
-                        return
+                        return f"origin/{self.lane} moved during the run"
                     d = run(["git", "push", "-q", f"--force-with-lease=refs/heads/{self.lane}:{self.stale_lane}",
                              "origin", f":refs/heads/{self.lane}"], cwd=self.wt)
                     self.note(f"deleted the stale origin/{self.lane} (all on main by content): exit {d.returncode}")
                     if d.returncode != 0:
-                        return
+                        return f"the stale origin/{self.lane} could not be deleted: {d.stderr.strip()}"
                 r = run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{self.lane}"], cwd=self.wt)
                 self.note(f"pushed {ahead.stdout.strip()} commit(s) as a new origin/{self.lane}: exit {r.returncode}")
-                return
+                return self.verify_push(r)
         ahead = run(["git", "rev-list", "--count", f"origin/{self.lane}..HEAD"], cwd=self.wt)
         if ahead.returncode != 0:
             ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=self.wt)
-        if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):
-            r = run(["git", "push", "-q", "origin", f"HEAD:{self.lane}"], cwd=self.wt)
-            self.note(f"pushed {ahead.stdout.strip()} commit(s): exit {r.returncode}")
+        if ahead.returncode != 0:
+            return f"the commits to push could not be counted: {ahead.stderr.strip()}"
+        if ahead.stdout.strip() in ("", "0"):
+            return None
+        r = run(["git", "push", "-q", "origin", f"HEAD:{self.lane}"], cwd=self.wt)
+        self.note(f"pushed {ahead.stdout.strip()} commit(s): exit {r.returncode}")
+        return self.verify_push(r)
+
+    def verify_push(self, r):
+        """A push is done when the remote holds HEAD, read back from it (job 356, 2026-12-15: a push refused as
+        not a fast-forward, the lane's own push first, was a line `exit 1` and the job passed). -> None or why."""
+        if r.returncode != 0:
+            return f"the push was refused: {r.stderr.strip() or 'exit ' + str(r.returncode)}"
+        head = run(["git", "rev-parse", "HEAD"], cwd=self.wt).stdout.strip()
+        f = run(["git", "fetch", "-q", "origin", f"+refs/heads/{self.lane}:refs/remotes/origin/{self.lane}"],
+                cwd=self.wt)
+        if f.returncode != 0:
+            return f"origin/{self.lane} could not be read back: {f.stderr.strip()}"
+        if run(["git", "merge-base", "--is-ancestor", head, f"refs/remotes/origin/{self.lane}"],
+               cwd=self.wt).returncode != 0:
+            return f"origin/{self.lane} does not hold {head} after the push"
+        self.note(f"origin/{self.lane} holds {head}")
+        return None
+
+    def pushed(self, code):
+        """push(), then the job's exit: a run whose commits stay only in the worktree is never a pass (push or
+        fail, lane stability 2026-12-16). The line names the sha and the worktree, on stderr too; a chain is
+        stopped, so the jobs after it wait (they would start from a branch without this commit). -> the exit."""
+        why = self.push()
+        if why is None:
+            return code
+        head = run(["git", "rev-parse", "HEAD"], cwd=self.wt).stdout.strip()
+        line = (f"the commit is only local: {head} in {self.wt} ({why}); "
+                f"push it by hand: git -C {self.wt} push origin HEAD:{self.lane}")
+        self.note(line)
+        print(f"jobx run: {line}", file=sys.stderr, flush=True)
+        if code == 0 and self.spec.get("chain"):
+            self.chain("stop", line)
+        code = code or 1
+        self.result["exit"] = code
+        return code
 
     def go(self):
         code = None
@@ -2417,22 +2462,17 @@ class Runner:
                 self.chain("stop", why)
             self.note("a stop: " + why)
             self.result["exit"] = 1
-            if out_push:
-                self.push()
-            return 1
+            return self.pushed(1) if out_push else 1
         if out_why:                                           # the gate out: a stop before the chain's end
             self.chain("stop", out_why)
             self.note("a stop: " + out_why)
             self.result["exit"] = 1
-            if out_push and self.spec["kind"] == "claude":
-                self.push()
-            return 1
+            return self.pushed(1) if out_push and self.spec["kind"] == "claude" else 1
         if self.limit:                                        # a usage limit: a stop, not a verdict
             if self.spec.get("chain"):
                 self.chain("stop", self.limit)
             self.result["exit"] = 1
-            self.push()
-            return 1
+            return self.pushed(1)
         if self.spec.get("end"):                              # 5
             rc = self.chain("end", str(self.task))
             if rc == 6:
@@ -2461,7 +2501,7 @@ class Runner:
             code = work_rc
         self.result["exit"] = code
         if self.spec["kind"] == "claude":
-            self.push()
+            code = self.pushed(code)
         return code
 
 

@@ -996,13 +996,55 @@ class Jobx(unittest.TestCase):
             f"git -C {seed} checkout -q lane-work && echo more > {seed}/more.txt && git -C {seed} add more.txt && "
             f"git -C {seed} commit -qm more && git -C {seed} push -q origin HEAD:refs/heads/{LANE} && ")
         r = self.jobx("run", key, job=1001)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        # push or fail (lane stability, 2026-12-16): a run whose commit stays only local is never a pass
+        self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn(f"origin/{LANE} moved during the run: nothing pushed", r.stdout)
+        self.assertIn(f"the commit is only local: {self.head('HEAD', wt)} in {wt}", r.stderr)
         self.assertNotIn("deleted the stale", r.stdout)
         moved = self.head(f"refs/heads/lane-work", seed)
         git("fetch", "-q", "origin", cwd=wt)
         self.assertEqual(self.head(f"origin/{LANE}", wt), moved)              # untouched
         self.assertEqual((wt / "run.txt").read_text(), "run\n")             # the run's commit kept in the worktree
+
+    def test_push_raced_by_the_lanes_own_push_fails_loudly(self):
+        """Job 356 (2026-12-15): the run committed, the lane pushed to origin/<lane> meanwhile, the run's push was
+        refused (not a fast-forward) and the job passed with its commit only on the runner; the next job failed
+        at its start (the worktree diverged). Wanted: a non-zero exit and a line with the sha and the worktree."""
+        seed = self.tmp / "seed"
+        key = self.submit_and_key("1")
+        self.run_that_commits(
+            f"git -C {seed} checkout -q -b racer && echo race > {seed}/race.txt && git -C {seed} add race.txt && "
+            f"git -C {seed} commit -qm race && git -C {seed} push -q origin HEAD:refs/heads/{LANE} && ")
+        r = self.jobx("run", key, job=1001)
+        wt = self.repos / f"repo-{LANE}"
+        self.assertEqual(r.returncode, 1, r.stdout)
+        sha = self.head("HEAD", wt)
+        self.assertIn(f"the commit is only local: {sha} in {wt}", r.stderr)
+        self.assertEqual(json.loads((self.state / "1001/result.json").read_text())["exit"], 1)
+        git("fetch", "-q", "origin", cwd=wt)
+        self.assertEqual(self.head(f"origin/{LANE}", wt), self.head("racer", seed))   # nothing forced
+        self.assertEqual((wt / "run.txt").read_text(), "run\n")                     # the commit kept
+
+    def test_push_verified_on_the_remote(self):
+        key = self.submit_and_key("1")
+        self.run_that_commits()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        wt = self.repos / f"repo-{LANE}"
+        sha = self.head("HEAD", wt)
+        self.assertIn(f"origin/{LANE} holds {sha}", r.stdout)
+        self.assertNotIn("only local", r.stderr)
+
+    def test_push_refused_by_the_remote_fails_loudly(self):
+        hook = self.tmp / "origin.git/hooks/pre-receive"
+        hook.write_text("#!/bin/sh\necho refused by the remote >&2\nexit 1\n")
+        hook.chmod(0o755)
+        key = self.submit_and_key("1")
+        self.run_that_commits()
+        r = self.jobx("run", key, job=1001)
+        wt = self.repos / f"repo-{LANE}"
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"the commit is only local: {self.head('HEAD', wt)} in {wt}", r.stderr)
 
     def with_requirements(self, text="collections:\n  - name: community.general\n"):
         """main gets ansible/requirements.yml and an ignored ansible/collections/, as this repo has."""
