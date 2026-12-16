@@ -23,6 +23,15 @@ generated tables; a header proposed for a doc that has none (the migration).
                                         a header for each doc that has none, as a diff (`--- a/<path>`); --write:
                                         written into the doc, one line `<path>: header written` each; --index:
                                         the section whose list gives each doc's summary
+  docsx decisions [--json] [--near] [<words>...]
+                                        the owner's decisions, `(<Name>, <date>[, <how>]: "<words>")`, one line
+                                        each: `<date>  <Name>: "<words>"  <path>:<line> "<Heading>"[; ...]`, the
+                                        same date and words in several files one entry, oldest file first;
+                                        --near: what almost matches, `<path>:<line> "<Heading>": <line>`
+  docsx stale [--json]                  current pages whose `covers` changed after `checked` and after the page:
+                                        `<path>  <covers-path>  <commit>  <days>`, the most days first; always 0
+  docsx search [--status <s>] [--kind <k>] <words>...
+                                        sections holding every word: `<path> "<Heading>" <from>-<to>`, ranked
   docsx --version                       a whole number (a repo's `needs` is compared with it)
 
 A <doc> is a path from the current folder; the repo's root is the nearest folder up with `.docsx.toml` or `.git`,
@@ -34,7 +43,8 @@ for a newer docsx, the `[names] hosts` command failing, no `[gen] file` or no ma
 is no generated table either), a `[[facts]]` entry that cannot be done (a bad key, its command failing, its doc,
 heading, table or column not there); 3 a file or a section that is not there (an ambiguous heading too: each is
 listed with its lines and its parent). `propose`: 1 when a doc cannot be read (the others are still done); 3 a
-doc, the index file or its heading not there (nothing is done).
+doc, the index file or its heading not there (nothing is done). `decisions`: 1 a file cannot be read (the rest
+printed). `stale`: always 0 (a problem said on stderr). `search`: 1 nothing found.
 
 What it carries and why:
 - The header is YAML frontmatter, but read by a parser of its own for the subset the header uses (plain and
@@ -134,6 +144,19 @@ What it carries and why:
   `[names]` names in the first ten lines, in their order, left out when none. A value YAML would read otherwise is
   double-quoted. It is a proposal: a session reviews each (the summary is what a session would look for, the
   status is right, `covers` names the code and not every path).
+- `decisions` (`[decisions] who` names whose): `(<Name>, <yyyy-mm-dd>[, <how>]: "<words>")` in any doc, records
+  too, outside the header and fences, wrapped over lines within a paragraph, list item or table row; the words run
+  to the first `")` (a `)` inside, or a `"` not before `)`, is theirs), whitespace collapsed. One entry per name,
+  date and words; its places (path, line, nearest heading, how, the sentence around it) by the file's first
+  commit. Why: the same decision is quoted in the log, a row and a design, and is one decision. `--near`: `<Name>:
+  "` with a date on the line, or `<Name>, <date>` before `,` or `:`, outside a full match: a review's input.
+- `stale`: for a current page with a `checked` not `# proposed`, the newest commit under its `covers` (one `git
+  log` per run, deleted files too), listed when its day is after `checked` and it is newer than the page's own last
+  commit; `days` = that day less `checked`. Why: a page is behind only when its code moved after anyone held it
+  true; a warning for the daily brief, so always exit 0.
+- `search`: a section is a heading's own text to the next heading of any level (a parent is not matched by its
+  children's words); every word in its heading or text, case ignored; ranked a word in the heading, then a
+  current page, then the words' count; records last.
 - The files of a git repo are git's (tracked and untracked, not ignored), so a build folder or a venv is never
   read; elsewhere the folder is walked. Docs are sorted by the bytes of their path (no locale).
 """
@@ -150,14 +173,14 @@ import subprocess
 import sys
 import tomllib
 
-VERSION = 5
+VERSION = 6
 
 FIELDS = ("summary", "status", "checked", "covers", "hosts", "since", "why")
 LIST_FIELDS = ("covers", "hosts")
 DATE_FIELDS = ("checked", "since")
 
 CONFIG_KEYS = ("needs", "docs", "records", "skip", "no_header", "big", "summary_max",
-               "gen", "names", "facts", "commands", "site")
+               "gen", "names", "facts", "commands", "decisions", "site")
 
 
 class DocError(Exception):
@@ -223,6 +246,7 @@ class Config:
     names: dict = dataclasses.field(default_factory=dict)
     facts: list = dataclasses.field(default_factory=list)
     commands: dict = dataclasses.field(default_factory=dict)
+    decisions: dict = dataclasses.field(default_factory=dict)
     site: dict = dataclasses.field(default_factory=dict)
     full: bool = False  # set by `check --full`, never by the file
     toml_keys: tuple = ()  # the keys `.docsx.toml` sets (a check a repo opts into looks here)
@@ -534,9 +558,12 @@ def load_config(root):
         if key in data and not (isinstance(data[key], list) and
                                 (key == "facts" or all(isinstance(x, str) for x in data[key]))):
             raise ConfigError(f".docsx.toml: {key}: a list of strings")
-    for key in ("gen", "names", "commands", "site"):
+    for key in ("gen", "names", "commands", "decisions", "site"):
         if key in data and not isinstance(data[key], dict):
             raise ConfigError(f".docsx.toml: {key}: a table")
+    who = data.get("decisions", {}).get("who", [])
+    if not (isinstance(who, list) and all(isinstance(x, str) and x.strip() for x in who)):
+        raise ConfigError(".docsx.toml: [decisions] who: a list of names")
     if "summary_max" in data and not isinstance(data["summary_max"], int):
         raise ConfigError(".docsx.toml: summary_max: a whole number")
     for key, value in data.items():
@@ -2038,6 +2065,271 @@ def cmd_propose(root, args):
     return rc
 
 
+# ---- decisions, stale, search --------------------------------------------------------------------------------
+
+_LIST_RE = re.compile(r"\s*(?:[-*+]|\d+[.)])\s")
+
+
+def _blocks(doc):
+    """The doc's text outside its header and fences as blocks (a paragraph, a list item, a table row; a heading
+    ends one): [(first line, [lines])]."""
+    start = 0
+    if doc.header is not None or doc.header_error:
+        _, _, start = parse_header(doc.lines)
+    heads = {h.line_from for h in doc.headings}
+    out, cur = [], None
+    for i in range(start, len(doc.lines)):
+        n, ln = i + 1, doc.lines[i]
+        if not ln.strip() or doc.in_fence(n) or n in heads:
+            cur = None
+            continue
+        if cur is None or _LIST_RE.match(ln) or ln.lstrip().startswith("|"):
+            cur = (n, [])
+            out.append(cur)
+        cur[1].append(ln)
+    return out
+
+
+def _collapse(s):
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _decision_re(who):
+    names_ = "|".join(re.escape(w) for w in who)
+    full = re.compile(r"\((" + names_ + r"), (\d{4}-\d{2}-\d{2})(?:, ([^:\"()]+?))?: \"(.*?)\"\)", re.S)
+    near_quote = re.compile(r"\b(?:" + names_ + r"): \"")
+    near_date = re.compile(r"\b(?:" + names_ + r"), \d{4}-\d{2}-\d{2}[,:]")
+    return full, near_quote, near_date
+
+
+def _sentence(text, a, b):
+    """The sentence of `text` (whitespace collapsed later) around the span a..b: from after the last `. `, `! `
+    or `? ` before it to the first such end after it."""
+    head = text[:a]
+    starts = [m.end() for m in re.finditer(r"[.!?]\s", head)]
+    s = starts[-1] if starts else 0
+    m = re.search(r"[.!?](?=\s|$)", text[b:])
+    e = b + m.end() if m else len(text)
+    return _LIST_RE.sub("", _collapse(text[s:e]), count=1) if s == 0 else _collapse(text[s:e])
+
+
+def _added(config):
+    """Each path's first commit time (its oldest add) in git: {path: seconds}; {} outside git."""
+    if not (config.root / ".git").exists():
+        return {}
+    try:
+        p = subprocess.run(["git", "log", "--diff-filter=A", "--no-renames", "--format=@%ct", "--name-only"],
+                           cwd=config.root, capture_output=True, text=True)
+    except OSError:
+        return {}
+    out, t = {}, None
+    for ln in p.stdout.splitlines():
+        if ln.startswith("@"):
+            t = int(ln[1:])
+        elif ln.strip() and t is not None:
+            out[ln] = t  # newest first: the last seen is the oldest add
+    return out
+
+
+def _heading_text(doc, line):
+    h = _heading_at(doc, line)
+    return h.text if h else None
+
+
+def decisions(config, docs_):
+    """(entries, near): each entry {who, date, words, places: [{path, line, heading, how, sentence}]}, one per
+    name, date and words (whitespace collapsed), its places oldest file first; near [{path, line, heading,
+    text}]."""
+    who = config.decisions.get("who") or []
+    full, near_quote, near_date = _decision_re(who)
+    added = _added(config)
+    entries, near = {}, []
+    for d in docs_:
+        for first, lines in _blocks(d):
+            text = "\n".join(lines)
+            spans = []
+            for m in full.finditer(text):
+                spans.append((m.start(), m.end()))
+                key = (m.group(1), m.group(2), _collapse(m.group(4)))
+                line = first + text.count("\n", 0, m.start())
+                entries.setdefault(key, []).append({
+                    "path": d.path, "line": line, "heading": _heading_text(d, line),
+                    "how": _collapse(m.group(3)) if m.group(3) else None,
+                    "sentence": _sentence(text, m.start(), m.end())})
+            seen = set()
+            for rx in (near_quote, near_date):
+                for m in rx.finditer(text):
+                    if any(a <= m.start() < b for a, b in spans):
+                        continue
+                    if rx is near_quote and not DATE_RE.search(lines[text.count("\n", 0, m.start())]):
+                        continue
+                    k = text.count("\n", 0, m.start())
+                    if k in seen:
+                        continue
+                    seen.add(k)
+                    near.append({"path": d.path, "line": first + k, "heading": _heading_text(d, first + k),
+                                 "text": lines[k].strip()})
+    far = float("inf")
+    out = []
+    for (name, date, words), places in entries.items():
+        places.sort(key=lambda p: (added.get(p["path"], far), _bytes(p["path"]), p["line"]))
+        out.append({"who": name, "date": date, "words": words, "places": places})
+    out.sort(key=lambda e: (e["date"], e["who"], added.get(e["places"][0]["path"], far),
+                            _bytes(e["places"][0]["path"]), e["places"][0]["line"]))
+    near.sort(key=lambda n: (_bytes(n["path"]), n["line"]))
+    return out, near
+
+
+def _say_errors(errors):
+    for e in errors:
+        _say(e)
+
+
+def cmd_decisions(root, args):
+    config = load_config(root)
+    if not config.decisions.get("who"):
+        raise UsageError(".docsx.toml: no [decisions] who (the names whose decisions are collected)")
+    errors = []
+    found, near = decisions(config, docs(config, errors=errors))
+    _say_errors(errors)
+    words = [w.lower() for w in args.words]
+    if args.near:
+        rows = [n for n in near if all(w in f'{n["path"]} {n["text"]}'.lower() for w in words)]
+        if args.json:
+            print(json.dumps(rows, indent=1, ensure_ascii=False))
+        for n in rows if not args.json else ():
+            print(f'{n["path"]}:{n["line"]} "{n["heading"] or ""}": {n["text"]}')
+        return 1 if errors else 0
+
+    def hay(e):
+        return " ".join([e["words"]] + [f'{p["path"]} {p["sentence"]} {p["how"] or ""}' for p in e["places"]])
+    rows = [e for e in found if all(w in hay(e).lower() for w in words)]
+    if args.json:
+        print(json.dumps(rows, indent=1, ensure_ascii=False))
+    else:
+        for e in rows:
+            places = "; ".join(f'{p["path"]}:{p["line"]} "{p["heading"] or ""}"' for p in e["places"])
+            print(f'{e["date"]}  {e["who"]}: "{e["words"]}"  {places}')
+    return 1 if errors else 0
+
+
+def _history(config):
+    """The newest commit of each path in git, newest first: ({path: (short hash, seconds, yyyy-mm-dd)}); None
+    outside git."""
+    if not (config.root / ".git").exists():
+        return None
+    try:
+        p = subprocess.run(["git", "log", "--no-renames", "--format=@%h %ct %cs", "--name-only"],
+                           cwd=config.root, capture_output=True, text=True)
+    except OSError:
+        return None
+    if p.returncode != 0:
+        return {}
+    out, c = {}, None
+    for ln in p.stdout.splitlines():
+        if ln.startswith("@"):
+            h, t, day = ln[1:].split()
+            c = (h, int(t), day)
+        elif ln.strip() and c is not None and ln not in out:
+            out[ln] = c
+    return out
+
+
+def stale(config, docs_, hist):
+    """For each current doc with a `checked` not `# proposed`: the newest commit under its `covers` later than
+    `checked` (by day) and than the doc's own last commit; [{path, covers, commit, date, checked, days}], the
+    most days first."""
+    rows = []
+    for d in docs_:
+        h = d.header or {}
+        if kind(d) == "record" or h.get("status") != "current" or not isinstance(h.get("checked"), datetime.date):
+            continue
+        if any(PROPOSED_RE.match(ln) for ln in d.lines[:parse_header(d.lines)[2]]):
+            continue
+        own = hist.get(d.path)
+        best = None
+        for cov in h.get("covers") or []:
+            cov = cov.strip("/") + ("/" if cov.endswith("/") else "")
+            for path, c in hist.items():
+                if path == cov or (cov.endswith("/") and path.startswith(cov)):
+                    if best is None or c[1] > best[1][1]:
+                        best = (cov, c)
+        if best is None:
+            continue
+        cov, (short, t, day) = best
+        when = datetime.date.fromisoformat(day)
+        if when <= h["checked"] or (own is not None and t <= own[1]):
+            continue
+        rows.append({"path": d.path, "covers": cov, "commit": short, "date": day,
+                     "checked": h["checked"].isoformat(), "days": (when - h["checked"]).days})
+    rows.sort(key=lambda r: (-r["days"], _bytes(r["path"])))
+    return rows
+
+
+def cmd_stale(root, args):
+    """Always exit 0: a warning for the daily brief, never a failed run (a problem is said on stderr)."""
+    try:
+        config = load_config(root)
+        hist = _history(config)
+        if hist is None:
+            _say("stale: not a git repo (nothing to compare)")
+            return 0
+        errors = []
+        rows = stale(config, docs(config, errors=errors), hist)
+        _say_errors(errors)
+    except (ConfigError, UsageError, DocError) as e:
+        _say(str(e))
+        return 0
+    if args.json:
+        print(json.dumps(rows, indent=1))
+    else:
+        for r in rows:
+            print(f'{r["path"]}  {r["covers"]}  {r["commit"]}  {r["days"]}')
+    return 0
+
+
+def _status(doc):
+    return "record" if is_record(doc) else (doc.header or {}).get("status")
+
+
+def search(config, docs_, words, status=None, kind_=None):
+    """The sections (a heading to the next heading of any level) whose heading or text holds every word (case
+    ignored), ranked: a word in the heading first, then a current page, then by the words' count; records last.
+    [(doc, heading)]."""
+    words = [w.lower() for w in words]
+    found = []
+    for d in docs_:
+        st = _status(d)
+        if (status and st != status) or (kind_ and kind(d) != kind_):
+            continue
+        hs = d.headings
+        for i, h in enumerate(hs):
+            end = hs[i + 1].line_from - 1 if i + 1 < len(hs) else len(d.lines)
+            title = h.text.lower()
+            body = "\n".join(d.lines[h.line_from:end]).lower()
+            if not all(w in title or w in body for w in words):
+                continue
+            count = sum(title.count(w) + body.count(w) for w in words)
+            in_title = any(w in title for w in words)
+            found.append(((st == "record", not in_title, st != "current", -count, _bytes(d.path), h.line_from),
+                          d, h))
+    found.sort(key=lambda f: f[0])
+    return [(d, h) for _, d, h in found]
+
+
+def cmd_search(root, args):
+    if not [w for w in args.words if w.strip()]:
+        raise UsageError("search: no words")
+    config = load_config(root)
+    errors = []
+    hits = search(config, docs(config, errors=errors), [w for w in args.words if w.strip()], args.status,
+                  args.kind)
+    _say_errors(errors)
+    for d, h in hits:
+        print(f'{d.path} "{h.text}" {h.line_from}-{h.line_to}')
+    return 0 if hits else 1
+
+
 # ---- the commands --------------------------------------------------------------------------------------------
 
 def _rel(root, arg):
@@ -2153,15 +2445,28 @@ def main(argv=None):
     p.add_argument("--write", action="store_true", help="write it into the doc instead of printing the diff")
     p.add_argument("--index", nargs=2, metavar=("FILE", "HEADING"), help="the section whose lines give summaries")
     p.add_argument("docs", nargs="+")
+    p = sub.add_parser("decisions", help="the owner's decisions, each with its places")
+    p.add_argument("--json", action="store_true", help="as JSON, each place with its sentence")
+    p.add_argument("--near", action="store_true", help="what almost matches the form, for a review")
+    p.add_argument("words", nargs="*", help="only entries holding every word")
+    p = sub.add_parser("stale", help="current pages whose covered code changed after `checked`")
+    p.add_argument("--json", action="store_true", help="as JSON")
+    p = sub.add_parser("search", help="sections holding every word, ranked")
+    p.add_argument("--status", choices=STATUSES, help="only pages of this status")
+    p.add_argument("--kind", choices=("doc", "record", "no_header"), help="only docs of this kind")
+    p.add_argument("words", nargs="*")
     args = ap.parse_args(argv)
     if args.cmd is None:
         ap.print_usage(sys.stderr)
         return 2
     try:
         root = find_root(pathlib.Path.cwd())
+        if args.cmd == "stale":
+            return cmd_stale(root, args)  # always exit 0: it says a refused config on stderr itself
         load_config(root)  # a repo that needs a newer docsx is refused by every command
         return {"map": cmd_map, "section": cmd_section, "head": cmd_head, "check": cmd_check,
-                "gen": cmd_gen, "propose": cmd_propose}[args.cmd](root, args)
+                "gen": cmd_gen, "propose": cmd_propose, "decisions": cmd_decisions, "stale": cmd_stale,
+                "search": cmd_search}[args.cmd](root, args)
     except (ConfigError, UsageError) as e:
         _say(str(e))
         return 2

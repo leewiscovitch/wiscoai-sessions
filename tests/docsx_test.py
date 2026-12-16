@@ -9,6 +9,7 @@ copy; `commands` adds a page with a by-hand section, a playbook and a fake tags 
 a temporary folder, so the fixture stays plain text.
     python3 tests/docsx_test.py        (from the repo root; tests/docsx_test.sh runs it for ./test)"""
 import datetime
+import json
 import importlib.machinery
 import importlib.util
 import os
@@ -224,7 +225,7 @@ class ConfigTest(unittest.TestCase):
 
 class CommandTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(run("--version"), (0, "5\n", ""))
+        self.assertEqual(run("--version"), (0, "6\n", ""))
 
     def test_usage(self):
         rc, out, err = run()
@@ -1482,6 +1483,262 @@ class ScalarTest(unittest.TestCase):
             d = parse(f"---\nsummary: {q}\nstatus: stale\nwhy: w\n---\n")
             self.assertEqual(d.header["summary"], s)
         self.assertEqual(dx.yaml_scalar('say "x": \\'), '"say \\"x\\": \\\\"')
+
+
+class GitRepo(unittest.TestCase):
+    """A git repo made in a temporary folder: `commit(date, files)` writes the files and commits them on that day."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name) / "repo"
+        self.root.mkdir()
+        git(self.root, "init", "-q", "-b", "main")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def commit(self, date, files):
+        for rel, text in files.items():
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-qm", f"on {date}", date=date)
+        p = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=self.root, capture_output=True, text=True)
+        return p.stdout.strip()
+
+    def docsx(self, *args):
+        rc, out, err = run(*args, cwd=self.root)
+        self.assertNotIn("Traceback", err)
+        return rc, out, err
+
+
+DEC_TOML = 'needs = 6\nrecords = ["docs/log/"]\n[decisions]\nwho = ["Ann", "Bo"]\n'
+DEC_ROADMAP = """---
+summary: The roadmap
+status: current
+checked: 2026-01-02
+covers: []
+---
+
+# Roadmap
+
+## Plans
+
+The order changed. We go on (Ann, 2026-01-02, with the coordinator: "yes,
+  both") as said. Next things.
+
+Kept (Bo, 2026-01-05: "keep it (for now)").
+
+```
+(Ann, 2026-01-09: "in a fence: not one")
+```
+
+Not ours (Cy, 2026-01-02: "no").
+"""
+DEC_DESIGN = """# Design
+
+## Answers
+
+(Ann, 2026-01-02: "yes, both")
+
+- Ann: "maybe later", said on 2026-01-07
+- A call (Ann, 2026-01-08, by mail) with no words
+- Named (Ann, 2026-01-06: "call it 'the "box"' then") at last
+- Only who and when (Ann, 2026-01-10), no near match
+"""
+DEC_LOG = """# A log entry
+
+## Done
+
+As agreed (Ann, 2026-01-02: "yes, both").
+"""
+
+
+class DecisionsTest(GitRepo):
+    """The same decision in three files (added roadmap, design, log, in that order) is one entry, its places oldest
+    file first; a `)` in the words, a `"` inside single quotes; fences and names not in `who` left out."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit("2026-01-03", {".docsx.toml": DEC_TOML, "docs/roadmap.md": DEC_ROADMAP})
+        self.commit("2026-01-04", {"docs/design.md": DEC_DESIGN})
+        self.commit("2026-01-05", {"docs/log/2026-01-05.md": DEC_LOG})
+
+    def test_lines(self):
+        rc, out, err = self.docsx("decisions")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(out.splitlines(), [
+            '2026-01-02  Ann: "yes, both"  docs/roadmap.md:12 "Plans"; docs/design.md:5 "Answers"; '
+            'docs/log/2026-01-05.md:5 "Done"',
+            '2026-01-05  Bo: "keep it (for now)"  docs/roadmap.md:15 "Plans"',
+            '2026-01-06  Ann: "call it \'the "box"\' then"  docs/design.md:9 "Answers"',
+        ])
+
+    def test_json(self):
+        rc, out, err = self.docsx("decisions", "--json")
+        self.assertEqual(rc, 0, out + err)
+        got = json.loads(out)
+        self.assertEqual(len(got), 3)
+        first = got[0]
+        self.assertEqual((first["who"], first["date"], first["words"]), ("Ann", "2026-01-02", "yes, both"))
+        self.assertEqual([p["path"] for p in first["places"]],
+                         ["docs/roadmap.md", "docs/design.md", "docs/log/2026-01-05.md"])
+        road = first["places"][0]
+        self.assertEqual(road["line"], 12)
+        self.assertEqual(road["heading"], "Plans")
+        self.assertEqual(road["how"], "with the coordinator")
+        self.assertEqual(road["sentence"],
+                         'We go on (Ann, 2026-01-02, with the coordinator: "yes, both") as said.')
+        self.assertIsNone(first["places"][1]["how"])
+
+    def test_words_filter(self):
+        rc, out, _ = self.docsx("decisions", "BOX")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertIn("box", out)
+
+    def test_near(self):
+        rc, out, err = self.docsx("decisions", "--near")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(out.splitlines(), [
+            'docs/design.md:7 "Answers": - Ann: "maybe later", said on 2026-01-07',
+            'docs/design.md:8 "Answers": - A call (Ann, 2026-01-08, by mail) with no words',
+        ])
+
+    def test_no_who_is_usage(self):
+        (self.root / ".docsx.toml").write_text("needs = 6\n")
+        rc, _, err = self.docsx("decisions")
+        self.assertEqual(rc, 2)
+        self.assertIn("[decisions] who", err)
+
+    def test_bad_who(self):
+        (self.root / ".docsx.toml").write_text('[decisions]\nwho = "Ann"\n')
+        rc, _, err = self.docsx("decisions")
+        self.assertEqual(rc, 2)
+        self.assertIn("who", err)
+
+
+def page(checked, covers, status="current"):
+    head = f"---\nsummary: A page\nstatus: {status}\n"
+    if status == "stale":
+        head += "why: behind\n"
+    return head + f"checked: {checked}\ncovers: [{', '.join(covers)}]\n---\n\n# A page\n"
+
+
+class StaleTest(GitRepo):
+    """a.md (checked 02-01): `tools/deploy` changed 03-01, listed (28 days); its `roles/web/` changed 01-20, before
+    `checked`. b.md (checked 01-01): `roles/web/` changed 01-20, but b.md itself changed 01-25: not listed. e.md
+    (checked 01-10): `roles/web/` 01-20, 10 days. A proposed `checked`, a stale page and a record: never listed."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit("2026-01-05", {
+            "roles/web/main.yml": "x\n", "tools/deploy": "x\n", ".docsx.toml": 'records = ["docs/log/"]\n',
+            "docs/a.md": page("2026-02-01", ["roles/web/", "tools/deploy"]),
+            "docs/b.md": page("2026-01-01", ["roles/web/"]),
+            "docs/e.md": page("2026-01-10", ["roles/web/"]),
+            "docs/p.md": page("2026-01-01 # proposed", ["tools/deploy"]),
+            "docs/s.md": page("2026-01-01", ["tools/deploy"], status="stale"),
+            "docs/log/l.md": "# Log\n\ncovers: tools/deploy\n",
+        })
+        self.web = self.commit("2026-01-20", {"roles/web/main.yml": "y\n"})
+        self.commit("2026-01-25", {"docs/b.md": page("2026-01-01", ["roles/web/"]) + "\nMore.\n"})
+        self.deploy = self.commit("2026-03-01", {"tools/deploy": "y\n"})
+
+    def test_lines(self):
+        rc, out, err = self.docsx("stale")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(out.splitlines(), [
+            f"docs/a.md  tools/deploy  {self.deploy}  28",
+            f"docs/e.md  roles/web/  {self.web}  10",
+        ])
+
+    def test_json(self):
+        rc, out, _ = self.docsx("stale", "--json")
+        self.assertEqual(rc, 0)
+        got = json.loads(out)
+        self.assertEqual(got[0], {"path": "docs/a.md", "covers": "tools/deploy", "commit": self.deploy,
+                                  "date": "2026-03-01", "checked": "2026-02-01", "days": 28})
+        self.assertEqual(len(got), 2)
+
+    def test_not_git_exit_0(self):
+        shutil.rmtree(self.root / ".git")
+        rc, out, err = self.docsx("stale")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("not a git repo", err)
+
+    def test_newer_needs_still_exit_0(self):
+        (self.root / ".docsx.toml").write_text("needs = 99\n")
+        rc, out, err = self.docsx("stale")
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("needs docsx 99", err)
+
+    def test_bad_file_still_exit_0(self):
+        (self.root / "docs/bad.md").write_bytes(b"# Bad\r\n")
+        rc, out, err = self.docsx("stale")
+        self.assertEqual(rc, 0)
+        self.assertIn("CRLF", err)
+        self.assertEqual(len(out.splitlines()), 2)
+
+
+SEARCH_NET = """---
+summary: Net
+status: current
+checked: 2026-01-01
+covers: []
+---
+
+# Net
+
+## Routers
+
+The routers hold the firewall.
+
+## DNS
+
+Firewall, firewall rules for dns.
+
+## Firewall rules
+
+x
+"""
+SEARCH_FW = "---\nsummary: Fw\nstatus: stale\nwhy: behind\n---\n\n# Fw\n\n## Firewall\n\nThe rules.\n"
+SEARCH_LOG = "# Log\n\n## Firewall\n\nFirewall rules, firewall rules, rules.\n"
+SEARCH_README = "# Readme\n\nfirewall rules here, before any section.\n"
+
+
+class SearchTest(GitRepo):
+    def setUp(self):
+        super().setUp()
+        self.commit("2026-01-05", {".docsx.toml": 'records = ["docs/log/"]\n', "docs/net.md": SEARCH_NET,
+                                   "docs/fw.md": SEARCH_FW, "docs/log/x.md": SEARCH_LOG,
+                                   "README.md": SEARCH_README})
+
+    def test_order(self):
+        rc, out, err = self.docsx("search", "firewall", "RULES")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(out.splitlines(), [
+            'docs/net.md "Firewall rules" 18-20',
+            'docs/fw.md "Firewall" 9-11',
+            'docs/net.md "DNS" 14-17',
+            'README.md "Readme" 1-3',
+            'docs/log/x.md "Firewall" 3-5',
+        ])
+
+    def test_status_and_kind(self):
+        rc, out, _ = self.docsx("search", "--status", "stale", "firewall")
+        self.assertEqual(out.splitlines(), ['docs/fw.md "Firewall" 9-11'])
+        rc, out, _ = self.docsx("search", "--kind", "record", "firewall")
+        self.assertEqual(out.splitlines(), ['docs/log/x.md "Firewall" 3-5'])
+
+    def test_nothing_found(self):
+        rc, out, _ = self.docsx("search", "nowhere")
+        self.assertEqual((rc, out), (1, ""))
+
+    def test_no_words_is_usage(self):
+        self.assertEqual(self.docsx("search")[0], 2)
 
 
 if __name__ == "__main__":

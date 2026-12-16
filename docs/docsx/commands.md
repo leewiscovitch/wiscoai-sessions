@@ -1,8 +1,9 @@
 # `docsx`: the commands
 
-The contract of `bin/docsx` (version 5): each command, what it prints, its exit codes, the repo's settings
+The contract of `bin/docsx` (version 6): each command, what it prints, its exit codes, the repo's settings
 (`.docsx.toml`), the known list (`.docsx-known`), how a section reference is read, how a table is held
-against the code (`facts`) and how a by-hand command is read (`commands`). The script's head carries
+against the code (`facts`), how a by-hand command is read (`commands`), and the readers `decisions`, `stale` and
+`search`. The script's head carries
 the same rules in short; its tests are `tests/docsx_test.py`. The rule for sessions is `rules/docs.md`.
 
 `docsx` is one Python file, standard library only, Python 3.11 or newer. It runs from anywhere inside a repo: the
@@ -49,7 +50,10 @@ first line `---` followed by prose is a horizontal rule, not a header.
 | `docsx check [--full] [--list] [--only <c>[,<c>]] [--write-known]` (the checks: `header`, `links`, `refs`, `gen`, `facts`, `commands`) | one line per failure, `<check> <path>: <what>`, only those not in `.docsx-known`; a fixed known line as `known <path>: fixed, take it out: <check> <what>`; last `docsx check: ok (<m> known)` or `docsx check: failed: <n> new (<m> known)` | 0 nothing new; 1 a new failure or a fixed known line (`--full`: any failure) |
 | `docsx gen [--check]` | nothing; the block of `[gen] file` written between its markers, and each generated table (below) between its own. `--check`: a unified diff for each that differs | 0; 1 one differs (`--check`); 2 no `[gen] file` and no generated table, no markers, a `[[facts]]` entry that cannot be done |
 | `docsx propose [--write] [--index <file> "<Heading>"] <doc>...` | for each doc with no header, a unified diff (`--- a/<path>`, `+++ b/<path>`) adding it; `--write`: written, one line `<path>: header written` each. A doc left as it is is a line on stderr | 0; 1 a doc cannot be read (the others still done); 3 a doc, the index file or its heading not there (nothing done) |
-| `docsx --version` | a whole number (`5`) | 0 |
+| `docsx decisions [--json] [--near] [<words>...]` | one line per decision (below, "Decisions"): `<date>  <Name>: "<words>"  <path>:<line> "<Heading>"[; ...]`, its places oldest file first; `<words>`: only entries holding each (case ignored; the words, a place's path, sentence or how). `--json`: a list of `{who, date, words, places: [{path, line, heading, how, sentence}]}`. `--near`: what almost matches, `<path>:<line> "<Heading>": <the line>` (`--json`: `{path, line, heading, text}`) | 0; 1 a file cannot be read (said on stderr, the rest printed); 2 no `[decisions] who` |
+| `docsx stale [--json]` | one line per current page whose code changed after it was checked (below, "Stale pages"): `<path>  <covers-path>  <commit>  <days>`, the most days first. `--json`: `{path, covers, commit, date, checked, days}` | always 0 (a warning, never a failure: a refused `.docsx.toml`, a file that cannot be read, no git, each said on stderr) |
+| `docsx search [--status <s>] [--kind <k>] <words>...` | one line per section holding every word, `<path> "<Heading>" <from>-<to>` (the section's lines as `map` gives them), ranked (below, "Search"). `--status`: `current`, `record` or `stale` (a record folder's file is `record`); `--kind`: `doc`, `record` (a record folder's) or `no_header` | 0 found; 1 nothing found; 2 no words |
+| `docsx --version` | a whole number (`6`) | 0 |
 
 Every command: 2 for a command line it cannot do, a `.docsx.toml` it cannot read or one that `needs` a newer
 `docsx`, a `[names] hosts` or `[commands] tags` command that fails, a `[commands]` key it does not know, or a `[[facts]]` entry that cannot be done (a bad key, its
@@ -117,6 +121,7 @@ a typo would otherwise do nothing.
 | `[names] places` | the places a fence's `host=` may name beside the hosts and groups (`laptop`, `target`, `any`) | `[]` |
 | `[[facts]]` | one entry per table held against the code: the keys in "Facts from code" | `[]` |
 | `[commands]` | the check `commands` taken on, and how a tagged fence's lines are checked: the keys in "By-hand commands" | none: `commands` not checked |
+| `[decisions] who` | the names whose decisions `decisions` collects, a list (`["<owner>"]`) | none: `decisions` exits 2 |
 | `[site]` | read by a later version (the site) | |
 
 ## `.docsx-known`
@@ -279,3 +284,38 @@ commands docs/run.md: "Setup by hand": netx: no such tool in tools/ nor elsewher
 The cost: the `[names] hosts` command is the header check's, run once; the lines themselves are read in a
 fraction of a second. A `tags` command runs once per playbook named with `--tags`: an `ansible-playbook
 --list-tags` takes seconds, so a repo with a tight budget leaves `tags` out.
+
+## Decisions
+
+An owner's decision is written where it is made, in one form: `(<Name>, <yyyy-mm-dd>[, <how>]: "<the words>")`,
+`<Name>` one of `[decisions] who`, `<how>` anything without `:`, `"`, `(` or `)` (`with the coordinator`, `to
+the coordinator`). The words run to the first `")`: a `)` inside them (`"keep it (for now)"`) or a `"` not followed
+by `)` (`"call it 'the "box"' then"`) is part of them. Every doc is read, records and `no_header` docs too, outside
+the header and the fences; a decision may wrap over lines within its paragraph, list item or table row, and its
+words are kept with the whitespace collapsed. The same name, date and words in several places is one entry; its
+places are sorted by the file's first commit (git's oldest add; a file git has not, last), then path and line; the
+entries by date, name, then their first place. Each place has the nearest heading above it and the sentence it
+stands in (from after the last `. `, `! ` or `? ` before it to the next such end, within its paragraph).
+
+`--near` lists what almost matches, for a review: a line holding `<Name>: "` and a date elsewhere in it, or
+`<Name>, <date>` followed by `,` or `:` (a how, or words without quotes), outside every full match. A bare
+`(<Name>, <date>)` is an attribution with no words, not a near match. Why only these two: they are the forms a
+session writes when it means a decision and slips; the list is a review's input, not a check.
+
+## Stale pages
+
+`git log` and no more. For each current page (a header with `status: current`, not in a record folder) whose
+`checked` is a date not marked `# proposed`: the newest commit touching a path under its `covers` (a file as
+written, a folder ending in `/` everything under it, deleted files too); listed when that commit's date (the
+committer's, the day it reached the branch) is after `checked` and the commit is later than the page's own last
+commit. `<days>` is the commit's date less `checked`: how far the code ran ahead of the page. A page changed after
+the code is not listed (whoever changed it had the code in front of them); a page looked at and found right gets
+today's `checked`, and leaves the list. Never a failure: code changes all day, and most changes leave the page true.
+
+## Search
+
+A section here is a heading's own text, up to the next heading of any level (so a parent does not match by its
+children's words). It matches when its heading or its text holds every word (case ignored, as substrings; a quoted
+argument is one word). Ranked: a word in the heading first; then a current page; then by how often the words
+stand in it; then path and line. Records (a record folder's file or `status: record`) come last whatever else. The
+printed range is the whole section, as `map` and `section` give it.
