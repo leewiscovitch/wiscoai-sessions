@@ -172,7 +172,6 @@ What it carries and why:
   read; elsewhere the folder is walked. Docs are sorted by the bytes of their path (no locale).
 """
 import argparse
-import concurrent.futures
 import dataclasses
 import datetime
 import difflib
@@ -185,9 +184,7 @@ import shlex
 import subprocess
 import sys
 import tomllib
-import urllib.error
 import urllib.parse
-import urllib.request
 
 VERSION = 7
 
@@ -1143,6 +1140,8 @@ def http_links(doc):
 
 def _ask(url, method):
     """The HTTP status of one request (redirects followed), or None when there is no answer."""
+    import urllib.error  # here, not at the top: ssl and http.client cost every plain check 0.15 s
+    import urllib.request
     req = urllib.request.Request(url, method=method, headers={"User-Agent": f"docsx/{VERSION} (a docs link check)"})
     try:
         with urllib.request.urlopen(req, timeout=WEB_TIMEOUT) as r:
@@ -1165,6 +1164,7 @@ def web_status(url):
 
 def fetch_all(urls, fetch=None):
     """{url: fetch(url)} for each URL, at most WEB_JOBS at once."""
+    import concurrent.futures  # here, not at the top: only the nightly's checks need it
     fetch = fetch or web_status
     with concurrent.futures.ThreadPoolExecutor(max_workers=WEB_JOBS) as pool:
         return dict(zip(urls, pool.map(fetch, urls)))
