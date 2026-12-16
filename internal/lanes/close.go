@@ -2,6 +2,7 @@ package lanes
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/leewiscovitch/wiscoai-sessions/internal/board"
 	"github.com/leewiscovitch/wiscoai-sessions/internal/exit"
+	"github.com/leewiscovitch/wiscoai-sessions/internal/gitx"
 	"github.com/leewiscovitch/wiscoai-sessions/internal/kv"
 )
 
@@ -148,18 +150,150 @@ func closeReasons(lane, repo string) ([]string, error) {
 		if _, err := gnet(repo, "fetch", "-q", "origin", "+refs/heads/"+lane+":refs/remotes/origin/"+lane); err != nil {
 			return nil, exit.New(exit.Failed, "git fetch origin %s failed", lane)
 		}
-		out, _ := g(repo, "cherry", "main", "refs/remotes/origin/"+lane)
-		n := 0
-		for _, l := range strings.Split(out, "\n") {
-			if strings.HasPrefix(l, "+") {
-				n++
-			}
+		sup, real, err := supersededCommits(repo, "refs/remotes/origin/"+lane)
+		if err != nil {
+			return nil, err
 		}
-		if n > 0 {
-			why = append(why, fmt.Sprintf("pushed: %d commit(s) of origin/%s not on main", n, lane))
+		if len(real) > 0 {
+			line := fmt.Sprintf("pushed: %d commit(s) of origin/%s not on main: %s", len(real), lane,
+				strings.Join(real, ", "))
+			if len(sup) > 0 {
+				line += fmt.Sprintf("; %d superseded (their files' content is in main's history)", len(sup))
+			}
+			why = append(why, line, fmt.Sprintf("  look: git -C %s log -p main..origin/%s; if none of it is wanted: "+
+				"git -C %s push origin --delete %s, then lanex close %s", repo, lane, repo, lane, lane))
+		} else if len(sup) > 0 {
+			superseded[lane] = sup
 		}
 	}
 	return why, nil
+}
+
+// superseded holds, between closeReasons and removeLane, the short hashes of a lane's pre-rebase copies on
+// origin/<lane>: said when the branch is removed.
+var superseded = map[string][]string{}
+
+// supersededCommits classifies each commit git cherry marks "+" (not on main by patch) as bin/lanex's superseded()
+// does: superseded when every file it changed is on main all the same (in main's history since the commit's merge
+// base: a commit changing that file by the same patch, or leaving it with the very content the commit left, or the
+// commit deleted it and main does not hold it); else real, "<short> (<files>)". Why: a lane rebased by merge and
+// edited after keeps its pre-rebase copies on origin/<lane>, each "+" to git cherry though main holds every file
+// in a newer form (lane netbox, 2026-12-16). A commit with no parent is always real.
+func supersededCommits(repo, ref string) (sup, real []string, err error) {
+	out, err := g(repo, "cherry", "main", ref)
+	if err != nil {
+		return nil, nil, exit.New(exit.Failed, "git cherry main %s failed", ref)
+	}
+	for _, l := range strings.Split(out, "\n") {
+		c, ok := strings.CutPrefix(l, "+ ")
+		if !ok {
+			continue
+		}
+		short, _ := g(repo, "rev-parse", "--short", c)
+		short = strings.TrimSpace(short)
+		bad := notOnMain(repo, c)
+		if len(bad) == 0 {
+			sup = append(sup, short)
+			continue
+		}
+		files := bad
+		if len(bad) > 5 {
+			files = append(append([]string{}, bad[:5]...), fmt.Sprintf("and %d more", len(bad)-5))
+		}
+		real = append(real, short+" ("+strings.Join(files, " ")+")")
+	}
+	return sup, real, nil
+}
+
+// notOnMain: the files commit c changed that main's history does not hold as c left them (see supersededCommits).
+func notOnMain(repo, c string) []string {
+	if _, err := g(repo, "rev-parse", "-q", "--verify", c+"^"); err != nil {
+		return []string{"(no parent)"}
+	}
+	b, err := g(repo, "merge-base", "main", c)
+	if err != nil {
+		return []string{"(no merge base)"}
+	}
+	rng := strings.TrimSpace(b) + "..main"
+	list, err := g(repo, "diff-tree", "--no-commit-id", "--no-renames", "-r", "--name-status", c+"^", c)
+	if err != nil {
+		return []string{"(git diff-tree failed)"}
+	}
+	var bad []string
+	for _, l := range strings.Split(strings.TrimRight(list, "\n"), "\n") {
+		st, f, ok := strings.Cut(l, "\t")
+		if !ok {
+			continue
+		}
+		if samePatch(repo, c, rng, f) {
+			continue
+		}
+		if st == "D" {
+			if _, err := g(repo, "cat-file", "-e", "main:"+f); err != nil {
+				continue
+			}
+		} else if sameBlob(repo, c, rng, f) {
+			continue
+		}
+		bad = append(bad, f)
+	}
+	return bad
+}
+
+// samePatch: a commit of rng changes f by the same patch as c (patch-id of f's diff alone).
+func samePatch(repo, c, rng, f string) bool {
+	d, err := g(repo, "diff", "--no-renames", c+"^", c, "--", f)
+	if err != nil || d == "" {
+		return false
+	}
+	want := patchIDs(repo, d)
+	if len(want) != 1 {
+		return false
+	}
+	lg, err := g(repo, "log", "--no-renames", "-p", "--format=commit %H", rng, "--", f)
+	if err != nil {
+		return false
+	}
+	for _, id := range patchIDs(repo, lg) {
+		if id == want[0] {
+			return true
+		}
+	}
+	return false
+}
+
+// patchIDs: git patch-id --stable of a diff or a log -p, the first field of each line.
+func patchIDs(repo, text string) []string {
+	out, err := gitx.RunIn(context.Background(), repo, nil, text, "patch-id", "--stable")
+	if err != nil {
+		return nil
+	}
+	var ids []string
+	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+		if id, _, ok := strings.Cut(l, " "); ok {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// sameBlob: a commit of rng leaves f with the content c left it (the same blob).
+func sameBlob(repo, c, rng, f string) bool {
+	blob, err := g(repo, "rev-parse", c+":"+f)
+	if err != nil {
+		return false
+	}
+	blob = strings.TrimSpace(blob)
+	raw, err := g(repo, "log", "--no-renames", "--raw", "--no-abbrev", "--format=", rng, "--", f)
+	if err != nil {
+		return false
+	}
+	for _, l := range strings.Split(raw, "\n") {
+		if fs := strings.Fields(l); len(fs) >= 4 && fs[3] == blob {
+			return true
+		}
+	}
+	return false
 }
 
 // pushedBranch: origin exists and has the lane's branch.
@@ -188,6 +322,10 @@ func removeLane(lane, repo string) error {
 		}
 	}
 	if pushedBranch(repo, lane) {
+		if sup := superseded[lane]; len(sup) > 0 {
+			fmt.Fprintf(os.Stderr, "lanex: origin/%s: %d commit(s) not on main by patch are superseded, each file's "+
+				"content in main's history: %s\n", lane, len(sup), strings.Join(sup, " "))
+		}
 		if _, err := gnet(repo, "push", "-q", "origin", "--delete", lane); err != nil {
 			return exit.New(exit.Failed, "git push origin --delete %s failed", lane)
 		}

@@ -26,7 +26,8 @@
 #                              merge lock: pull --rebase and push; no check; refused when the checkout is dirty
 #   lanex close [<lane>]       remove the worktree, the branch and the lane; refused, each reason named, while it
 #                              holds a claim, is dirty, holds ignored files, is off its branch or mid-rebase, or has
-#                              commits not on main (also on origin/<lane>, removed with it); run from outside the worktree. Ignored files matching a line of the
+#                              commits not on main (also on origin/<lane>, removed with it; a pre-rebase copy whose every file
+#                              main holds is superseded, said, not refused: superseded()); run from outside the worktree. Ignored files matching a line of the
 #                              main checkout's .lanex/disposable (globs: what .lanex/open makes) are removed with it
 #   lanex coordinator set <session-id> [--note "<text>"]   write the current coordinator (session, time, host, note);
 #                              the one before it is kept as history
@@ -366,6 +367,41 @@ lane_paths() {
   [ "$wt" = "$repo-$1" ] || die 3 "lane $1: its worktree= is '$wt', not $repo-$1; fix $home/lanes/$1 by hand"
 }
 
+# superseded <repo> <ref>: classifies each commit git cherry marks + (not on main by patch): one line "<sha> ok" when
+# every file it changed is on main all the same, else "<sha> <file> <file>..." (the files main never held so).
+# A file is on main when, in main's history since the commit's merge base with main, a commit changes that file by
+# the same patch (patch-id of that file's diff alone), or leaves it with the very content the commit left (its
+# blob), or the commit deleted it and main does not hold it. Why: a lane rebased by lanex merge and edited after
+# keeps its pre-rebase copies on origin/<lane> (a session merged it in), each "+" to git cherry though main holds
+# every file in a newer form (lane netbox, 2026-12-16: 10 such commits). A commit with no parent: never ok.
+superseded() {
+  local repo=$1 ref=$2 c base st f pid bad blob
+  git -C "$repo" cherry main "$ref" | sed -n 's/^+ //p' | while read -r c; do
+    if ! git -C "$repo" rev-parse -q --verify "$c^" > /dev/null; then
+      echo "$c (no parent)"
+      continue
+    fi
+    base=$(git -C "$repo" merge-base main "$c") || { echo "$c (no merge base)"; continue; }
+    bad=''
+    while IFS=$'\t' read -r st f; do
+      pid=$(git -C "$repo" diff --no-renames "$c^" "$c" -- "$f" | git patch-id --stable | cut -d' ' -f1)
+      if [ -n "$pid" ] && git -C "$repo" log --no-renames -p --format='commit %H' "$base..main" -- "$f" |
+        git patch-id --stable | cut -d' ' -f1 | grep -qxF "$pid"; then
+        continue
+      fi
+      if [ "$st" = D ]; then
+        git -C "$repo" cat-file -e "main:$f" 2> /dev/null || continue
+      else
+        blob=$(git -C "$repo" rev-parse "$c:$f")
+        git -C "$repo" log --no-renames --raw --no-abbrev --format= "$base..main" -- "$f" |
+          awk '{print $4}' | grep -qxF "$blob" && continue
+      fi
+      bad+=" $f"
+    done < <(git -C "$repo" diff-tree --no-commit-id --no-renames -r --name-status "$c^" "$c")
+    echo "$c${bad:- ok}"
+  done
+}
+
 # dirty <dir>: prints its changed and untracked files, one per line; empty when clean
 dirty() { git -C "$1" status --porcelain --untracked-files=all 2>/dev/null | cut -c4-; }
 
@@ -614,7 +650,7 @@ cmd_push() {
 
 cmd_close() {
   need_home
-  local lane repo wt t why='' files here w
+  local lane repo wt t why='' files here w nsup=0
   lane=$(lane_arg "$@") || exit $?
   lane_paths "$lane"
   if [ -d "$wt" ]; then
@@ -652,8 +688,28 @@ cmd_close() {
     git -C "$repo" ls-remote --exit-code --heads origin "$lane" > /dev/null 2>&1; then
     pushed=1
     git -C "$repo" fetch -q origin "+refs/heads/$lane:refs/remotes/origin/$lane" || die 3 "git fetch origin $lane failed"
-    t=$(git -C "$repo" cherry main "refs/remotes/origin/$lane" | grep -c '^+')
-    [ "$t" -eq 0 ] || why+="pushed: $t commit(s) of origin/$lane not on main"$'\n'
+    # not on main by patch: each commit looked at by its files; pre-rebase copies whose every file main holds are
+    # superseded (said, then removed with the branch); any other is real work and refuses the close
+    local sup='' real='' nreal=0 c rest files more
+    while read -r c rest; do
+      [ -n "$c" ] || continue
+      if [ "$rest" = ok ]; then
+        sup+=" $(git -C "$repo" rev-parse --short "$c")"
+        nsup=$((nsup + 1))
+      else
+        read -ra more <<< "$rest"
+        files=${more[*]:0:5}
+        [ "${#more[@]}" -le 5 ] || files+=" and $((${#more[@]} - 5)) more"
+        real+="${real:+, }$(git -C "$repo" rev-parse --short "$c") ($files)"
+        nreal=$((nreal + 1))
+      fi
+    done < <(superseded "$repo" "refs/remotes/origin/$lane")
+    if [ "$nreal" -gt 0 ]; then
+      why+="pushed: $nreal commit(s) of origin/$lane not on main: $real"
+      [ "$nsup" -eq 0 ] || why+="; $nsup superseded (their files' content is in main's history)"
+      why+=$'\n'
+      why+="  look: git -C $repo log -p main..origin/$lane; if none of it is wanted: git -C $repo push origin --delete $lane, then lanex close $lane"$'\n'
+    fi
   fi
   [ -z "$why" ] || { printf 'lanex: lane %s not closed:\n%s' "$lane" "$why" >&2; exit 1; }
   if [ -d "$wt" ]; then
@@ -666,6 +722,7 @@ cmd_close() {
     git -C "$repo" branch -q -D "$lane" >&2 || die 3 "git branch -D $lane failed"
   fi
   if [ -n "$pushed" ]; then
+    [ "$nsup" -eq 0 ] || echo "lanex: origin/$lane: $nsup commit(s) not on main by patch are superseded, each file's content in main's history:$sup" >&2
     git -C "$repo" push -q origin --delete "$lane" >&2 || die 3 "git push origin --delete $lane failed"
   fi
   rm -f "$home/lanes/$lane" "$home/checks/$lane" || die 3 "cannot remove the lane file of $lane"

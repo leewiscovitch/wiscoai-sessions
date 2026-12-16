@@ -243,8 +243,9 @@ board. Every message is on stderr.
 
 ### `lanex close [<lane>]` (also `--lane <lane>`)
 
-Removes the worktree, the branch (on `origin` too) and the lane. Prints nothing. Run from outside the worktree.
-Refused, every reason on its own line after `lanex: lane <lane> not closed:`, exit 1:
+Removes the worktree, the branch (on `origin` too) and the lane. Prints nothing, but for the superseded copies
+below. Run from outside the worktree. Refused, every reason on its own line after `lanex: lane <lane> not closed:`,
+exit 1:
 
 ```
 claim held: <thing> (lanex release <thing>)
@@ -253,8 +254,22 @@ elsewhere: <worktree> is not on branch <lane> (git -C <worktree> switch <lane>)
 unfinished: a <rebase|MERGE_HEAD> stopped in <worktree>
 ignored files that close would delete: <file>, <file>
 unmerged: <n> commit(s) of <lane> not on main (lanex merge <lane>)
-pushed: <n> commit(s) of origin/<lane> not on main
+pushed: <n> commit(s) of origin/<lane> not on main: <sha> (<file> <file>), <sha> (...)[; <m> superseded (their files' content is in main's history)]
+  look: git -C <repo> log -p main..origin/<lane>; if none of it is wanted: git -C <repo> push origin --delete <lane>, then lanex close <lane>
 ```
+
+**`origin/<lane>` and a rebase** (lane stability, 2026-12-16). `lanex merge` rebases, so `origin/<lane>` is
+compared with main by patch (`git cherry main origin/<lane>`). A commit marked `+` there is then looked at file by
+file, in main's history since that commit's merge base with main: a file is on main when a commit there changes it
+by the same patch (`git patch-id --stable` of that file's diff alone), or leaves it with the very content the
+commit left (the same blob), or the commit deleted it and main does not hold it. A commit whose every file is on
+main is a **superseded** pre-rebase copy (a lane rebased, then edited later, and its old tip merged back into
+`origin/<lane>`; lane netbox's close found 10, each file on main in a newer form, and the owner deleted the branch
+by hand). Only superseded copies: the close goes on and says so on stderr, `lanex: origin/<lane>: <m> commit(s)
+not on main by patch are superseded, each file's content in main's history: <sha> <sha>`. Any other commit
+(a file main never held so, a commit with no parent) is real work: refused as above, each such commit with at most
+five of its files, and the two commands for the owner. Conservative: content main had and then changed counts as
+seen; anything else refuses.
 
 Ignored files matching a line of the main checkout's `.lanex/disposable` (globs) are removed with the worktree.
 From inside the worktree: exit 1, `lanex: run close from outside <worktree>`. git failed: exit 3.

@@ -195,6 +195,54 @@ git -C "$origin" show-ref --verify --quiet refs/heads/twelve || miss "close_push
 git -C "$repo" push -q origin --delete twelve
 is 0 "$lanex" close twelve
 
+# close_pushed_superseded: origin/<lane> holds pre-rebase copies whose content main holds under other commits (taken
+# in one commit, then edited later): git cherry counts them, but nothing would be lost; close says so and removes it
+# (lane netbox, 2026-12-16: 10 such commits, the branch deleted by hand)
+wt=$("$lanex" open supa --repo "$repo")
+commit "$wt" a13 "v1"
+commit "$wt" b13 "v1"
+git -C "$wt" push -q -u origin supa
+git -C "$other" pull -q --rebase origin main
+printf 'v1\n' > "$other/a13"
+printf 'v1\n' > "$other/b13"
+git -C "$other" add a13 b13
+git -C "$other" commit -q -m "supa's work, taken in one"
+commit "$other" a13 "v2, edited later"
+git -C "$other" push -q origin main
+git -C "$wt" fetch -q origin
+git -C "$wt" reset -q --hard origin/main
+git -C "$repo" pull -q --ff-only origin main  # as lanex merge leaves it
+is 0 "$lanex" close supa
+has "superseded" close_pushed_superseded
+has "2 commit(s)" close_pushed_superseded
+git -C "$origin" show-ref --verify --quiet refs/heads/supa && miss "close_pushed_superseded: origin branch left"
+
+# close_pushed_superseded_and_real: one copy superseded, one commit whose content main never held: refused, the real
+# one named with its files, the commands for the owner; nothing removed
+wt=$("$lanex" open supb --repo "$repo")
+commit "$wt" a14 "v1"
+commit "$wt" b14 "only here"
+git -C "$wt" push -q -u origin supb
+git -C "$other" pull -q --rebase origin main
+printf 'v1\n' > "$other/a14"
+printf 'x\n' > "$other/c14"
+git -C "$other" add a14 c14
+git -C "$other" commit -q -m "a14 taken with more"
+git -C "$other" push -q origin main
+git -C "$wt" fetch -q origin
+git -C "$wt" reset -q --hard origin/main
+git -C "$repo" pull -q --ff-only origin main  # as lanex merge leaves it
+real=$(git -C "$origin" rev-parse --short supb)
+is 1 "$lanex" close supb
+has "pushed: 1 commit(s) of origin/supb not on main" close_pushed_superseded_and_real
+has "$real (b14)" close_pushed_superseded_and_real
+has "1 superseded" close_pushed_superseded_and_real
+has "push origin --delete supb" close_pushed_superseded_and_real
+git -C "$origin" show-ref --verify --quiet refs/heads/supb || miss "close_pushed_superseded_and_real: origin branch removed"
+[ -d "$wt" ] || miss "close_pushed_superseded_and_real: worktree removed"
+git -C "$repo" push -q origin --delete supb
+is 0 "$lanex" close supb
+
 # tag_does_not_hide_branch: a tag named like the lane
 wt=$("$lanex" open seven --repo "$repo")
 git -C "$repo" update-ref refs/tags/seven main
