@@ -58,6 +58,8 @@ if name == "sbatch":
 if name == "claude":
     with open(rec / "claude.env", "a") as f:
         f.write(json.dumps({"cwd": os.getcwd(), "stdin_tty": os.isatty(0)}) + "\n")
+    with open(rec / "claude.genv", "a") as f:
+        f.write(json.dumps({k: v for k, v in os.environ.items() if k.startswith("GIT_")}) + "\n")
 rules = json.loads(pathlib.Path(os.environ["FAKE_RULES"]).read_text()).get(name, [])
 joined = " ".join(args)
 for r in rules:
@@ -3727,6 +3729,418 @@ class Jobx(unittest.TestCase):
         r = self.cchain(plan=CPLAN.replace("Touches: host box-1", "Touches: host `box-1`"))
         self.assertEqual(r.returncode, 0, r.stderr)
 
+
+    # == jobx ask: a question as a small read-only job (the lab's credit plan, Task 9) ============================
+    QUESTION = 'which node is "admin" on?\nsay it $(touch /tmp/pwned) `id`; and why'
+
+    def ask(self, *args, **kw):
+        r = self.jobx("ask", *args, **kw)
+        return r
+
+    def ask_key(self, *args, question="which node is admin on", **block):
+        if block:
+            self.set_conf(credit={**self.CREDIT_RUN, **block})
+        r = self.ask(question, *args)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        job = self.submitted()[-1]
+        key = self.key_of(job)
+        self.clear_rec()
+        return job, key
+
+    def ask_spec(self, key):
+        return json.loads((self.rulesdir / f"{key}.job.json").read_text())
+
+    def ask_settings(self, key):
+        return json.loads((self.rulesdir / f"{key}.json").read_text())
+
+    def ask_wt(self):
+        return self.repos / "repo-ask"
+
+    def test_ask_submits_one_claude_job_not_held(self):
+        r = self.ask(self.QUESTION)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.submitted(), [1001])
+        self.assertEqual(self.holds(), [])
+        args = json.loads((self.rec / "sbatch.1001.args").read_text())
+        self.assertNotIn("--hold", args)
+        script = self.script(1001)
+        self.assertIn("#SBATCH --job-name=ask:which-node-is-admin-on", script)
+        self.assertIn("#SBATCH --time=15", script)                  # 10 minutes and the margin
+        self.assertIn("#SBATCH --licenses=session:1", script)
+        self.assertNotIn("pwned", script)                           # the question never reaches the batch script
+        self.assertNotIn("admin", script.split("--job-name=")[1].split("\n", 1)[1])
+        key = self.key_of(1001)
+        spec = self.ask_spec(key)
+        self.assertEqual((spec["kind"], spec["model"], spec["mode"], spec["profile"], spec["credit"]),
+                         ("ask", "sonnet", "dontAsk", "ask", "default"))
+        self.assertEqual(spec["question"], self.QUESTION)            # kept whole, root's
+        self.assertEqual(spec["name"], "ask:which-node-is-admin-on")
+        idx = json.loads((self.state / "jobs/1001.json").read_text())
+        self.assertEqual((idx["kind"], idx["model"], idx["name"], idx["held"]),
+                         ("ask", "sonnet", "ask:which-node-is-admin-on", False))
+        self.assertIn("1001", r.stdout)
+        self.assertEqual(self.calls("lanex"), [])
+        self.assertEqual(self.calls("lanex-chain"), [])
+
+    def test_ask_name_of_odd_words(self):
+        for q, name in (("$(rm -rf /)\n#SBATCH --x", "ask:rm-rf-SBATCH-x"), ("???", "ask:question"),
+                        ("a " * 40, "ask:a-a-a-a-a")):
+            self.rules = {}
+            self.write_rules()
+            r = self.ask(q)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f"#SBATCH --job-name={name}\n", self.script(self.submitted()[-1]), q)
+
+    def test_ask_flags(self):
+        r = self.ask("q", "--model", "opus", "--plan")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        spec = self.ask_spec(self.key_of(1001))
+        self.assertEqual((spec["model"], spec["credit"]), ("opus", "no"))
+        self.assertIn("#SBATCH --licenses=session:1,opus:1", self.script(1001))
+        r = self.ask("q", "--credit")
+        self.assertEqual(self.ask_spec(self.key_of(1002))["credit"], "yes")
+        for bad in (("q", "--model", "haiku"), ("q", "--credit", "--plan"), ("--model", "sonnet"), ("",),
+                    ("q", "--repo", "../x"), ("q", "--repo", "nothere"), ("q", "--model")):
+            r = self.ask(*bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+        self.assertEqual(self.submitted(), [1001, 1002])
+
+    def test_ask_words_without_quotes_are_one_question(self):
+        self.assertEqual(self.ask("which", "node", "--model", "opus").returncode, 0)
+        self.assertEqual(self.ask_spec(self.key_of(1001))["question"], "which node")
+
+    def test_ask_refused_inside_a_job(self):
+        r = self.ask("q", job=77)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("refuses inside a job", r.stderr)
+        (self.tmp / "cgroup").write_text("0::/system.slice/slurmstepd.scope/job_5/step_batch/user/task_0\n")
+        self.assertEqual(self.ask("q").returncode, 1)
+        self.assertEqual(self.submitted(), [])
+
+    def test_ask_refused_on_the_plan_while_a_pause_stands(self):
+        until = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=2)).isoformat()
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "pause").write_text(json.dumps({"until": until}))
+        r = self.ask("q", "--plan")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the owner's pause", r.stderr)
+        self.assertEqual(self.submitted(), [])
+        self.set_conf(credit=self.CREDIT_RUN)
+        self.assertEqual(self.ask("q").returncode, 0, "without --plan the credit may still take it")
+
+    def test_ask_rules_file(self):
+        self.set_conf(ask_allow=["ssh admin labx-credit status", "storex status"])
+        _, key = self.ask_key()
+        st = self.ask_settings(key)
+        allow, deny = st["permissions"]["allow"], st["permissions"]["deny"]
+        # no git allow line: `git log --output=<file>` writes, and a text deny is passed (`echo ... | xargs git log`):
+        # git's reads are Claude Code's own read-only forms, which check the flags (the reviewer, Task 9)
+        self.assertFalse([a for a in allow if a.startswith("Bash(git")], allow)
+        self.assertIn("Bash(xargs *)", deny)                        # xargs adds words to an exact line
+        self.assertIn("Bash(xargs)", deny)
+        for want in ("Read", "Grep", "Glob", "Bash(jobx queue)",
+                     "Bash(jobx queue *)", "Bash(jobx show *)", "Bash(jobx history *)", "Bash(lanex)",
+                     "Bash(lanex show *)", "Bash(lanex-chain status *)", "Bash(ssh admin labx-credit status)",
+                     "Bash(storex status)"):
+            self.assertIn(want, allow)
+        for tool in ("Edit", "Write", "NotebookEdit"):
+            self.assertNotIn(tool, allow)
+            self.assertIn(tool, deny)
+        self.assertFalse([a for a in allow if a.startswith(("Edit(", "Write("))], allow)
+        self.assertIn("Bash(git *--output*)", deny)                 # git log/show/diff write a file by --output
+        for d in json.loads(self.conf.read_text())["deny"]:
+            self.assertIn(d, deny)                                   # the board's deny list as for every job
+        self.assertNotIn("apiKeyHelper", st)
+
+    def test_ask_allow_lines_are_exact_commands(self):
+        for line in ("ssh admin *", "storex status; rm -rf x", "storex status && true", "a | b", "a > /tmp/x",
+                     "a $(b)", "a `b`", "a\nb", "Edit(./x)", "Write(/etc/x)", "sbatch x", "sudo rm x", "",
+                     "X=1 sudo y", "time rm x", "builtin x", "xargs x"):
+            self.set_conf(ask_allow=[line])
+            r = self.ask("q")
+            self.assertEqual(r.returncode, 2, (line, r.stderr))
+            self.assertIn("ask_allow", r.stderr, line)
+        self.assertEqual(self.submitted(), [])
+
+    def test_ask_a_question_reaches_claude_as_one_argument(self):
+        _, key = self.ask_key(question=self.QUESTION)
+        self.claude_ok(result="It is on node-1.\nRead: the cluster's list.")
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        c = self.calls("claude")[0]
+        message = c[c.index("-p") + 1]
+        self.assertTrue(message.endswith("\n" + self.QUESTION), message)
+        self.assertIn("nobody can be asked", message)
+        self.assertIn("change nothing", message)
+        for flag, value in (("--model", "sonnet"), ("--permission-mode", "dontAsk"), ("--max-turns", "30"),
+                            ("--max-budget-usd", "1"), ("--setting-sources", "user"),
+                            ("--settings", str(self.rulesdir / f"{key}.json"))):
+            self.assertEqual(c[c.index(flag) + 1], value, flag)
+
+    def test_ask_place_is_the_asks_worktree_detached_at_main(self):
+        _, key = self.ask_key()
+        self.claude_ok()
+        r = self.jobx("run", key, job=1001)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        wt = self.ask_wt()
+        env = [json.loads(line) for line in (self.rec / "claude.env").read_text().splitlines()]
+        self.assertEqual(env[0]["cwd"], str(wt))
+        self.assertEqual(subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], cwd=wt).returncode, 1)  # detached
+        self.push_plan(PLAN + "\nmore\n")                           # main moves
+        (wt / "left.txt").write_text("x")                           # something left in it
+        (wt / "docs/plan.md").write_text("changed")
+        _, key = self.ask_key()
+        self.claude_ok()
+        r = self.jobx("run", key, job=1002)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        main = subprocess.run(["git", "rev-parse", "origin/main"], cwd=self.clone, capture_output=True,
+                              text=True).stdout.strip()
+        self.assertEqual(self.head("HEAD", wt), main)
+        self.assertEqual(subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=wt,
+                                        capture_output=True, text=True).stdout, "")
+        self.assertIn("left.txt", r.stdout)                         # what was dropped is said
+        # no lane, no claim, no gate, no push
+        self.assertEqual(self.calls("lanex"), [])
+        self.assertEqual(self.calls("lanex-chain"), [])
+        heads = subprocess.run(["git", "ls-remote", "--heads", "origin"], cwd=self.clone, capture_output=True,
+                               text=True).stdout
+        self.assertEqual([x.split()[1] for x in heads.splitlines()], ["refs/heads/main"])
+        self.assertFalse((self.repos / f"repo-{LANE}").exists())
+
+    def test_ask_two_at_once(self):
+        _, k1 = self.ask_key()
+        _, k2 = self.ask_key()
+        self.rule("claude", "", json.dumps({**RESULT, "result": "yes"}), sleep=1)
+        env_runs = []
+        for job, key in ((1001, k1), (1002, k2)):
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("SLURM_", "ANTHROPIC_"))}
+            env.update(PATH=f"{self.fakes}:{env['PATH']}", JOBX_CONF=str(self.conf), FAKE_RULES=str(self.rules_path),
+                       STUB_REC=str(self.rec), SLURM_JOB_ID=str(job), FAKE_RUN_KEY=key,
+                       FAKE_RULES_DIR=str(self.rulesdir))
+            env_runs.append(subprocess.Popen([sys.executable, str(TOOL), "run", key], env=env, stdout=subprocess.PIPE,
+                                             stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL))
+        for p in env_runs:
+            out, err = p.communicate(timeout=60)
+            self.assertEqual(p.returncode, 0, out + err)
+        cwds = {json.loads(line)["cwd"] for line in (self.rec / "claude.env").read_text().splitlines()}
+        self.assertEqual(cwds, {str(self.ask_wt())})
+        self.assertEqual(len(self.calls("claude")), 2)
+
+    def test_ask_answer_kept_shown_listed_and_hooked(self):
+        hooks = self.tmp / "hooks"
+        hooks.mkdir()
+        (hooks / "h").write_text(f"#!/bin/sh\ncat >> {self.tmp}/hook.out\n")
+        (hooks / "h").chmod(0o755)
+        job, key = self.ask_key()
+        answer = "It is on node-1.\n\nRead: `pvesh get /cluster/resources` on node-1."
+        self.claude_ok(result=answer, total_cost_usd=0.12)
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = json.loads((self.state / f"{job}/result.json").read_text())
+        self.assertEqual(res["answer"], answer)
+        self.assertNotIn("verdict", res)                            # an ask has no verdict
+        self.assertEqual((self.tmp / "hook.out").read_text(),
+                         f"answer {job} ask:which-node-is-admin-on: It is on node-1.\n")
+        self.rule("sacct", f"-j {job}", f"{job}|ask:which-node-is-admin-on|COMPLETED|0:0|00:01:00||\n")
+        self.rule("sacct", "-S", f"{job}|ask:which-node-is-admin-on|COMPLETED|0:0|00:01:00|2026-12-12T10:00:00|\n")
+        show = self.jobx("show", str(job)).stdout
+        self.assertIn("ask: which node is admin on", show)
+        self.assertIn("answer:\n  It is on node-1.\n\n  Read: `pvesh get /cluster/resources` on node-1.", show)
+        self.assertIn("$0.12 plan", show)
+        hist = self.jobx("history").stdout
+        line = [x for x in hist.splitlines() if x.lstrip().startswith(str(job))][0]
+        self.assertIn("ask sonnet", line)
+        self.assertIn("It is on node-1.", line)
+        self.assertIn("$0.12 plan", line)
+
+    def test_ask_on_the_credit_with_tool_ask(self):
+        self.set_conf(credit=self.CREDIT_RUN)
+        job, key = self.ask_key()
+        self.rule("credit-reserve", "", "r-5\n")
+        self.claude_ok(result="yes", total_cost_usd=0.09)
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls("credit-reserve"),
+                         [["--via", "admin", "ask", "1.00", "--what", f"ask#{job}", "--model", "sonnet", "--default"]])
+        self.assertEqual(self.settings_of(self.calls("claude")[0]), str(self.rulesdir / f"{key}.credit.json"))
+        self.assertEqual(self.calls("credit-settle"), [["r-5", "0.0900", "--model", "sonnet", "--what", f"ask#{job}"]])
+        cr = json.loads((self.rulesdir / f"{key}.credit.json").read_text())
+        self.assertEqual(cr["apiKeyHelper"], self.CREDIT_RUN["key_helper"])
+        self.assertEqual(cr["permissions"], self.ask_settings(key)["permissions"])
+        self.assertIn("$0.09 credit", self.jobx("show", str(job)).stdout)
+
+    def test_ask_on_the_plan_past_the_cap_runs(self):
+        self.ledger_today(41)
+        job, key = self.ask_key("--plan")
+        self.claude_ok(result="yes")
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.calls("claude")), 1)
+
+    def test_ask_on_the_plan_while_a_pause_stands_is_not_put_back(self):
+        job, key = self.ask_key()
+        until = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=2)).isoformat()
+        (self.state / "pause").write_text(json.dumps({"until": until}))
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.calls("claude"), [])
+        self.assertEqual(self.calls("sbatch"), [])                  # never put back: a late answer is no answer
+        self.assertIn("the owner's pause", r.stdout)
+
+    def test_ask_a_denied_call_does_not_end_the_run(self):
+        job, key = self.ask_key()
+        self.claude_ok(result="I could not read it: `ssh node-1 x` was denied.", permission_denials=DENIED)
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = json.loads((self.state / f"{job}/result.json").read_text())
+        self.assertEqual(len(res["permission_denials"]), 1)
+        self.assertIn("could not read it", res["answer"])
+
+    def test_ask_an_error_result_is_a_fail(self):
+        job, key = self.ask_key()
+        self.claude_ok(is_error=True, subtype="error_max_turns", result="")
+        self.assertEqual(self.jobx("run", key, job=job).returncode, 1)
+
+    def pty_ask(self, *args, sigint_after=None):
+        import pty
+        import signal
+        import time
+        master, slave = pty.openpty()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SLURM_", "ANTHROPIC_"))}
+        env.update(PATH=f"{self.fakes}:{env['PATH']}", JOBX_CONF=str(self.conf), FAKE_RULES=str(self.rules_path),
+                   STUB_REC=str(self.rec))
+        p = subprocess.Popen([sys.executable, str(TOOL), "ask", *args], env=env, stdout=slave, stderr=slave,
+                             stdin=subprocess.DEVNULL)
+        os.close(slave)
+        if sigint_after:
+            time.sleep(sigint_after)
+            p.send_signal(signal.SIGINT)
+        p.wait(timeout=30)
+        out = b""
+        while True:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+        os.close(master)
+        return p.returncode, out.decode(errors="replace").replace("\r\n", "\n")
+
+    def test_ask_on_a_terminal_waits_and_prints_the_answer(self):
+        self.set_conf(ask_poll_seconds=0.2)
+        (self.state / "1001").mkdir(parents=True)
+        (self.state / "1001/result.json").write_text(json.dumps({"job": 1001, "kind": "ask", "exit": 0,
+                                                                  "answer": "It is on node-2.", "paid": [
+                                                                      {"paid": "credit", "cost": 0.1}]}))
+        rc, out = self.pty_ask("which node")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("answer:\n  It is on node-2.", out)
+        self.assertIn("$0.1 credit", out)
+
+    def test_ask_on_a_terminal_ctrl_c_leaves_the_job(self):
+        self.set_conf(ask_poll_seconds=0.2)
+        self.rule("squeue", "", "1001|ask:q|RUNNING|None|\n")
+        rc, out = self.pty_ask("q", sigint_after=1.5)
+        self.assertIn("jobx show 1001", out)
+        self.assertEqual(self.calls("scancel"), [])
+        self.assertEqual(rc, 0, out)
+
+    def test_ask_no_wait_prints_the_number(self):
+        self.set_conf(ask_poll_seconds=0.2)
+        self.rule("squeue", "", "1001|ask:q|RUNNING|None|\n")
+        rc, out = self.pty_ask("q", "--no-wait")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("jobx show 1001", out)
+        self.assertNotIn("answer:", out)
+
+    def test_ask_lane_named_ask_is_refused(self):
+        r = self.jobx("submit", "docs/plan.md", "1", "--lane", "ask")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("asks' worktree", r.stderr)
+
+    def test_ask_place_refuses_a_worktree_that_is_not_the_asks(self):
+        git("worktree", "add", "-q", "-b", "ask-work", str(self.ask_wt()), "origin/main", cwd=self.clone)
+        (self.ask_wt() / "work.txt").write_text("someone's work")
+        job, key = self.ask_key()
+        self.claude_ok()
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue((self.ask_wt() / "work.txt").exists())
+        self.assertEqual(self.calls("claude"), [])
+        self.assertIn("not the asks' worktree", r.stderr)
+
+    def test_ask_place_drops_ignored_files_and_names_the_commit(self):
+        _, key = self.ask_key()
+        self.claude_ok()
+        self.assertEqual(self.jobx("run", key, job=1001).returncode, 0)
+        (self.ask_wt() / ".git-info-exclude-test").write_text("")
+        excl = subprocess.run(["git", "rev-parse", "--git-path", "info/exclude"], cwd=self.ask_wt(),
+                              capture_output=True, text=True).stdout.strip()
+        pathlib.Path(self.ask_wt(), excl).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(self.ask_wt(), excl).write_text("ignored.txt\n")
+        (self.ask_wt() / "ignored.txt").write_text("x")
+        _, key = self.ask_key()
+        r = self.jobx("run", key, job=1002)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.ask_wt() / "ignored.txt").exists())
+        main = self.head("origin/main", self.clone)
+        self.assertIn(f"at origin/main {main[:12]}", r.stdout)
+
+    def test_ask_runs_git_with_no_hooks_fsmonitor_or_external_diff(self):
+        _, key = self.ask_key()
+        self.claude_ok()
+        self.assertEqual(self.jobx("run", key, job=1001).returncode, 0)
+        env = json.loads((self.rec / "claude.genv").read_text().splitlines()[0])
+        self.assertEqual(env.get("GIT_OPTIONAL_LOCKS"), "0")
+        pairs = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
+        self.assertEqual(pairs.get("core.hooksPath"), "/dev/null")
+        self.assertEqual(pairs.get("core.fsmonitor"), "false")
+        self.assertEqual(pairs.get("diff.external"), "")
+
+    def test_ask_with_no_credit_to_take_it_is_the_plans_at_submit(self):
+        until = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=2)).isoformat()
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "pause").write_text(json.dumps({"until": until}))
+        self.assertEqual(self.ask("q").returncode, 1)                       # no credit block
+        self.set_conf(credit=self.CREDIT_RUN)
+        self.assertEqual(self.ask("q", "--model", "opus").returncode, 1)    # opus is not in credit.models
+        self.assertEqual(self.ask("q").returncode, 0)                       # sonnet: the credit may take it
+        self.assertEqual(self.ask("q", "--model", "opus", "--credit").returncode, 0)
+
+    def test_ask_failed_has_its_own_hook_word(self):
+        hooks = self.tmp / "hooks"
+        hooks.mkdir()
+        (hooks / "h").write_text(f"#!/bin/sh\ncat >> {self.tmp}/hook.out\n")
+        (hooks / "h").chmod(0o755)
+        job, key = self.ask_key()
+        self.claude_ok(is_error=True, result="")
+        self.assertEqual(self.jobx("run", key, job=job).returncode, 1)
+        self.assertTrue((self.tmp / "hook.out").read_text().startswith(f"ask-fail {job} ask:"))
+
+    def test_ask_question_length_and_control_characters(self):
+        self.assertEqual(self.ask("x" * 4001).returncode, 2)
+        job, key = self.ask_key()
+        self.claude_ok(result="\x1b]0;owned\x07It is\x1b[31m red")
+        self.assertEqual(self.jobx("run", key, job=job).returncode, 0)
+        show = self.jobx("show", str(job)).stdout
+        self.assertNotIn("\x1b", show)
+        self.assertIn("It is red", show.replace("[31m", ""))
+
+    def test_ask_wait_ends_when_the_job_is_completed_in_the_queue(self):
+        self.set_conf(ask_poll_seconds=0.2)
+        self.rule("squeue", "", "1001|ask:q|COMPLETED|None|\n")
+        rc, out = self.pty_ask("q")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ask: q", out)
+
+    def test_ask_wait_says_when_the_queue_cannot_be_read(self):
+        self.set_conf(ask_poll_seconds=0.2)
+        self.rule("squeue", "", "", rc=1, err="slurm_load_jobs error")
+        rc, out = self.pty_ask("q")
+        self.assertIn("the queue can't be read", out)
+        self.assertIn("jobx show 1001", out)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

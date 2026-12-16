@@ -16,7 +16,10 @@ verdicts), `lanex` stays the truth for claims.
                                  what holds it, the commands that answer it), then the other jobs a line each;
                                  --needs-owner (or --needs-lee): only what waits for the owner; --flat: a line
                                  a job, as before the blocks
-  jobx show <job>                the task, its rights, its checks, its output so far, its cost
+  jobx show <job>                the task, its rights, its checks, its output so far, its cost (an ask: its answer)
+  jobx ask "<what>" [--model sonnet|opus|fable] [--credit|--plan] [--repo <r>] [--no-wait]   a question as a
+                                 small read-only job, not held: on a terminal it waits and prints the answer
+                                 (Ctrl-C leaves the job), else it prints the job's number (below, "An ask")
   jobx run <key>                 what the batch script calls, inside the job (never by hand)
   jobx approve <job>|<chain> --words "<the owner's words>" [--lane ..] [--through <n> | --next] [--via <way>]
                                  the words in the comment, the hold lifted, a line in the approvals log
@@ -179,8 +182,38 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   script's exit not 0 is a stop (not the gate's end); a playbook's recap must name only `Touches: host` hosts,
   each `unreachable=0 failed=0`, else a stop. A job submitted before the manifest (no id) runs as before.
 - Hooks: each executable file in `hooks_dir` gets one line on its input when a job is held (`held <job> ...`),
-  when a run ends as anything but a pass (`stop <job> ...`), when a chain is done (`chain-end <job> ...`) and when
-  a standing-yes script passed (`done <job> ...`).
+  when a run ends as anything but a pass (`stop <job> ...`), when a chain is done (`chain-end <job> ...`), when
+  a standing-yes script passed (`done <job> ...`), when an ask is answered (`answer <job> <name>: <its first
+  line>`) and when an ask fails (`ask-fail <job> ...`: a failed question is no stopped chain).
+- An ask (`jobx ask "<what>"`, the lab's credit plan Task 9; its spec's "Part B"): one claude job of kind `ask`,
+  named `ask:<the first five words>` (letters and digits only: the name lands in the batch script), not held (it
+  can only read, and its size keeps a wrong question cheap), refused inside a job like submit; the question kept
+  whole in <key>.job.json, root's, and passed to `claude -p` as one argument (never through a shell). Its place:
+  `<repo>-ask` beside the clone, detached at `origin/main`, fetched and moved there under a lock
+  (`ask-<repo>.lock` in the state folder) when the job starts, only when it is a detached worktree of that clone
+  (else refused, nothing touched); what an ask may not leave there, ignored files too, is dropped and named, and
+  the commit is named; two asks share it. Its git (the place's and the run's) has no hooks, no fsmonitor, no
+  external diff and no optional locks (`GIT_CONFIG_*`, `GIT_OPTIONAL_LOCKS`). No lane, claim, gate, verdict or push
+  (a lane may not be named `ask`). Its rules file: `dontAsk`, allow = Read, Grep, Glob, `jobx queue|show|history`,
+  `lanex`, `lanex show`, `lanex-chain status`, and the settings' `ask_allow` lines (each an exact command of plain
+  words: no wildcard, quote, assignment or shell character, no wrapper first but `ssh`, nothing the deny list
+  holds; else exit 2); git's reads are Claude Code's own read-only forms, never a `git ... *` line (`git log
+  --output=<file>` writes, and `echo --output=x | xargs git log` passes a text deny: the reviewer, 2026-12-16);
+  deny = Edit, Write, NotebookEdit, `xargs` (it adds words to an exact line), `git *--output*`, `git *--ext-diff*`
+  and the settings' deny list. Not closed by the rules file: an ask reads whatever the job's user can read, its
+  answer is shown by `show` and its first line goes to the hooks; the job user's own settings
+  (`--setting-sources user`) add to its rights; an `ask_allow` line's harmlessness is the owner's (its shape is
+  checked, not what it does; an `ssh` line's far side is the far host's). Its size:
+  `ask_max_turns` (30), `ask_minutes` (10), `ask_budget_usd` by model ($1 / $3 / $5), the question at most 4000
+  characters; on the credit by the rule
+  above with the ledger's tool `ask` (`--what ask#<job>`). On the plan past the day's cap it runs (the cap warns);
+  on the plan while the owner's pause or the usage limit stands it is refused at submit (`--plan`, or no credit
+  block or rule that could take it) or not run
+  (exit 1), never put back: an answer hours late is no answer. The answer is the run's last message, whole, in
+  result.json (`answer`); `show` prints it under `answer:` with the cost and who paid, `history` its first line
+  (both, and the hook, without terminal escapes). On a terminal `ask` waits while the queue says the job is
+  pending or running (a queue it can't read: it says so and returns).
+  A denied call does not end the run (the message says so; the answer says what it could not read).
 
 Settings: /etc/jobx/jobx.json ($JOBX_CONF): repos_dir (the clones; a lane's worktree is <repo>-<lane> beside its
 clone), default_repo, state_dir (<job>/result.json, out/<job>.out, jobs/<job>.json, ledger, limit), rules_dir (and the batch scripts),
@@ -193,11 +226,13 @@ standing_scripts (the owner's standing yes: a list of {file, sha256, args, words
 approvals_log (/var/log/jobx/approvals.log), gate_clients (the addresses the gate serves; none: it serves nobody),
 gate_rate ({seconds: 5, per_day: 30}), gate_user (jobgate: the page's user, who may not make tokens), tokens_dir
 (/etc/jobx/tokens, root's, with used/), token_minutes (30), chains_dir (/etc/jobx/chains, the manifests, root's), forbidden (a list of {pattern, why}),
-guest_check (a command, a list of words; none: no guest is checked), pinned_always (paths every chain pins),
+guest_check (a command, a list of words; none: no guest is checked), ask_allow (an ask's own exact commands),
+ask_budget_usd (per model; {sonnet: 1, opus: 3, fable: 5}), ask_minutes (10), ask_max_turns (30), ask_poll_seconds
+(5: how often a waiting `ask` looks at the queue), pinned_always (paths every chain pins),
 pinned_live (paths only a live chain pins; none: nothing more), tofu_wrapper (none:
 no tofu line is checked), tofu_verbs (apply-shape, apply-file), tofu_held (folders), credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
 models; try_all; timeout_seconds, 15; refusal_words; key_refusal_words. None: no job is on the credit). The state
-folder also holds pause, cap-asked and credit-unsettled.
+folder also holds pause, cap-asked, credit-unsettled and ask-<repo>.lock.
 
 Exit codes: 0 done; 1 refused (inside or outside a job, a plan not on main, a dirty worktree, a script changed, a
 deny-list Run: line, a miss, a chain's command); 7 (run) the chain changed since it was approved; 2 usage, an unknown task, a task without Model: or Limit:; 3 its own state failed;
@@ -280,6 +315,11 @@ def conf():
     c.setdefault("tofu_wrapper", None)
     c.setdefault("tofu_verbs", ["apply-shape", "apply-file"])
     c.setdefault("tofu_held", [])
+    c.setdefault("ask_budget_usd", {"sonnet": 1, "opus": 3, "fable": 5})
+    c.setdefault("ask_minutes", 10)
+    c.setdefault("ask_max_turns", 30)
+    c.setdefault("ask_allow", [])
+    c.setdefault("ask_poll_seconds", 5)
     return c
 
 
@@ -410,6 +450,18 @@ def limit_until(c):
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return t if t > utcnow() else None
+
+
+def plan_stands(c):
+    """What keeps the plan's claude jobs from starting now: (its end, why) for the owner's pause, then the usage
+    limit; else None."""
+    until = pause_until(c)
+    if until:
+        return until, f"the owner's pause of the plan's jobs, until {until:%Y-%m-%dT%H:%MZ}"
+    until = limit_until(c)
+    if until:
+        return until, f"the usage limit, until {until:%Y-%m-%dT%H:%MZ}"
+    return None
 
 
 def run(cmd, cwd=None, timeout=CMD_TIMEOUT, show=False, **kw):
@@ -618,6 +670,8 @@ def lane_of(opts):
     lane = opts.get("lane") or os.environ.get("LANEX_LANE", "")
     if not re.match(r"^[a-z0-9][a-z0-9-]*$", lane):
         raise Refused(2, "which lane? --lane <lane> or $LANEX_LANE")
+    if lane == "ask":
+        raise Refused(2, "ask is the asks' worktree's name (<repo>-ask), not a lane's: name the lane otherwise")
     return lane
 
 
@@ -701,7 +755,7 @@ def put_credit_rules(c, key, spec, settings):
     `apiKeyHelper`, root's like the first, so the run chooses between two files it cannot change. None for a
     script job or without the block."""
     block = credit_block(c)
-    if block is None or spec.get("kind") != "claude":
+    if block is None or spec.get("kind") not in ("claude", "ask"):
         return
     helper = block.get("key_helper")
     if not isinstance(helper, str) or not helper:
@@ -1029,6 +1083,154 @@ def cmd_submit(c, args):
     else:
         Submitter(c, lane, repo, clone, plan, credit_flag=flag).task_jobs(pos[1], tasks[pos[1]], after)
     return 0
+
+
+# -- ask: a question as a small read-only job ----------------------------------------------------------------
+# An ask's allow list (dontAsk: nothing else runs but Claude Code's own read-only commands, its git reads among them,
+# which check git's flags themselves): the read tools, the queue and the lanes; then the settings' ask_allow lines,
+# each an exact command. No `git ... *` line: `git log --output=<file>` writes any file, and a text deny of it is
+# passed (`echo --output=x | xargs git log`; the reviewer of the lab's credit plan Task 9). Its deny list: the file
+# tools, xargs (it adds words to an exact line), git's --output and --ext-diff, and the settings' deny list.
+ASK_READS = ["Read", "Grep", "Glob",
+             "Bash(jobx queue)", "Bash(jobx queue *)", "Bash(jobx show *)", "Bash(jobx history)",
+             "Bash(jobx history *)", "Bash(lanex)", "Bash(lanex show)", "Bash(lanex show *)",
+             "Bash(lanex-chain status)", "Bash(lanex-chain status *)"]
+ASK_DENY = ["Edit", "Write", "NotebookEdit", "Bash(xargs)", "Bash(xargs *)", "Bash(git *--output*)",
+            "Bash(git *--ext-diff*)"]
+ASK_STRIPPED = {"time", "builtin", "noglob", "xargs"}        # words Claude Code strips before matching, or xargs
+ASK_GIT = {"GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_COUNT": "3",   # an ask's git: no hook, fsmonitor or external diff
+           "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": "/dev/null",
+           "GIT_CONFIG_KEY_1": "core.fsmonitor", "GIT_CONFIG_VALUE_1": "false",
+           "GIT_CONFIG_KEY_2": "diff.external", "GIT_CONFIG_VALUE_2": ""}
+ASK_QUESTION_MAX = 4000
+CONTROL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)?|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def printable(text):
+    """Text a run wrote, without terminal escapes or control characters (show, history, the hooks)."""
+    return CONTROL.sub("", text or "")
+ASK_LINE = re.compile(r"^[A-Za-z0-9@._:/=,+%-]+( [A-Za-z0-9@._:/=,+%-]+)*$")
+
+
+def ask_rules(c):
+    """(allow, deny) of an ask's rules file. An ask_allow line is an exact command of plain words: no wildcard, no
+    quote, no shell character (`;`, `&`, `|`, `<`, `>`, `$`, a backtick, a bracket, a newline), no other tool's form;
+    its first word no wrapper but `ssh` (an exact line fixes the far command too); nothing the deny list holds.
+    Anything else: exit 2, nothing submitted. Why: in dontAsk an allow line is the whole of what runs, and a pattern
+    wide enough for any read is wide enough for a write."""
+    lines = c.get("ask_allow") or []
+    if not isinstance(lines, list):
+        raise Refused(2, "the settings' ask_allow is not a list")
+    allow = list(ASK_READS)
+    for line in lines:
+        if not isinstance(line, str) or not ASK_LINE.match(line):
+            raise Refused(2, f"the settings' ask_allow line {line!r} is not an exact command of plain words; "
+                             "nothing submitted")
+        first = os.path.basename(line.split()[0])
+        if "=" in first:
+            raise Refused(2, f"the settings' ask_allow line {line!r} begins with an assignment; nothing submitted")
+        if (first in WRAPPERS and first != "ssh") or first in ASK_STRIPPED:
+            raise Refused(2, f"the settings' ask_allow line {line!r}: {first} runs whatever follows it; nothing "
+                             "submitted")
+        for d in c["deny"]:
+            if overlaps(f"Bash({line})", d):
+                raise Refused(2, f"the settings' ask_allow line {line!r} overlaps the deny list's {d}; nothing "
+                                 "submitted")
+        allow.append(f"Bash({line})")
+    return allow, ASK_DENY + [d for d in c["deny"] if d not in ASK_DENY]
+
+
+def ask_name(question):
+    """The job's name: `ask:` and the question's first five words of letters and digits, at most 40 characters
+    (it lands in the batch script's #SBATCH line: nothing of the question but such words)."""
+    words = re.findall(r"[A-Za-z0-9]+", question)[:5]
+    return ("ask:" + "-".join(words))[:40] if words else "ask:question"
+
+
+def ask_message(question):
+    return "\n".join([
+        "You answer one question as a job on a queue (jobx ask): nobody can be asked and nobody can approve "
+        "anything. You change nothing anywhere: no file, no commit, no host, no job. You only read: this worktree "
+        "(the repo at origin/main), the files of this machine you can read, and the commands on your allow list.",
+        "",
+        "Only the commands on your allow list run, each matched whole: a compound command (&&, ;, |, a redirection, "
+        "a substitution) is denied unless every part is allowed. Run each command alone. A denied call does not end "
+        "your run: go on with what you can read.",
+        "",
+        "Your last message is the answer: the answer first, in a few lines; then what you read to get it. If "
+        "answering needs something you may not do, say which command would answer it. If the answer is that "
+        "something needs work, say what, as a proposal: do not do it.",
+        "",
+        "The question, as it was asked:",
+        question])
+
+
+def cmd_ask(c, args):
+    """jobx ask "<what>": one claude job of kind ask, not held (it only reads), in the asks' worktree."""
+    refuse_inside(c, "ask")
+    opts, words, flags, wait = {}, [], [], True
+    rest = list(args)
+    while rest:
+        a = rest.pop(0)
+        if a in ("--model", "--repo"):
+            if not rest:
+                raise Refused(2, f"{a} needs a value")
+            opts[a[2:]] = rest.pop(0)
+        elif a in ("--credit", "--plan"):
+            flags.append(a[2:])
+        elif a == "--no-wait":
+            wait = False
+        elif a == "--":
+            words, rest = words + rest, []
+        else:
+            words.append(a)
+    question = " ".join(words)
+    if len(question) > ASK_QUESTION_MAX:
+        raise Refused(2, f"the question is longer than {ASK_QUESTION_MAX} characters: ask a shorter one")
+    if not question.strip():
+        raise Refused(2, 'usage: jobx ask "<what>" [--model sonnet|opus|fable] [--credit|--plan] [--repo <r>] '
+                         '[--no-wait]')
+    if len(set(flags)) > 1:
+        raise Refused(2, "--credit and --plan together: an ask wants one or the other")
+    model = opts.get("model", "sonnet")
+    budgets = c["ask_budget_usd"]
+    if model not in budgets:
+        raise Refused(2, f"no ask's budget for the model {model!r} (ask_budget_usd: {', '.join(budgets)})")
+    repo, clone = clone_of(c, opts)
+    if not (clone / ".git").exists():
+        raise Refused(2, f"no clone of {repo} in {c['repos_dir']}")
+    allow, deny = ask_rules(c)
+    wish = credit_wish(None, flags[0] if flags else None)
+    block = credit_block(c)
+    on_plan = wish == "no" or block is None or not (wish == "yes" or block.get("try_all") or
+                                                    model in (block.get("models") or []))
+    stands = plan_stands(c) if on_plan else None
+    if stands:
+        raise Refused(1, f"on the plan, and {stands[1]}: an ask would wait past its use; nothing submitted")
+    name = ask_name(question)
+    licences = [c["session_licence"]] + ([c["model_licences"][model]] if model in c["model_licences"] else [])
+    spec = {"kind": "ask", "model": model, "profile": "ask", "mode": "dontAsk", "question": question, "name": name,
+            "credit": wish, "limit": f"{c['ask_minutes']}m", "max_turns": c["ask_max_turns"], "allow": allow,
+            "needs": [], "begin": False, "end": False, "task": None, "plan": None, "chain": None}
+    jid = Submitter(c, "ask", repo, clone).job(spec, {"permissions": {"allow": allow, "deny": deny}}, name, licences,
+                                               int(c["ask_minutes"]) + c["margin_minutes"])
+    if not wait or not os.isatty(1):
+        print(f"its answer when it ends: jobx show {jid}")
+        return 0
+    print(f"waiting for the answer (Ctrl-C leaves the job running: jobx show {jid})", flush=True)
+    try:
+        while True:
+            r = run(["squeue", "-h", "-j", str(jid), "-o", "%T"])
+            if r.returncode != 0:
+                print(f"the queue can't be read ({oneline(r.stderr)[:200]}): the job may go on; jobx show {jid}")
+                return 0
+            if r.stdout.strip() not in ("PENDING", "CONFIGURING", "RUNNING", "COMPLETING", "SUSPENDED"):
+                break                                 # gone, or COMPLETED and the like (kept for MinJobAge)
+            time.sleep(float(c["ask_poll_seconds"]))
+        return cmd_show(c, [jid])
+    except KeyboardInterrupt:
+        print(f"\nthe job goes on: jobx show {jid}")
+        return 0
 
 
 def cmd_preview(c, args):
@@ -1639,7 +1841,9 @@ class Runner:
         self.recap_why = None                 # a playbook's recap that is not what Touches: named
         self.head0 = None
         self.put_back_to = None               # refused by the API while the plan's usage limit stands: its reset
-        self.what = f"{self.lane}:{self.task if self.task is not None else 'script'}#{self.job}"
+        self.ask = self.spec["kind"] == "ask"
+        self.what = f"ask#{self.job}" if self.ask else \
+            f"{self.lane}:{self.task if self.task is not None else 'script'}#{self.job}"
         self.result = {"job": int(self.job), "key": key, "kind": self.spec["kind"], "lane": self.lane,
                        "task": self.task, "model": self.spec.get("model"), "session_id": None,
                        "total_cost_usd": None, "num_turns": None, "permission_denials": [], "killed": False,
@@ -1769,14 +1973,10 @@ class Runner:
     def plan_waits(self):
         """A claude job on the plan, not begun: the owner's pause, then the usage limit, put it back to their end
         (PUT_BACK); else None. A job on the credit looks at neither (question 5)."""
-        until = pause_until(self.c)
-        if until:
-            why = f"the owner's pause of the plan's jobs, until {until:%Y-%m-%dT%H:%MZ}"
-        else:
-            until = limit_until(self.c)
-            if not until:
-                return None
-            why = f"the usage limit, until {until:%Y-%m-%dT%H:%MZ}"
+        stands = plan_stands(self.c)
+        if not stands:
+            return None
+        until, why = stands
         code = self.defer(local_stamp(until), why)
         self.result["exit"] = code
         return code
@@ -1797,6 +1997,8 @@ class Runner:
 
     # step 4
     def message(self):
+        if self.ask:
+            return ask_message(self.spec["question"])
         s = self.spec
         lines = [f"You are lane {self.lane}, working Task {s['task']} of the plan {s['plan']} in this worktree, as a "
                  "job on the queue (jobx): nobody can be asked and nobody can approve anything.", "",
@@ -1838,7 +2040,7 @@ class Runner:
         block = credit_block(self.c)
         wish = self.spec.get("credit", "default")
         model = self.spec.get("model")
-        if block is None or wish == "no" or self.c["budget_usd"].get(model) is None:
+        if block is None or wish == "no" or self.budget() is None:
             return False
         if not (wish == "yes" or block.get("try_all") or model in (block.get("models") or [])):
             return False
@@ -1846,6 +2048,10 @@ class Runner:
             self.note("no second rules file (submitted before the credit block): on the plan")
             return False
         return True
+
+    def budget(self):
+        """The run's budget in dollars by its model: an ask's from ask_budget_usd, a task's from budget_usd."""
+        return self.c["ask_budget_usd" if self.ask else "budget_usd"].get(self.spec.get("model"))
 
     def credit_cmd(self, name, args):
         block = credit_block(self.c) or {}
@@ -1899,8 +2105,8 @@ class Runner:
         nothing)."""
         self.settle_kept()
         model = self.spec["model"]
-        budget = float(self.c["budget_usd"][model])
-        r = self.credit_cmd("reserve", ["jobs", f"{budget:.2f}", "--what", self.what, "--model", model,
+        budget = float(self.budget())
+        r = self.credit_cmd("reserve", ["ask" if self.ask else "jobs", f"{budget:.2f}", "--what", self.what, "--model", model,
                                         "--asked" if self.spec.get("credit") == "yes" else "--default"])
         rid, err = r.stdout.strip(), oneline(r.stderr)[:200]
         if r.returncode == 0 and RESERVATION.match(rid):
@@ -1979,14 +2185,14 @@ class Runner:
         s = self.spec
         cmd = ["claude", *args, "--model", s["model"], "--permission-mode", s["mode"],
                "--settings", str(settings), "--output-format", "json",
-               "--max-turns", str(self.c["max_turns"]),
+               "--max-turns", str(s.get("max_turns") or self.c["max_turns"]),
                "--setting-sources", "user"]           # a worktree's own .claude/settings*.json never widens a job
         if budget is not None:
             cmd += ["--max-budget-usd", str(budget)]
         with open(self.dir / "claude.json", "w") as out, open(self.dir / "claude.err", "a") as err:
             try:
                 p = subprocess.run(["timeout", "-k", "30", str(max(int(limit), 1)), *cmd], cwd=self.wt, stdout=out,
-                                   stderr=err, stdin=subprocess.DEVNULL)
+                                   stderr=err, stdin=subprocess.DEVNULL, env=git_env() if self.ask else None)
                 rc = p.returncode
             except OSError as e:
                 err.write(str(e))
@@ -2007,7 +2213,7 @@ class Runner:
         s = self.spec
         sid = str(uuid.uuid4())
         self.result["session_id"] = sid
-        budget = self.c["budget_usd"].get(s["model"])
+        budget = self.budget()
         self.save()                                   # the id is written down before the run starts
         limit = minutes(s["limit"]) * self.c["seconds_per_minute"]
         paid = "credit" if self.credit else "plan"
@@ -2047,6 +2253,9 @@ class Runner:
         if paid == "plan" and data.get("is_error") and USAGE_LIMIT.search(data.get("result") or ""):
             self.limit = self.usage_limit(data.get("result") or "")
             return False
+        if self.ask:                                  # the answer is the run's last message, whole; no verdict
+            self.result["answer"] = data.get("result") or ""
+            return ok
         if not s.get("chain"):
             # no gate: the run's own verdict, its last line, decides (a run that failed still exits 0)
             last = [x.strip() for x in (data.get("result") or "").splitlines() if x.strip()]
@@ -2085,7 +2294,7 @@ class Runner:
         self.settings_file = self.rules / f"{self.spec['key']}.json"
         session = sid                                 # the id this run set (--session-id)
         if turns > 0:
-            args = ["-p", "go on with the task", "--resume", session]
+            args = ["-p", "go on: answer the question" if self.ask else "go on with the task", "--resume", session]
         else:
             sid2 = str(uuid.uuid4())
             self.result["session_id"] = sid2
@@ -2289,8 +2498,16 @@ class Runner:
                 self.settle(self.credit["budget"] if self.credit["ran"] else 0)
             self.release()                                        # 6
             self.save()
-            name = f"{self.lane}:{self.task if self.task is not None else 'script'}"
-            if code == 0 and self.chain_out and "done" in self.chain_out.split("\n", 1)[0]:
+            name = self.spec.get("name") if self.ask else \
+                f"{self.lane}:{self.task if self.task is not None else 'script'}"
+            first = next((x.strip() for x in printable(self.result.get("answer")).splitlines() if x.strip()), "")
+            if self.ask:                              # its own words: a failed question is no stopped chain
+                if code == 0:
+                    hook(self.c, f"answer {self.job} {name}: {first[:200] or '(an empty answer)'}")
+                else:
+                    last = self.result["steps"][-1] if self.result["steps"] else ""
+                    hook(self.c, f"ask-fail {self.job} {name}: exit {code}: {last}")
+            elif code == 0 and self.chain_out and "done" in self.chain_out.split("\n", 1)[0]:
                 hook(self.c, f"chain-end {self.job} {name}: {self.chain_out.splitlines()[0]}")
             elif code not in (0, PUT_BACK):
                 last = self.result["steps"][-1] if self.result["steps"] else ""
@@ -2409,6 +2626,8 @@ class Runner:
         self.note(f"the approved range ends here: {text} (lanex state: exit {r.returncode})")
 
     def steps(self):
+        if self.ask:
+            return self.ask_steps()
         self.place()                                          # 1
         self.head0 = run(["git", "rev-parse", "HEAD"], cwd=self.wt).stdout.strip()
         code = self.step0()                                   # 0: the chain is the one approved
@@ -2503,6 +2722,84 @@ class Runner:
         if self.spec["kind"] == "claude":
             code = self.pushed(code)
         return code
+
+
+def git_env():
+    """The environment of an ask's git (its place, its run): no hook, fsmonitor, external diff or optional lock."""
+    return {**os.environ, **ASK_GIT}
+
+
+def _ask_place(self):
+    """An ask's place: the repo's worktree for asks, <repo>-ask beside the clone, detached at origin/main, made or
+    moved there under a lock (two asks at once share it: both only read). What an ask may not leave in it (a change,
+    a new file) is dropped, and named: the next ask starts from main as it is."""
+    repo = self.spec["repo"]
+    _, clone = clone_of(self.c, {"repo": repo})
+    wt = pathlib.Path(self.c["repos_dir"]) / f"{repo}-ask"
+    self.state.mkdir(parents=True, exist_ok=True)
+    with open(self.state / f"ask-{repo}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fetch(clone)
+        if wt.exists():
+            # only jobx's own: a worktree of this clone with a detached head (a lane's or another repo's is never
+            # reset; the reviewer: `lanex open ask`, or a repo named <repo>-ask)
+            common = run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=wt)
+            if (common.returncode != 0 or pathlib.Path(common.stdout.strip()).resolve() != (clone / ".git").resolve()
+                    or run(["git", "symbolic-ref", "-q", "HEAD"], cwd=wt).returncode == 0):
+                raise Refused(1, f"{wt} is not the asks' worktree (a detached worktree of {clone}): nothing begun, "
+                                 "nothing touched")
+        if not wt.exists():
+            run(["git", "worktree", "prune"], cwd=clone)
+            r = run(["git", "worktree", "add", "-q", "--detach", str(wt), "origin/main"], cwd=clone)
+            if r.returncode != 0:
+                raise Refused(1, f"cannot make the asks' worktree {wt}: {r.stderr.strip()}; nothing begun")
+        else:
+            st = run(["git", "status", "--porcelain", "--untracked-files=all", "--ignored"], cwd=wt, env=git_env())
+            if st.returncode != 0:
+                raise Refused(1, f"git status in the asks' worktree {wt} failed: {st.stderr.strip()}; nothing begun")
+            left = [x[3:] for x in st.stdout.splitlines()]
+            if left:
+                run(["git", "reset", "-q", "--hard"], cwd=wt, env=git_env())
+                run(["git", "clean", "-ffdxq"], cwd=wt, env=git_env())
+                self.note("the asks' worktree held what an ask may not leave, dropped: " + ", ".join(left[:10]) +
+                          (f" and {len(left) - 10} more" if len(left) > 10 else ""))
+            r = run(["git", "checkout", "-q", "--force", "--detach", "origin/main"], cwd=wt, env=git_env())
+            if r.returncode != 0:
+                raise Refused(1, f"the asks' worktree could not move to origin/main: {r.stderr.strip()}; nothing "
+                                 "begun")
+    self.wt = wt
+    head = run(["git", "rev-parse", "HEAD"], cwd=wt).stdout.strip()
+    self.note(f"place: {wt} at origin/main {head[:12]}")
+
+
+def _ask_steps(self):
+    """An ask: its place, the credit (tool ask) or the plan, one run, the answer. No lane, claim, gate, verdict or
+    push. On the plan while the owner's pause or the usage limit stands it is not run and never put back: an
+    answer hours late is no answer (the question is asked again)."""
+    self.place_ask()
+    if self.credit_wanted():
+        self.reserve()
+    if self.credit is None:
+        stands = plan_stands(self.c)
+        if stands:
+            self.note(f"not run: on the plan, and {stands[1]} (an ask is never put back: ask again later, or "
+                      "--credit)")
+            self.result["exit"] = 1
+            return 1
+    ok = self.work_claude()
+    if self.put_back_to:                                  # the credit refused, the plan can't take it now
+        self.note(f"not run on the plan: {self.put_back_to[1]} (an ask is never put back)")
+        ok = False
+    if self.released:
+        self.note("a stop: released without approval during the run: job " + ", ".join(self.released))
+        ok = False
+    code = 0 if ok else 1
+    self.result["exit"] = code
+    return code
+
+
+Runner.place_ask = _ask_place
+Runner.ask_steps = _ask_steps
 
 
 def cmd_run(c, args):
@@ -2697,7 +2994,12 @@ def cmd_show(c, args):
     if spec.get("task"):
         print(f"Task {spec['task']} of {spec.get('plan')}: {spec.get('title')}"
               f"{', chain ' + spec['chain'] if spec.get('chain') else ''}")
-    if spec.get("kind") == "claude":
+    if spec.get("kind") == "ask":
+        q = (spec.get("question") or "").splitlines() or [""]
+        print("ask: " + q[0])
+        for line in q[1:]:
+            print("     " + line)
+    if spec.get("kind") in ("claude", "ask"):
         print(f"credit: {spec.get('credit', 'default')}")
         print(f"rights: {spec.get('profile')} ({spec.get('mode')}); allowed: "
               f"{', '.join(settings.get('permissions', {}).get('allow', [])) or 'nothing beyond the mode'}")
@@ -2726,6 +3028,10 @@ def cmd_show(c, args):
                   f"session {d.get('session_id')}, {len(d.get('permission_denials') or [])} denied"
                   f"{', verdict ' + d['verdict'] if d.get('verdict') else ''}"
                   f"{', killed at its limit' if d.get('killed') else ''}")
+        if d.get("answer") is not None:
+            print("answer:")
+            for line in (printable(d["answer"]) or "(empty)").splitlines():
+                print(("  " + line) if line.strip() else "")
     return 0
 
 
@@ -3080,9 +3386,12 @@ def cmd_history(c, args):
         tail = []
         if res.get("verdict"):
             tail.append(res["verdict"].replace("verdict: ", "verdict "))
-        if idx.get("kind") == "claude" or cost is not None:
+        if idx.get("kind") in ("claude", "ask") or cost is not None:
             tail.append(paid_text(res) or (f"${cost}" if cost is not None else
                                            ("cost unknown" if res.get("killed") else "no cost")))
+        first = next((x.strip() for x in printable(res.get("answer")).splitlines() if x.strip()), "")
+        if first:
+            tail.append(first[:80])
         for word, key in (("approved", "approved"), ("answered", "answered"), ("cancelled", "cancelled")):
             if isinstance(idx.get(key), dict) and idx[key].get("words"):
                 tail.append(f"{word}: {idx[key]['words']}")
@@ -3671,7 +3980,7 @@ def cmd_gate(c, args):
 
 COMMANDS = {"submit": cmd_submit, "run": cmd_run, "queue": cmd_queue, "show": cmd_show, "approve": cmd_approve,
             "answer": cmd_answer, "cancel": cmd_cancel, "history": cmd_history, "pause": cmd_pause,
-            "resume": cmd_resume, "gate": cmd_gate, "preview": cmd_preview}
+            "resume": cmd_resume, "gate": cmd_gate, "preview": cmd_preview, "ask": cmd_ask}
 
 
 def main(argv):
@@ -3680,7 +3989,7 @@ def main(argv):
         return 2
     try:
         c = conf()
-        if argv[0] in ("approve", "answer", "cancel", "submit", "pause", "resume"):
+        if argv[0] in ("approve", "answer", "cancel", "submit", "pause", "resume", "ask"):
             refuse_inside(c, argv[0])           # gate refuses inside a job itself: its answer is JSON
         return COMMANDS[argv[0]](c, argv[1:])
     except Refused as e:
