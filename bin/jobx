@@ -74,6 +74,17 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   commits deletes the stale `origin/<lane>` (still that head, by lease; as lanex close does) and pushes its head as
   a new branch: never forced, and the stale commits never reach lanex merge's rebase (a `merge -s ours` would, and
   conflicts once main changes their lines). Plan 2026-12-13-jobx-place (jobs 129, 130).
+  "All on main by content" is `git cherry` with no `+`, or a tree: merging it into origin/main changes nothing (a
+  cherry-pick whose conflict was resolved, a hand merge: job 418, 2026-12-18, ran 33 files behind main as `git
+  cherry` called such a lane work of its own).
+- The place holds origin/main (lane jobx-base, 2026-12-18), whichever start it had: behind main, a fast-forward; with
+  work of its own, origin/main merged in (a merge commit, pushed with the run's commits; lanex merge's rebase drops
+  it); a conflict is aborted and refused with the commands that bring the lane to main, the lane set waiting, nothing
+  begun. `submit` refuses the same conflict (read only, `git merge-tree`). Only the run's own commits (no merges,
+  none on main) are held against `Writes:`. Why: a job built on a stale base reworks or undoes what main already holds.
+- The push reads origin as it is then: an origin/<lane> that is not in the run's head but all on main by content
+  (a session pushed it and merged it to main during the run: jobs 415, 417) is deleted by lease and the head pushed
+  as a new branch, as above; one with work of its own is never overwritten (a refused push fails the job).
 - Push or fail: a claude run's commits are pushed and read back from origin (`origin/<lane> holds <sha>`), or the
   job fails (exit 1 when it would have passed; a stop's exit kept), with the line `the commit is only local: <sha>
   in <worktree> (<why>); push it by hand: ...` on stdout and stderr, and a chain stopped (its next jobs would start
@@ -989,6 +1000,10 @@ def cmd_submit(c, args):
     lane = lane_of(opts)
     repo, clone = clone_of(c, opts)
     fetch(clone)
+    if mode != "script":
+        why = place_check(clone, lane)            # the run's place would refuse it (it holds origin/main)
+        if why:
+            raise Refused(1, why + "; nothing submitted")
     if mode == "script":
         if not pos:
             raise Refused(2, "usage: jobx submit --script <file> [args ...]")
@@ -1304,10 +1319,53 @@ def cmd_preview(c, args):
     return 1 if refused else 0
 
 
+def merge_with_main(wt, ref):
+    """`git merge-tree` of origin/main and <ref>, nothing written to the worktree. -> (tree or None, conflicted
+    paths): the tree a merge would make, None when it conflicts (or merge-tree fails: its error as the one path)."""
+    r = run(["git", "merge-tree", "--write-tree", "--name-only", "origin/main", ref], cwd=wt)
+    lines = r.stdout.splitlines()
+    if r.returncode == 0 and lines:
+        return lines[0].strip(), []
+    if r.returncode == 1 and lines:
+        return None, [x for x in lines[1:lines.index("")] if x] if "" in lines else [x for x in lines[1:] if x]
+    return None, [r.stderr.strip() or f"git merge-tree exit {r.returncode}"]
+
+
 def all_on_main_in(wt, ref):
-    """True when every commit of <ref> not on origin/main is there by content (`git cherry` shows no `+`)."""
+    """True when everything <ref> holds is on origin/main by content: `git cherry` shows no `+` (a rebase-merge,
+    the same patches anew), or merging <ref> into origin/main would change nothing (its tree is main's: a
+    cherry-pick whose conflict was resolved, a hand merge; job 418, 2026-12-18, ran on such a lane 33 files behind
+    main, as `git cherry` alone called it work of its own). None when git cannot tell (the caller refuses)."""
     r = run(["git", "cherry", "origin/main", ref], cwd=wt)
-    return r.returncode == 0 and not any(line.startswith("+") for line in r.stdout.splitlines())
+    if r.returncode != 0:
+        return None
+    if not any(line.startswith("+") for line in r.stdout.splitlines()):
+        return True
+    tree, _ = merge_with_main(wt, ref)
+    main = run(["git", "rev-parse", "origin/main^{tree}"], cwd=wt)
+    return tree is not None and main.returncode == 0 and tree == main.stdout.strip()
+
+
+def conflict_line(lane, paths):
+    """What to do when origin/<lane> holds work of its own that does not merge with main (the run refuses it: a
+    job's place holds origin/main, and jobx never resolves a conflict)."""
+    return (f"origin/{lane} does not merge cleanly with origin/main ({', '.join(paths[:8])}"
+            f"{', ...' if len(paths) > 8 else ''}): bring the lane to main first, in the lane's worktree: "
+            f"git fetch origin && git merge origin/main, resolve, commit, git push origin HEAD:{lane} "
+            "(or lanex merge the lane); then submit the job again")
+
+
+def place_check(wt, lane):
+    """At submit: what the run's place would refuse (lane jobx-base, 2026-12-18): origin/<lane> with work not on
+    main that conflicts with origin/main. Read only (the clone's refs, merge-tree). -> None or the refusal's text."""
+    if run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/origin/{lane}"], cwd=wt).returncode != 0:
+        return None
+    if run(["git", "merge-base", "--is-ancestor", "origin/main", f"origin/{lane}"], cwd=wt).returncode == 0:
+        return None
+    if all_on_main_in(wt, f"origin/{lane}"):
+        return None
+    tree, paths = merge_with_main(wt, f"origin/{lane}")
+    return None if tree else conflict_line(lane, paths)
 
 
 def stale_to_main(wt, lane):
@@ -1894,16 +1952,45 @@ class Runner:
             # not on main, so it starts from origin/main as above (2026-12-14: a worktree left at an older commit
             # ran stale code). A worktree with commits of its own (a stopped run's, not pushed yet) stays as it is.
             self.from_main()
+        self.hold_main()
         self.note(f"place: {self.wt}")
         self.collections()
 
     def all_on_main(self, ref):
-        """True when every commit of <ref> not on origin/main is there by content (`git cherry` shows no `+`): a
-        lane rebase-merged by lanex merge, its commits on main under other hashes. Plan 2026-12-13-jobx-place."""
-        r = run(["git", "cherry", "origin/main", ref], cwd=self.wt)
-        if r.returncode != 0:
-            raise Refused(1, f"git cherry origin/main {ref} failed: {r.stderr.strip()}; nothing begun")
-        return not any(line.startswith("+") for line in r.stdout.splitlines())
+        """True when <ref> is all on main by content (all_on_main_in: `git cherry`, or its tree): a lane
+        rebase-merged by lanex merge, or taken by hand. Plan 2026-12-13-jobx-place; lane jobx-base 2026-12-18."""
+        on = all_on_main_in(self.wt, ref)
+        if on is None:
+            raise Refused(1, f"git cannot tell whether {ref} is on origin/main; nothing begun")
+        return on
+
+    def hold_main(self):
+        """The place holds origin/main (lane jobx-base, 2026-12-18: job 418 ran on a lane 33 files behind main,
+        without the previous task's work). Main already in HEAD: nothing. HEAD behind main: a fast-forward. HEAD
+        with work of its own: origin/main merged in, a merge commit (never a rebase, never a force; lanex merge's
+        rebase drops it), pushed with the run's commits; a conflict is aborted and refused, nothing begun."""
+        if run(["git", "merge-base", "--is-ancestor", "origin/main", "HEAD"], cwd=self.wt).returncode == 0:
+            return
+        if run(["git", "merge-base", "--is-ancestor", "HEAD", "origin/main"], cwd=self.wt).returncode == 0:
+            m = run(["git", "merge", "--ff-only", "-q", "origin/main"], cwd=self.wt)
+            if m.returncode != 0:
+                raise Refused(1, f"the worktree could not move to origin/main: {m.stderr.strip()}; nothing begun")
+            self.note("fast-forwarded to origin/main")
+            return
+        tree, paths = merge_with_main(self.wt, "HEAD")
+        if tree is None:
+            line = conflict_line(self.lane, paths).replace("submit the job again", "run the job again")
+            r = run(["lanex", "state", self.lane, "waiting", oneline(line)[:300]])
+            self.note(f"lanex state waiting: exit {r.returncode}")
+            raise Refused(1, line + "; nothing begun")
+        m = run(["git", "merge", "--no-ff", "--no-edit", "-q", "-m",
+                 f"Merge origin/main into {self.lane} (jobx: a job's place holds main)", "origin/main"], cwd=self.wt)
+        if m.returncode != 0:
+            run(["git", "merge", "--abort"], cwd=self.wt)
+            raise Refused(1, f"origin/main could not be merged into {self.lane}: "
+                             f"{(m.stderr or m.stdout).strip()}; nothing begun")
+        self.note(f"merged origin/main into {self.lane}: "
+                  f"{run(['git', 'rev-parse', 'HEAD'], cwd=self.wt).stdout.strip()}")
 
     def from_main(self):
         """origin/<lane> is all on main by content (job 129: a fast-forward to it stopped every later task, the
@@ -2409,8 +2496,9 @@ class Runner:
         return rc
 
     def push(self):
-        """The run's commits to origin/<lane> (HEAD:<lane>, never forced). After a start from main (from_main) the
-        stale origin/<lane> is not HEAD's ancestor. When the run made commits, the stale branch is deleted first,
+        """The run's commits to origin/<lane> (HEAD:<lane>, never forced), read from origin as it is now. When
+        origin/<lane> is not HEAD's ancestor and all on main by content (stale at the start, from_main; or a session
+        pushed it and merged it to main during the run, jobs 415 and 417 of 2026-12-18), the stale branch is deleted first,
         as lanex close does with a branch all on main: only while origin/<lane> is still that head
         (--force-with-lease on the delete: a lease, nothing overwritten) and still all on main by content; then
         HEAD:<lane> is pushed as a new branch. Not a `merge -s ours` of the stale head: that keeps its commits
@@ -2418,35 +2506,46 @@ class Runner:
         lines since (the approvals lane, 2026-12-13; tests/jobx_test.py's case 5). No commit of the run: nothing
         pushed and nothing deleted, as before. -> None (nothing to push, or pushed and verified) or why the
         commits stay only in the worktree (a delete or push refused, origin/<lane> moved): pushed() fails the job."""
-        if self.stale_lane:
-            ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=self.wt)
-            if ahead.returncode != 0 or ahead.stdout.strip() in ("", "0"):
-                return None
-            if run(["git", "merge-base", "--is-ancestor", self.stale_lane, "HEAD"], cwd=self.wt).returncode != 0:
-                run(["git", "fetch", "-q", "origin"], cwd=self.wt)
-                now = run(["git", "rev-parse", "-q", "--verify", f"refs/remotes/origin/{self.lane}"], cwd=self.wt)
-                if now.returncode == 0:
-                    if now.stdout.strip() != self.stale_lane or not self.all_on_main(self.stale_lane):
-                        self.note(f"origin/{self.lane} moved during the run: nothing pushed, the run's commits are "
-                                  f"in {self.wt}")
-                        return f"origin/{self.lane} moved during the run"
-                    d = run(["git", "push", "-q", f"--force-with-lease=refs/heads/{self.lane}:{self.stale_lane}",
-                             "origin", f":refs/heads/{self.lane}"], cwd=self.wt)
-                    self.note(f"deleted the stale origin/{self.lane} (all on main by content): exit {d.returncode}")
-                    if d.returncode != 0:
-                        return f"the stale origin/{self.lane} could not be deleted: {d.stderr.strip()}"
-                r = run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{self.lane}"], cwd=self.wt)
-                self.note(f"pushed {ahead.stdout.strip()} commit(s) as a new origin/{self.lane}: exit {r.returncode}")
-                return self.verify_push(r)
-        ahead = run(["git", "rev-list", "--count", f"origin/{self.lane}..HEAD"], cwd=self.wt)
-        if ahead.returncode != 0:
-            ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=self.wt)
+        run(["git", "fetch", "-q", "origin"], cwd=self.wt)  # main as it is now: a session may have merged meanwhile
+        ahead = run(["git", "rev-list", "--count", "origin/main..HEAD"], cwd=self.wt)
         if ahead.returncode != 0:
             return f"the commits to push could not be counted: {ahead.stderr.strip()}"
         if ahead.stdout.strip() in ("", "0"):
-            return None
-        r = run(["git", "push", "-q", "origin", f"HEAD:{self.lane}"], cwd=self.wt)
-        self.note(f"pushed {ahead.stdout.strip()} commit(s): exit {r.returncode}")
+            return None                                   # nothing that is not on main: nothing to push
+        ls = run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{self.lane}"], cwd=self.wt)
+        if ls.returncode != 0:
+            return f"origin/{self.lane} could not be read: {ls.stderr.strip()}"
+        remote = ls.stdout.split()[0] if ls.stdout.strip() else None
+        if remote is None:
+            r = run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{self.lane}"], cwd=self.wt)
+            self.note(f"pushed {ahead.stdout.strip()} commit(s) as a new origin/{self.lane}: exit {r.returncode}")
+            return self.verify_push(r)
+        run(["git", "fetch", "-q", "origin", f"+refs/heads/{self.lane}:refs/remotes/origin/{self.lane}"],
+            cwd=self.wt)
+        if run(["git", "merge-base", "--is-ancestor", remote, "HEAD"], cwd=self.wt).returncode == 0:
+            n = run(["git", "rev-list", "--count", f"{remote}..HEAD"], cwd=self.wt).stdout.strip()
+            if n in ("", "0"):
+                return None
+            r = run(["git", "push", "-q", "origin", f"HEAD:{self.lane}"], cwd=self.wt)
+            self.note(f"pushed {n} commit(s): exit {r.returncode}")
+            return self.verify_push(r)
+        # origin/<lane> is not in HEAD: stale (all on main by content: at the start, or a session pushed and merged
+        # it during the run, jobs 415 and 417) or moved with work of its own (never overwritten)
+        if not self.all_on_main(remote):
+            if self.stale_lane and remote != self.stale_lane:
+                self.note(f"origin/{self.lane} moved during the run: nothing pushed, the run's commits are "
+                          f"in {self.wt}")
+                return f"origin/{self.lane} moved during the run"
+            r = run(["git", "push", "-q", "origin", f"HEAD:{self.lane}"], cwd=self.wt)   # refused: told loudly
+            self.note(f"pushed {ahead.stdout.strip()} commit(s): exit {r.returncode}")
+            return self.verify_push(r)
+        d = run(["git", "push", "-q", f"--force-with-lease=refs/heads/{self.lane}:{remote}",
+                 "origin", f":refs/heads/{self.lane}"], cwd=self.wt)
+        self.note(f"deleted the stale origin/{self.lane} (all on main by content): exit {d.returncode}")
+        if d.returncode != 0:
+            return f"the stale origin/{self.lane} could not be deleted: {d.stderr.strip()}"
+        r = run(["git", "push", "-q", "origin", f"HEAD:refs/heads/{self.lane}"], cwd=self.wt)
+        self.note(f"pushed {ahead.stdout.strip()} commit(s) as a new origin/{self.lane}: exit {r.returncode}")
         return self.verify_push(r)
 
     def verify_push(self, r):
@@ -2590,7 +2689,10 @@ class Runner:
         if self.stale_lane or run(["git", "rev-parse", "--verify", "-q", f"refs/remotes/{up}"],
                                   cwd=self.wt).returncode != 0:
             up = "origin/main"
-        r = run(["git", "diff", "--name-only", f"{up}..HEAD"], cwd=self.wt)
+        # the files of the commits not on <up> nor on main, merges left out: main merged in by the place
+        # (hold_main) is not the run's
+        r = run(["git", "log", "--no-merges", "--format=", "--name-only", "HEAD", f"^{up}", "^origin/main"],
+                cwd=self.wt)
         if r.returncode != 0:
             return f"the run's commits cannot be read against {up}: {r.stderr.strip()}", False
         outside = [x for x in r.stdout.split() if x != self.spec.get("plan")
