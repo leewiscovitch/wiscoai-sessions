@@ -2956,6 +2956,52 @@ class Jobx(unittest.TestCase):
         self.assertEqual((j["job"], j["kind"], j["held"], j["actions"]), (1001, "script", True, ["approve", "cancel"]))
         self.assertRegex(j["id"], r"^[0-9a-f]{16}$")
 
+    # == jobx counts: the queue in numbers, for a page that can change nothing ===============================
+    def counts(self):
+        r = self.jobx("counts")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(r.stdout.strip().splitlines()), 1, r.stdout)
+        return json.loads(r.stdout)
+
+    def test_counts_a_held_chain_waits_for_the_owner(self):
+        self.gate_held()
+        self.assertEqual(self.counts(), {"waiting": 1, "running": 0, "queued": 0, "stopped": 0,
+                                         "chains_waiting": [f"{LANE}/demo"]})
+
+    def test_counts_a_running_chain_and_its_queued_jobs(self):
+        self.gate_conf()
+        self.chain_submitted()
+        self.sq((1001, 1, "RUNNING", "None"), (1002, 2, "PENDING", "Dependency"),
+                (1003, 3, "PENDING", "Dependency"), (1004, 3, "PENDING", "Dependency"))
+        self.assertEqual(self.counts(), {"waiting": 0, "running": 1, "queued": 3, "stopped": 0,
+                                         "chains_waiting": []})
+
+    def test_counts_a_stopped_chain(self):
+        self.gate_conf()
+        self.chain_submitted()
+        self.sq((1003, 3, "PENDING", "DependencyNeverSatisfied"), (1004, 3, "PENDING", "Dependency"))
+        c = self.counts()
+        self.assertEqual((c["stopped"], c["waiting"], c["chains_waiting"]), (1, 0, []))
+
+    def test_counts_a_held_job_of_no_chain_waits_and_names_no_chain(self):
+        self.gate_conf()
+        self.jobx("submit", "--script", "tools/hello.sh")
+        self.rule("squeue", "%i|%j", f"1001|{LANE}:script|PENDING|JobHeldAdmin|\n")
+        self.assertEqual(self.counts(), {"waiting": 1, "running": 0, "queued": 0, "stopped": 0,
+                                         "chains_waiting": []})
+
+    def test_counts_an_empty_queue(self):
+        self.gate_conf()
+        self.sq()
+        self.assertEqual(self.counts(), {"waiting": 0, "running": 0, "queued": 0, "stopped": 0,
+                                         "chains_waiting": []})
+
+    def test_counts_holds_no_command_id_or_words(self):
+        self.gate_held()
+        out = self.jobx("counts").stdout
+        for word in ("rm -r out", "touch", "approve", "1001", "docs/plan.md"):
+            self.assertNotIn(word, out)
+
     def test_gate_list_a_stopped_chain_has_no_buttons(self):
         self.gate_conf()
         self.chain_submitted()

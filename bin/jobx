@@ -16,6 +16,8 @@ verdicts), `lanex` stays the truth for claims.
                                  what holds it, the commands that answer it), then the other jobs a line each;
                                  --needs-owner (or --needs-lee): only what waits for the owner; --flat: a line
                                  a job, as before the blocks
+  jobx counts                    the queue in numbers, one JSON line: waiting (for the owner), running, queued,
+                                 stopped, chains_waiting ("lane/chain"); no command, id or words (a status widget)
   jobx show <job>                the task, its rights, its checks, its output so far, its cost (an ask: its answer)
   jobx ask "<what>" [--model sonnet|opus|fable] [--credit|--plan] [--repo <r>] [--no-wait]   a question as a
                                  small read-only job, not held: on a terminal it waits and prints the answer
@@ -4080,9 +4082,30 @@ def cmd_gate(c, args):
     return ans["code"]
 
 
+def cmd_counts(c, args):
+    """The queue in numbers, one JSON line, for a page that can change nothing (a status widget): waiting (chains
+    held or approved part way, and held jobs of no chain: what waits for the owner), running and queued (jobs, the
+    held ones aside), stopped (chains), and chains_waiting, the waiting chains as "lane/chain". Read from the same
+    board the gate's `list` draws, so the two never disagree; and no more of it: no command, no job or approval id,
+    no words, so the line may leave the host."""
+    if args:
+        raise Refused(2, "usage: jobx counts")
+    board = gate_board(c)
+    waiting = [x for x in board["chains"] if x.get("state") in ("held", "approved")]
+    jobs = [j for x in board["chains"] for t in x.get("tasks", []) for j in t.get("jobs", [])] + board["jobs"]
+    out = {"waiting": len(waiting) + sum(1 for j in board["jobs"] if j.get("held") and j.get("actions")),
+           "running": sum(1 for j in jobs if j.get("state") == "running"),
+           "queued": sum(1 for j in jobs if j.get("state") == "pending" and not j.get("held")),
+           "stopped": sum(1 for x in board["chains"] if x.get("state") == "stopped"),
+           "chains_waiting": [f"{x.get('lane')}/{x.get('chain')}" for x in waiting]}
+    print(json.dumps(out))
+    return 0
+
+
 COMMANDS = {"submit": cmd_submit, "run": cmd_run, "queue": cmd_queue, "show": cmd_show, "approve": cmd_approve,
             "answer": cmd_answer, "cancel": cmd_cancel, "history": cmd_history, "pause": cmd_pause,
-            "resume": cmd_resume, "gate": cmd_gate, "preview": cmd_preview, "ask": cmd_ask}
+            "resume": cmd_resume, "gate": cmd_gate, "preview": cmd_preview, "ask": cmd_ask,
+            "counts": cmd_counts}
 
 
 def main(argv):
