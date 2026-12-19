@@ -74,8 +74,9 @@ read-only; this repo follows its own rules.
   and for a box that is down. **The hooks** (`hook <event>`, their lines `template/msg-hooks-settings.json`) show a
   lane's messages at a session's start, a prompt, a tool call's end and a turn's end, within a second or not at all;
   at a question box's end the hook `PostToolUse-ask` (the template's two lines, `"matcher": "AskUserQuestion"`) asks
-  the database whatever the flag says; a mark per session (`message_seen`, schema 2) shows a message once to each
-  session of a lane, for 24 hours from its first showing and never once acknowledged;
+  the database whatever the flag says; a mark per session (`message_seen`, schema 2) shows an answer, a question, a task or a
+  stop once to each session of a lane, for 24 hours from its first showing and never once acknowledged; a note or a
+  nudge is shown whole to one session of a lane, the next gets a count once and `lanex msg read --notes`;
   the hook `Stop-wait` (`asyncRewake`) is the idle session's waiter, `send --wait` tells the sender whether it was
   shown. **The watcher** (`watch`, one a host) turns a new row into the flag the hooks look at. **The watch's lines:**
   `bin/lanex-watch` reads the box for `MESSAGE` (the coordinator's own box), `UNREAD` (a lane's message not read in

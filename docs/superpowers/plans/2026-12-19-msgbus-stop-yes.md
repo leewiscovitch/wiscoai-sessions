@@ -669,3 +669,10 @@ Model: sonnet · Needs: nothing · After: L5's Y1 to Y4
 - **What can start now, side by side:** T1; T2 (then T3); L3 (the gate of Part C, in the adopting project's lane).
   T1 and T2 both change `bin/lanex-msg` (`SHOW_SQL` and `render` in T1, `cmd_send`, the watcher and `cmd_ack` in
   T2): one after the other in one lane, T1 first
+- **2026-12-19, T1 done** (lane `msgbus-next`, model opus, in a session as the coordinator's start said, not a job).
+  As written, with these calls: the count is also not given by `read --answer` (it is one answer, not a showing of
+  the lane); `read --notes` takes the notes whose first showing was to another session (`shown_to`), so a session
+  that took a note itself does not get it back there; the `more` line of `--notes` names `--notes`. Six earlier
+  tests that showed a `note` to a second session (the flow plan's behaviour) now use an `answer`, which keeps it.
+  Two of T1's six tests passed before the change, as they must: the answer kept, and `--notes --all` already a
+  usage error. The flow plan's open task is closed in its "Status notes". T2 may start

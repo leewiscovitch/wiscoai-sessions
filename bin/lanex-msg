@@ -8,10 +8,12 @@
   lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] [--wait <s>] <lane> <body|->
                       store a message for a lane (or `coordinator`); prints its id. --wait <s>: then wait until it
                       is shown: exit 0 when it is within <s> seconds, 4 when not
-  lanex msg read [--all | --answer]
+  lanex msg read [--all | --answer | --notes]
                       show this lane's messages new to this session (--all: also the shown ones still
-                      unacknowledged), once. --answer: the newest answer that carries the owner's words and is not
-                      acknowledged, shown or not, with its ack line; none: exit 1
+                      unacknowledged), once, and a count of the lane's notes another session took. --answer: the
+                      newest answer that carries the owner's words and is not acknowledged, shown or not, with its
+                      ack line; none: exit 1. --notes: the lane's notes and nudges of the last 24 hours first shown
+                      to another session, not acknowledged, in full, as often as asked
   lanex msg ack <id> [note]
                       acknowledge a message sent to this lane
   lanex msg list [<lane>] [--unread] [--since <time>] [--sent]
@@ -86,7 +88,10 @@ What it carries and why:
 - A mark per session (message_seen, schema 2) beside the row's first showing: a message one session of a lane took
   stays new to the lane's other sessions (a second session, the one that asked, its successor) for SEEN_WINDOW_H
   hours from that first showing and until it is acknowledged; the row's shown/shown_by/shown_to stay the first
-  showing, so the sender's side (send --wait, list, status, the watcher, the waiter) reads as before
+  showing, so the sender's side (send --wait, list, status, the watcher, the waiter) reads as before. That holds
+  for what carries (an answer, a question, a task, a stop): a note or a nudge is shown whole to one session of a
+  lane, and the lane's next session gets a count of them once (at its start, a prompt, a turn's end, read) and
+  `read --notes`: nobody acknowledges a note, so a new coordinator was shown 67 old ones in eight hours
 - The flag inbox/<lane> stays the lane's ("something no session was shown yet"): a message another session took
   reaches a working session at its turn's end, its next message or start, not at its next tool call
 - Python with the standard library only, as bin/jobx and bin/docsx: quoting text into SQL and reading a hook's JSON
@@ -104,7 +109,8 @@ import sys
 import threading
 import time
 
-USAGE = ("usage: lanex msg init | status | send [opts] <lane> <body> | read [--all | --answer] | ack <id> [note] |"
+USAGE = ("usage: lanex msg init | status | send [opts] <lane> <body> | read [--all | --answer | --notes] |"
+         " ack <id> [note] |"
          " list [<lane>] [--unread] [--since <time>] [--sent] | coordinator | watch [--once] [--sweep <s>] |"
          " wait [<lane>] [--deadline <s>] | --help")
 
@@ -459,10 +465,21 @@ UNACKED_SHOWN = f"(shown is not null and acked is null and {WANTS_ACK} and {NOT_
 # `messages` is aliased m.
 SEEN_BY = ("(m.shown_to = :'session' or exists (select 1 from message_seen s where s.message_id = m.id and"
            " s.session = :'session'))")
-# New to this session: never shown; or shown to another session less than SEEN_WINDOW_H hours ago and not
-# acknowledged. A session with no id (`read` at a shell) gets the lane-wide unshown ones only.
-NEW_TO = (f"({NOT_EXPIRED} and (shown is null or (:'session' <> '' and acked is null and shown > now() -"
-          f" interval '{SEEN_WINDOW_H} hours' and not {SEEN_BY})))")
+# What carries to a lane's next session: an answer, a question, a task, a stop. A note or a nudge is shown whole to
+# one session of a lane; the next gets a count of them (OLD_NOTES) and `read --notes` (plan 2026-12-19-msgbus-
+# stop-yes.md T1: a new coordinator was shown 67 old notes in eight hours).
+CARRIES = "(kind in ('answer','question','task') or urgency = 'stop')"
+# New to this session: never shown; or one that carries, shown to another session less than SEEN_WINDOW_H hours ago
+# and not acknowledged. A session with no id (`read` at a shell) gets the lane-wide unshown ones only.
+NEW_TO = (f"({NOT_EXPIRED} and (shown is null or ({CARRIES} and :'session' <> '' and acked is null and shown >"
+          f" now() - interval '{SEEN_WINDOW_H} hours' and not {SEEN_BY})))")
+# The lane's notes and nudges first shown to another session in the last SEEN_WINDOW_H hours, not acknowledged, not
+# expired: what `read --notes` gives, and (not seen by this session) what the notes' line counts.
+OLD_NOTES = (f"(kind in ('note','nudge') and urgency <> 'stop' and shown is not null and shown > now() - interval"
+             f" '{SEEN_WINDOW_H} hours' and acked is null and {NOT_EXPIRED} and shown_to is distinct from"
+             f" :'session')")
+NOTES_LINE = ("{n} notes of the last 24 hours were shown to another session of this lane and are not repeated:"
+              " lanex msg read --notes")
 
 SHOW_SQL = r"""
 begin;
@@ -472,7 +489,7 @@ with cand as (
 run as (select id, sum(w) over (order by id) as s, row_number() over (order by id) as rn from cand),
 take as (select id from run where s <= :limit or rn = 1),
 prev as (
-  select m.id, case when :'session' <> '' and m.shown is not null and not @SEEN_BY@
+  select m.id, case when m.shown is not null and (:'notes' = '1' or (:'session' <> '' and not @SEEN_BY@))
                     then to_char(m.shown at time zone 'UTC', 'HH24:MI') end as first_shown
     from messages m join take on take.id = m.id),
 upd as (
@@ -485,9 +502,17 @@ upd as (
    from take where m.id = take.id returning m.*),
 mark as (
   insert into message_seen (message_id, session, seen_by)
-  select id, :'session', :'by' from take where :'session' <> '' on conflict do nothing)
+  select id, :'session', :'by' from take where :'session' <> '' on conflict do nothing),
+cnt as (
+  select m.id from messages m
+   where :'count' = '1' and :'session' <> '' and m.to_lane = :'lane' and @OLD_NOTES@ and not @SEEN_BY@
+     and m.id not in (select id from take)),
+cmark as (
+  insert into message_seen (message_id, session, seen_by)
+  select id, :'session', 'count' from cnt on conflict do nothing)
 select json_build_object(
   'more', (select count(*) from cand) - (select count(*) from take),
+  'notes', (select count(*) from cnt),
   'rows', coalesce((select json_agg(json_build_object('id', id, 'from_lane', from_lane, 'kind', kind,
           'urgency', urgency, 'sent', to_char(sent at time zone 'UTC', 'YYYY-MM-DD HH24:MI'), 'reply_to', reply_to,
           'body', body, 'owner_words', owner_words, 'first_shown', prev.first_shown) order by id)
@@ -497,9 +522,12 @@ select json_build_object('left', count(*)) from messages where to_lane = :'lane'
 
 
 def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None, settings=None, deadline=None,
-              commit_by=None):
+              commit_by=None, count=False, notes=False):
     """Mark and return the lane's messages that `where_sql` picks, at most SHOW_LIMIT characters of them, the
-    oldest first: (rows, how many are left over). One transaction: a first part locks the candidates
+    oldest first: (rows, how many are left over, the old notes counted). `count` (a session's start, a prompt, a
+    turn's end, `read`): the lane's OLD_NOTES this session has not seen are counted and marked seen (`seen_by`
+    'count') in the same transaction, so the count is said once. `notes` (read --notes): every row carries
+    `first_shown`. One transaction: a first part locks the candidates
     (`for update skip locked`, so two sessions of one lane never get the same message at once), the update marks
     them and returns them, and each taken one gets the session's mark in message_seen (none for session ''). `commit_after(rows, more)`, when given, runs after the rows are read and before the commit
     (a hook prints there: killed before the commit, nothing is marked and the message is shown again). A message
@@ -511,13 +539,15 @@ def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None, set
     its PID and BoxDown raised. Defaults: the statement's limit and four seconds."""
     settings = settings or conf()
     asked = time.time()
-    script = SHOW_SQL.replace("@WHERE@", where_sql).replace("@UNSHOWN@", UNSHOWN).replace("@SEEN_BY@", SEEN_BY)
+    script = (SHOW_SQL.replace("@WHERE@", where_sql).replace("@UNSHOWN@", UNSHOWN).replace("@OLD_NOTES@", OLD_NOTES)
+              .replace("@SEEN_BY@", SEEN_BY))
     env = dict(os.environ)
     env["PGSERVICE"] = settings["service"]
     env["PGCONNECT_TIMEOUT"] = "3"
     env["PGOPTIONS"] = f"-c statement_timeout={int(statement_ms)}"
     cmd = ["psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-v", f"lane={lane}", "-v", f"by={by}",
-           "-v", f"session={session}", "-v", f"cost={HEADER_COST}", "-v", f"limit={SHOW_LIMIT}"]
+           "-v", f"session={session}", "-v", f"cost={HEADER_COST}", "-v", f"limit={SHOW_LIMIT}",
+           "-v", f"count={'1' if count else '0'}", "-v", f"notes={'1' if notes else '0'}"]
     if deadline is None:
         deadline = time.monotonic() + statement_ms / 1000 + 4
     if commit_by is None:
@@ -558,9 +588,9 @@ def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None, set
                 raise BoxDown(last_line(err) or "the connection failed")
             raise BoxError(error_line(err) or f"psql exited {proc.returncode}")
         first, second = json.loads(lines[0]), json.loads(lines[1])
-        rows, more = first["rows"], first["more"]
+        rows, more, old = first["rows"], first["more"], first["notes"]
         if commit_after is not None:
-            commit_after(rows, more)
+            commit_after(rows, more, old)
         try:
             proc.stdin.write("commit;\n")
             proc.stdin.close()
@@ -580,13 +610,14 @@ def show_rows(lane, where_sql, by, session, statement_ms, commit_after=None, set
         raise BoxError(last_line(proc.stderr.read()) or f"psql exited {proc.returncode}")
     if second["left"] == 0:
         remove_flag(lane, older_than=asked)
-    return rows, more
+    return rows, more, old
 
 
-def render(lane, rows, more, answer=False):
-    """The text of a showing (the record's), the same from a hook and from `read`; '' for no rows. `answer`
-    (read --answer): each row also gets the line that acknowledges it once acted on."""
-    if not rows:
+def render(lane, rows, more, answer=False, notes=0, more_cmd="lanex msg read"):
+    """The text of a showing (the record's), the same from a hook and from `read`; '' for no rows and no notes.
+    `answer` (read --answer): each row also gets the line that acknowledges it once acted on. `notes`: the count of
+    old notes, a line before the peer line."""
+    if not rows and not notes:
         return ""
     out = [f"lanex msg: {len(rows)} for lane {lane}"]
     for r in rows:
@@ -604,7 +635,9 @@ def render(lane, rows, more, answer=False):
         elif answer:
             out.append(f"-> lanex msg ack {r['id']} \"<what you did with it>\"")
     if more:
-        out.append(f"and {more} more: lanex msg read")
+        out.append(f"and {more} more: {more_cmd}")
+    if notes:
+        out.append(NOTES_LINE.format(n=notes))
     out.append(PEER_LINE)
     return "\n".join(out) + "\n"
 
@@ -719,14 +752,17 @@ WAITING_ANSWER = ("id = (select max(id) from messages where to_lane = :'lane' an
 
 
 def cmd_read(args):
-    if args not in ([], ["--all"], ["--answer"]):
+    if args not in ([], ["--all"], ["--answer"], ["--notes"]):
         die(2, USAGE)
     settings = conf()
     lane = my_lane()
     answer = args == ["--answer"]
-    where = WAITING_ANSWER if answer else f"{NEW_TO} or {UNACKED_SHOWN}" if args else NEW_TO
+    notes = args == ["--notes"]
+    where = {"--answer": WAITING_ANSWER, "--all": f"{NEW_TO} or {UNACKED_SHOWN}",
+             "--notes": OLD_NOTES}.get(args[0] if args else "", NEW_TO)
     try:
-        rows, more = show_rows(lane, where, "read", my_session(), 5000)
+        rows, more, old = show_rows(lane, where, "read", my_session(), 5000, count=not (answer or notes),
+                                    notes=notes)
     except BoxDown as e:
         die(3, f"the database cannot be reached (service {settings['service']}): {e}")
     except BoxError as e:
@@ -735,7 +771,8 @@ def cmd_read(args):
         die(3, f"the database refused (service {settings['service']}): {e}")
     if answer and not rows:
         die(1, f"no answer with the owner's words waits for lane {lane}")
-    sys.stdout.write(render(lane, rows, more, answer))
+    sys.stdout.write(render(lane, rows, more, answer, old,
+                            more_cmd="lanex msg read --notes" if notes else "lanex msg read"))
     return 0
 
 
@@ -1240,6 +1277,7 @@ LOG_MAX, LOG_KEEP = 1000, 200
 AT_TOOL = ("PostToolUse", "PostToolUseFailure")
 ASK_END = "PostToolUse-ask"   # a question box's end: no flag, no .down look; every message new to the session
 SHOWING = AT_TOOL + ("Stop", "UserPromptSubmit", "SessionStart", ASK_END)
+COUNTS_NOTES = ("Stop", "UserPromptSubmit", "SessionStart")   # the events whose showing carries the notes' line
 
 
 def hook_conf():
@@ -1341,10 +1379,10 @@ def hook_body(event, start):
         except OSError:
             pass
 
-    def emit(rows, more):
-        if not rows:
+    def emit(rows, more, notes):
+        if not rows and not notes:
             return
-        text = render(lane, rows, more)
+        text = render(lane, rows, more, notes=notes)
         if event == "Stop":
             answer = {"decision": "block", "reason": text}
         else:
@@ -1357,8 +1395,9 @@ def hook_body(event, start):
 
     asked = time.time()
     try:
-        rows, _ = show_rows(lane, hook_where(event, data), event, session, HOOK_STATEMENT_MS, emit, settings,
-                            deadline=start + HOOK_ANSWER, commit_by=start + HOOK_COMMIT)
+        rows, _, _ = show_rows(lane, hook_where(event, data), event, session, HOOK_STATEMENT_MS, emit, settings,
+                               deadline=start + HOOK_ANSWER, commit_by=start + HOOK_COMMIT,
+                               count=event in COUNTS_NOTES)
     except BoxDown as e:
         try:
             os.makedirs(inbox, exist_ok=True)

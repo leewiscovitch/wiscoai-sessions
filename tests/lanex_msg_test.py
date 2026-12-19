@@ -497,8 +497,8 @@ class TestMessages(Box):
         self.assertEqual(self.rows("select from_lane from messages"), [["lane-x"]])
 
     def test_read_by_a_second_session(self):
-        self.put("lane-b", "first")
-        self.put("lane-b", "second")
+        self.put("lane-b", "first", kind="answer")
+        self.put("lane-b", "second", kind="answer")
         code, out, err = self.run_tool("read", env=self.as_lane("lane-b", session="s2"))
         self.assertEqual(code, 0, err)
         self.assertIn("first", out)
@@ -1309,7 +1309,7 @@ class TestSeen(TestHooks):
         self.assertEqual(self.rows("select version from msg_schema"), [["2"]])
 
     def test_shown_to_one_session_is_new_to_another(self):
-        mid = self.put("lane-a", "for the lane")
+        mid = self.put("lane-a", "for the lane", kind="answer")
         text = self.text(self.hook("UserPromptSubmit", session_id=self.OLD)[0], "UserPromptSubmit")
         self.assertIn("for the lane", text)
         self.assertNotIn("first shown", text)
@@ -1332,11 +1332,11 @@ class TestSeen(TestHooks):
         self.assertEqual(self.hook("UserPromptSubmit", session_id=self.NEW)[0], "")
 
     def test_first_shown_long_ago_is_not_new(self):
-        old = self.put("lane-a", "from last week")
+        old = self.put("lane-a", "from last week", kind="answer")
         self.rows(f"update messages set shown = now() - interval '25 hours', shown_to = '{self.OLD}'"
                   f" where id = {old}")
         self.assertEqual(self.hook("UserPromptSubmit", session_id=self.NEW)[0], "")
-        recent = self.put("lane-a", "from this morning")
+        recent = self.put("lane-a", "from this morning", kind="answer")
         self.rows(f"update messages set shown = now() - interval '23 hours', shown_to = '{self.OLD}'"
                   f" where id = {recent}")
         text = self.text(self.hook("UserPromptSubmit", session_id=self.NEW)[0], "UserPromptSubmit")
@@ -1348,7 +1348,7 @@ class TestSeen(TestHooks):
         self.assertEqual(self.hook("UserPromptSubmit", session_id="sess-1")[0], "")
 
     def test_stop_shows_what_another_session_took(self):
-        self.put("lane-a", "taken by the old one")
+        self.put("lane-a", "taken by the old one", kind="answer")
         self.hook("UserPromptSubmit", session_id=self.OLD)
         out, _ = self.hook("Stop", session_id=self.NEW, stop_hook_active=False)
         self.assertIn("taken by the old one", self.text(out, "Stop"))
@@ -1356,13 +1356,13 @@ class TestSeen(TestHooks):
         self.assertIn("taken by the old one", self.text(out, "Stop"))
 
     def test_session_start_shows_what_another_session_took(self):
-        self.put("lane-a", "taken by the old one")
+        self.put("lane-a", "taken by the old one", kind="answer")
         self.hook("UserPromptSubmit", session_id=self.OLD)
         out, _ = self.hook("SessionStart", session_id=self.NEW, source="startup")
         self.assertIn("taken by the old one", self.text(out, "SessionStart"))
 
     def test_tool_call_does_not_ask_for_it(self):
-        self.put("lane-a", "taken by the old one")
+        self.put("lane-a", "taken by the old one", kind="answer")
         self.hook("UserPromptSubmit", session_id=self.OLD)
         if os.path.exists(self.flag()):
             os.remove(self.flag())
@@ -1397,6 +1397,87 @@ for _name in [n for n in vars(TestHooks) if n.startswith("test_")]:
     setattr(TestSeen, _name, None)
 
 
+class TestNotes(TestHooks):
+    """Old notes shown once (plan 2026-12-19-msgbus-stop-yes.md Task T1): a note or nudge is shown whole to one
+    session of a lane; the lane's next session gets a count once and `lanex msg read --notes`. An answer, a
+    question, a task and a stop keep the 24 hours of TestSeen. TestHooks' helpers; its own tests are not run again."""
+
+    NOTES_LINE = "notes of the last 24 hours were shown to another session of this lane and are not repeated"
+
+    def read(self, *args, session="s2", lane="lane-a"):
+        return self.run_tool("read", *args, env=self.hook_env(LANEX_LANE=lane, CLAUDE_CODE_SESSION_ID=session))
+
+    def text(self, out, event):
+        self.assertNotEqual(out, "", f"{event}: nothing shown")
+        return super().text(out, event)
+
+    def test_a_note_shown_to_one_session_is_not_shown_whole_to_the_next(self):
+        self.put("lane-a", "the old note")
+        code, out, err = self.read(session="s1")
+        self.assertEqual(code, 0, err)
+        self.assertIn("the old note", out)
+        text = self.text(self.hook("UserPromptSubmit", session_id="s2")[0], "UserPromptSubmit")
+        self.assertIn(f"1 {self.NOTES_LINE}: lanex msg read --notes", text)
+        self.assertNotIn("the old note", text)
+        self.assertTrue(text.startswith("lanex msg: 0 for lane lane-a\n"), text)
+        self.assertEqual(self.hook("UserPromptSubmit", session_id="s2")[0], "")
+
+    def test_an_answer_shown_to_one_session_still_reaches_the_next(self):
+        self.put("lane-a", "the answer", kind="answer")
+        self.assertEqual(self.read(session="s1")[0], 0)
+        text = self.text(self.hook("UserPromptSubmit", session_id="s2")[0], "UserPromptSubmit")
+        self.assertIn("the answer", text)
+        self.assertRegex(text, FIRST_SHOWN)
+        self.assertNotIn(self.NOTES_LINE, text)
+
+    def test_the_notes_line_is_not_given_at_a_tool_call(self):
+        mid = self.put("lane-a", "the old note")
+        self.assertEqual(self.read(session="s1")[0], 0)
+        self.touch(self.flag())
+        out, _ = self.hook("PostToolUse", session_id="s2", tool_name="Bash")
+        self.assertEqual(out, "")
+        self.assertEqual(self.rows(f"select count(*) from message_seen where session = 's2'"), [["0"]])
+        self.assertEqual(self.seen(mid), [["s1", "read"]])
+
+    def test_read_notes_gives_them_in_full_and_twice(self):
+        self.put("lane-a", "the old note")
+        self.put("lane-a", "a nudge", kind="nudge")
+        self.assertEqual(self.read(session="s1")[0], 0)
+        for _ in range(2):
+            code, out, err = self.read("--notes", session="s2")
+            self.assertEqual(code, 0, err)
+            self.assertIn("the old note", out)
+            self.assertIn("a nudge", out)
+            self.assertEqual(len(re.findall(FIRST_SHOWN, out)), 2, out)
+            self.assertLess(out.index("the old note"), out.index("a nudge"))
+        self.assertEqual(self.rows("select shown_to from messages order by id"), [["s1"], ["s1"]])
+
+    def test_a_new_coordinator_gets_a_count_not_the_notes(self):
+        for i in range(21):
+            self.put("coordinator", f"note number {i:02d}")
+        with open(os.path.join(self.h, "sessions", "coordinator"), "w") as f:
+            f.write("session=s1\n")
+        self.assertEqual(self.read(session="s1", lane="coordinator")[0], 0)
+        with open(os.path.join(self.h, "sessions", "coordinator"), "w") as f:
+            f.write("session=s2\n")
+        out, _ = self.hook("Stop", session_id="s2", stop_hook_active=False)
+        self.assertEqual(len(out.strip().splitlines()), 1, out)
+        text = self.text(out, "Stop")
+        self.assertIn(f"21 {self.NOTES_LINE}", text)
+        self.assertNotIn("note number", text)
+
+    def test_read_notes_with_all_is_usage(self):
+        for args in (("--notes", "--all"), ("--all", "--notes"), ("--notes", "--answer")):
+            self.assertEqual(self.read(*args)[0], 2, args)
+
+    def seen(self, mid):
+        return self.rows(f"select session, seen_by from message_seen where message_id = {mid} order by seen")
+
+
+for _name in [n for n in vars(TestHooks) if n.startswith("test_")]:
+    setattr(TestNotes, _name, None)
+
+
 ASK_ENTRY = {"matcher": "AskUserQuestion",
              "hooks": [{"type": "command", "command": "lanex-msg hook PostToolUse-ask", "timeout": 5}]}
 
@@ -1429,7 +1510,7 @@ class TestAskEnd(TestHooks):
         self.assertEqual(self.state(later), ["t", "PostToolUse-ask", "sess-1", "f"])
 
     def test_ask_end_shows_what_another_session_took(self):
-        self.put("lane-a", "taken by the old one")
+        self.put("lane-a", "taken by the old one", kind="answer")
         self.hook("UserPromptSubmit", session_id="sess-old")
         text = self.text(self.ask(session_id="sess-new"), "PostToolUse")
         self.assertIn("taken by the old one", text)

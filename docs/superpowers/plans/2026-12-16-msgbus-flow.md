@@ -515,3 +515,8 @@ Expect: `grep -c "a question box's end" docs/lanex/hooks.md` is not 0.
   `..._known_folder_does_not_rewrite_the_lanes_file`, `test_stop_wait_for_a_lane_opened_after_the_lanes_file`
   (the two that matter seen failing first). The hosts get it through the clone `lanex-msg` is linked from; a
   running watcher needs no restart
+
+- **2026-12-19, the second new task closed** by plan `2026-12-19-msgbus-stop-yes.md` Task T1 (lane `msgbus-next`,
+  model opus; the owner's "approved" to its proposal in that plan's session): a `note` or `nudge` is shown whole
+  to one session of a lane, the next gets a count once and `lanex msg read --notes`; an `answer`, a `question`, a
+  `task` and a `stop` keep the 24 hours of Task 1

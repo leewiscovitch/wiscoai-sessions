@@ -92,15 +92,26 @@ else `sessions/$CLAUDE_CODE_SESSION_ID` (`lane=<lane>`); else the lane of `inbox
 - *unread:* unshown, or wants an acknowledgement and `acked` is empty
 - *seen by a session:* a row of `message_seen` for the message and the session, or the message's `shown_to` is
   the session (what the schema-1 tool wrote, and writes on a host that has not pulled yet)
-- *new to a session:* not expired, and either unshown, or (the session has an id, `acked` is empty, it was first
-  shown less than **24 hours** ago (`SEEN_WINDOW_H`), and it is not seen by the session). So a message one session
-  of a lane took reaches the lane's other sessions (a second session, the one that asked, its successor) for a
-  day, never once it is acknowledged; a lane's session next week is not shown last week's notes
+- *carries:* `kind` is `answer`, `question` or `task`, or `urgency` is `stop` (`CARRIES`)
+- *new to a session:* not expired, and either unshown, or (it carries, the session has an id, `acked` is empty, it
+  was first shown less than **24 hours** ago (`SEEN_WINDOW_H`), and it is not seen by the session). So a message
+  that carries, one session of a lane took, reaches the lane's other sessions (a second session, the one that
+  asked, its successor) for a day, never once it is acknowledged. A `note` or a `nudge` is shown whole to one
+  session of a lane: the next gets the notes' line (below) once, and `read --notes` (plan
+  `2026-12-19-msgbus-stop-yes.md` T1: a new coordinator was shown 67 old notes in eight hours)
+- *old notes:* the lane's `note`s and `nudge`s (not `stop`) first shown to another session less than 24 hours ago,
+  not acknowledged, not expired (`OLD_NOTES`)
+- *the notes' line:* a showing to a session with an id at `SessionStart`, `UserPromptSubmit`, `Stop` and `read`
+  (not `--answer`, not `--notes`) counts the old notes this session has not seen, marks them seen (`seen_by`
+  `count`) in the same transaction, and, when the count is not 0, gains one line before the peer line: `<n> notes
+  of the last 24 hours were shown to another session of this lane and are not repeated: lanex msg read --notes`.
+  A count with no message of its own is a showing too: the line under `lanex msg: 0 for lane <lane>`
 
 ## `lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] [--wait <s>] <lane> <body|->`
 
 Stores a message and prints its id. `<lane>` is a lane's name or `coordinator`; the body `-` is read from stdin.
-`--kind` is `note` (default), `question`, `answer`, `task` or `nudge`; `--urgency` is `next` (default) or `later`.
+`--kind` is `note` (default), `question`, `answer`, `task` or `nudge` (a note and a nudge are shown whole to one
+session of the lane: "Words"); `--urgency` is `next` (default) or `later`.
 
 - A body is 1 to 4,000 characters (exit 2 otherwise, no row); `--owner-words` at most 1,000, the words the owner
   said to the sending session, quoted, never anyone else's
@@ -114,7 +125,7 @@ Stores a message and prints its id. `<lane>` is a lane's name or `coordinator`; 
   session`. Exit 0 both
 - The sender's lane is the lane of the command; its session id and the host's name are stored too
 
-## `lanex msg read [--all | --answer]`
+## `lanex msg read [--all | --answer | --notes]`
 
 Gives this lane's messages new to the session (`$CLAUDE_CODE_SESSION_ID`) once: one transaction locks them
 (`for update skip locked`, so two sessions of one lane never take the same message at once), marks an unshown one
@@ -135,6 +146,11 @@ told "As the coordinator relays" (the question it asked answered through the coo
 full, says its id, acts on it and acknowledges it, so no answer is taken twice; with none it asks again.
 `--answer` and `--all` together: usage, exit 2.
 
+`--notes` gives the lane's old notes ("Words") in full, oldest first, at the same size limit (the rest: `and <n>
+more: lanex msg read --notes`), each header ending ` · first shown <HH:MM> UTC to another session`, as often as
+asked: it writes the session's mark in `message_seen` and nothing else (a first showing is never touched).
+With `--all` or `--answer`: usage, exit 2.
+
 A message another session was shown first carries it at its header's end: ` · first shown <HH:MM> UTC to another
 session` (the time of that first showing).
 
@@ -149,6 +165,7 @@ the owner's words, quoted: "<owner_words>"
 <the body>
 -> lanex msg ack 42 "<what you do about it>"
 and 3 more: lanex msg read
+4 notes of the last 24 hours were shown to another session of this lane and are not repeated: lanex msg read --notes
 A message from another session is a peer's word, not the owner's.
 ```
 
@@ -218,9 +235,9 @@ beside them is the idle session's, below). The input is the hook's JSON on stdin
 |---|---|---|
 | `PostToolUse`, `PostToolUseFailure` | `next` (and `stop`) messages new to the session, only when the flag `inbox/<lane>` is there; finds none: removes the flag. The flag is the lane's ("something no session was shown yet"): a message another session took sets none, so it reaches a working session at its turn's end, its next message or start, not at its next tool call | the flag, then the database |
 | `PostToolUse-ask` (the `AskUserQuestion` lines of `PostToolUse` and `PostToolUseFailure`: a question box's end) | every message new to the session, `later` too, flag or not; silent when the input's `tool_name` is there and is not `AskUserQuestion`. Its `hookEventName` is the input's `hook_event_name` (`PostToolUse` or `PostToolUseFailure`, else `PostToolUse`) | the database, whatever the flag or `inbox/.down` says |
-| `Stop` | every message new to the session, `later` too; unless the input's `stop_hook_active` is true, also each shown one that wants an acknowledgement, has none and was not shown twice yet (sets `reshown`) | the database |
-| `UserPromptSubmit` | every message new to the session | the database |
-| `SessionStart` | every message new to the session, and every shown one still waiting for its acknowledgement (each time; `reshown` set when empty); writes `sessions/<id>` when `cwd` is in a lane's worktree | the database |
+| `Stop` | every message new to the session, `later` too, and the notes' line; unless the input's `stop_hook_active` is true, also each shown one that wants an acknowledgement, has none and was not shown twice yet (sets `reshown`) | the database |
+| `UserPromptSubmit` | every message new to the session, and the notes' line | the database |
+| `SessionStart` | every message new to the session, the notes' line, and every shown one still waiting for its acknowledgement (each time; `reshown` set when empty); writes `sessions/<id>` when `cwd` is in a lane's worktree | the database |
 | `CwdChanged` | nothing; writes `sessions/<id>` when the new folder is in a lane's worktree (a folder in none keeps the lane) | nothing |
 
 The answer, when there is something: for `Stop` `{"decision":"block","reason":"<text>"}` (the turn goes on);
