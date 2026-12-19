@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lanex-watch: waits until a lane needs the coordinator, then prints one line and exits.
 #
-# Usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] [--unread <s>] [--quiet-remind <s>] [--carry <file>] [--log <file>]
+# Usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] [--server <name>] [--unread <s>] [--quiet-remind <s>] [--carry <file>] [--log <file>]
 #   defaults 7200, 60, 180, 1800, 2, 120, 7200. Run it as a background command; restart it after each wake.
 #        lanex-watch --once --state <file> [--pending <s>] [--quiet <s>] [--spare <n>] [--log <file>]     (for a host timer)
 #   One round, no sleep. Prints every line that stands now and was not in <file> at the last round (a line's key is
@@ -41,7 +41,9 @@
 #                                           MESSAGE, UNREAD, WATCHER read the box only through `lanex-msg list
 #                                           <lane> --unread` and `lanex-msg status` (on the PATH, under timeout 10);
 #                                           missing, or any exit but 0 (3: no box): no line, the watch as before
-#   FULL: <n> of <N> places                 the session processes are within --spare of the server's --capacity;
+#   FULL: <n> of <N> places                 this host's own server's session processes are within --spare of its
+#                                           --capacity (the server whose --name is --server <name>, default `hostname
+#                                           -s`; one server alone is taken whatever its name; see full());
 #                                           reported when it becomes true during the run, not if true at the start
 #   DEADLINE                                nothing happened in time
 # Order within a round: LEFT, WAITING, MESSAGE, UNREAD, PENDING, QUIET, OVER, WATCHER, FULL; the first line found is
@@ -95,6 +97,7 @@ interval=60
 pending=180
 quiet=1800
 spare=2
+server=""
 unread=120
 remind=7200
 transcripts=${LANEX_WATCH_TRANSCRIPTS:-$HOME/.claude/projects}
@@ -105,7 +108,7 @@ state=""
 carry=""
 logfile=${LANEX_WATCH_LOG:-}
 flags=$*
-usage="usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] [--unread <s>] [--quiet-remind <s>] [--carry <file>] [--log <file>] | --once --state <file>"
+usage="usage: lanex-watch [--deadline <s>] [--interval <s>] [--pending <s>] [--quiet <s>] [--spare <n>] [--server <name>] [--unread <s>] [--quiet-remind <s>] [--carry <file>] [--log <file>] | --once --state <file>"
 while [ $# -gt 0 ]; do
   case $1 in
     --deadline) deadline=${2:-}; shift 2 ;;
@@ -113,6 +116,7 @@ while [ $# -gt 0 ]; do
     --pending) pending=${2:-}; shift 2 ;;
     --quiet) quiet=${2:-}; shift 2 ;;
     --spare) spare=${2:-}; shift 2 ;;
+    --server) server=${2:-}; shift 2 ;;
     --unread) unread=${2:-}; shift 2 ;;
     --quiet-remind) remind=${2:-}; shift 2 ;;
     --once) once=1; shift ;;
@@ -178,18 +182,51 @@ last_touch() {
   done < <(find "$transcripts" -name '*.jsonl' -mmin -2880 -printf '%T@ %p\n' 2> /dev/null | sort -rn)
   echo "$2"
 }
-# full: prints "FULL: <n> of <N> places" when the sessions are within --spare of the server's --capacity
+# full: prints "FULL: <n> of <N> places" when this host's own server's sessions are within --spare of its --capacity.
+# A host may run several servers, each under a tmux and a `bash -c` wrapper whose command line holds the same words:
+# only a process whose argv[0] is the `claude` program and whose arguments hold `remote-control` is a server. The own
+# one is the one whose --name is --server (default `hostname -s`); with a single server, that one whatever its name;
+# several and none named so: nothing. Its sessions are the session processes (--sdk-url and --session-id) whose
+# PPid (/proc/<pid>/status) is the server's pid: the process tree, as the program starts them; with a single
+# server every session process counts (the places are the host's, and a status file is not needed).
 full() {
-  local d w cap="" n=0
+  local d pid a i name cap w ppid n=0 want=${server:-$(hostname -s 2> /dev/null)}
+  local -a args=() spids=() snames=() scaps=() sess=()
   SERVER_PID=""
   for d in "$proc"/[0-9]*/cmdline; do
-    w=$(tr '\0' ' ' 2> /dev/null < "$d") || continue
-    case " $w" in
-      *" remote-control "*"--capacity "[0-9]*) [ -n "$cap" ] || { cap=${w#*--capacity }; cap=${cap%%[!0-9]*}; d=${d%/cmdline}; SERVER_PID=${d##*/}; } ;;
-      *" --sdk-url "*" --session-id "*) n=$((n + 1)) ;;
-    esac
+    mapfile -d '' -t args 2> /dev/null < "$d" || continue
+    [ "${#args[@]}" -gt 0 ] || continue
+    pid=${d%/cmdline}; pid=${pid##*/}
+    w=" ${args[*]} "
+    if [ "${args[0]##*/}" = claude ] && [[ $w == *" remote-control "* ]]; then
+      name="" cap=""
+      for ((i = 1; i < ${#args[@]}; i++)); do
+        a=${args[i]}
+        case $a in
+          --name) name=${args[i + 1]:-} ;;
+          --name=*) name=${a#--name=} ;;
+          --capacity) cap=${args[i + 1]:-} ;;
+          --capacity=*) cap=${a#--capacity=} ;;
+        esac
+      done
+      spids+=("$pid"); snames+=("$name"); scaps+=("$cap")
+    elif [[ $w == *" --sdk-url "* && $w == *" --session-id "* ]]; then
+      ppid=$(awk '$1=="PPid:"{print $2}' "$proc/$pid/status" 2> /dev/null)
+      sess+=("$pid ${ppid:-}")
+    fi
   done
-  [ -n "$cap" ] && [ "$n" -ge $((cap - spare)) ] && echo "FULL: $n of $cap places"
+  cap=""
+  if [ "${#spids[@]}" -eq 1 ]; then
+    SERVER_PID=${spids[0]}; cap=${scaps[0]}; n=${#sess[@]}
+  else
+    for i in "${!spids[@]}"; do
+      [ "${snames[i]}" = "$want" ] || continue
+      SERVER_PID=${spids[i]}; cap=${scaps[i]}
+      for a in "${sess[@]}"; do [ "${a#* }" = "$SERVER_PID" ] && n=$((n + 1)); done
+      break
+    done
+  fi
+  [[ $cap =~ ^[0-9]+$ ]] && [ "$n" -ge $((cap - spare)) ] && echo "FULL: $n of $cap places"
   return 0
 }
 

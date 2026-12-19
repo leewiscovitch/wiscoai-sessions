@@ -123,6 +123,25 @@ out=$(timeout 30 "$watch" --interval 1 --deadline 4); wait
 proc 100 claude remote-control
 out=$(quick); [ "$out" = DEADLINE ] || miss "no --capacity: '$out'"
 rm -rf "$dir"/proc/*
+# two servers on one host, each under tmux and bash -c wrappers carrying the same words; sessions by PPid in status
+status() { printf 'Name:\tx\nPPid:\t%s\n' "$2" > "$dir/proc/$1/status"; }
+proc 90 tmux new-session -d "claude remote-control --name other --capacity 4"
+proc 91 bash -c "while true; do claude remote-control --name other --capacity 4; done"
+proc 92 tmux new-session -d "claude remote-control --name own --capacity 12"
+proc 93 bash -c "while true; do claude remote-control --name own --capacity 12; done"
+proc 100 /usr/bin/claude remote-control --name other --capacity 4
+proc 101 claude remote-control --name own --capacity 12
+for i in 1 2 3; do proc "20$i" claude --sdk-url x --session-id "o$i"; status "20$i" 100; done
+for i in 4 5 6 7 8 9 10 11 12 13; do proc "2$i" claude --sdk-url x --session-id "w$i"; status "2$i" 101; done
+out=$(timeout 30 "$watch" --once --state "$dir/st2" --server own 2>&1; rm -f "$dir/st2"); [ "$out" = "FULL: 10 of 12 places" ] || miss "two servers, own: '$out'"
+out=$(timeout 30 "$watch" --once --state "$dir/st2" --server other 2>&1; rm -f "$dir/st2"); [ "$out" = "FULL: 3 of 4 places" ] || miss "two servers, other: '$out'"
+out=$(timeout 30 "$watch" --once --state "$dir/st2" --server none 2>&1; rm -f "$dir/st2"); [ -z "$out" ] || miss "two servers, none named so: '$out'"
+rm -rf "$dir"/proc/*
+# one server, any name: unchanged
+proc 100 claude remote-control --name elsewhere --capacity 3
+proc 201 claude --sdk-url x --session-id a; proc 202 claude --sdk-url x --session-id b
+out=$(timeout 30 "$watch" --once --state "$dir/st2" 2>&1; rm -f "$dir/st2"); [ "$out" = "FULL: 2 of 3 places" ] || miss "one server, other name: '$out'"
+rm -rf "$dir"/proc/*
 # ---- QUIET reads the right conversation file (the fault of 2026-12-09: 218 min for a lane 30 min old)
 # tline <name> <cwd> <minutes ago>: appends a line as the session program writes it, with its time
 tline() { printf '{"type":"y","cwd":"%s","timestamp":"%s"}\n' "$2" "$(date -u -d "$3 minutes ago" +%FT%T.000Z)" >> "$dir/tr/p/$1.jsonl"; }
