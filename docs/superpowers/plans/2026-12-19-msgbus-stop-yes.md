@@ -34,8 +34,8 @@ approvals on the page)"): "Approve as is".
 
 ## Open for the owner
 
-1. **Old notes (Part A).** Put to him by this plan's session before the merge; his answer is in "Status notes".
-   Task T1 is written to the recommendation.
+1. **Old notes (Part A).** Put to him by this plan's session before the merge: approved as proposed (his words
+   in "Status notes"). Task T1 is the proposal.
 2. **The rest is in "Calls made in this plan"**: each is a call of the plan's writer, not his words. The ones a
    reader should look at first: the fuse (a `stop` lets go after 20 refusals of one session), who may send a
    `stop` (any lane), and the order with lane `approvals` (below). An edit changes the task named there before it
@@ -219,7 +219,7 @@ update msg_schema set version = 3 where version < 3;
 
 ### Task T1: a note is shown whole to one session of a lane (job)
 
-Model: opus · Needs: nothing · After: the owner's answer to question 1
+Model: opus · Needs: nothing
 
 The fault, read from the adopting project's box on 2026-12-19: in eight hours 67 showings to a coordinator's
 session of messages first shown to an earlier one (43 at a `Stop`, 24 by `read`), every one a `note`. It is the
@@ -662,3 +662,10 @@ Model: sonnet · Needs: nothing · After: L5's Y1 to Y4
 - **2026-12-19, the plan written** (lane `msgbus-next`, model fable, in a session). Nothing is built. Read on the
   way: the session program's documentation of `PreToolUse` (above) and the adopting project's box, read only (T1's
   numbers)
+- **2026-12-19 21:30 UTC, the owner's answer to question 1** (in the lane's session, to "Old notes: approve the
+  proposal as is (shown whole once per lane, then a count, `read --notes` for the rest), edit it, or cancel?"):
+  "approved". T1 is as written. The other calls ("Calls made in this plan") were shown to him in the same message
+  as the plan writer's own; he said nothing against them, which is no yes: each live step asks him as its task says
+- **What can start now, side by side:** T1; T2 (then T3); L3 (the gate of Part C, in the adopting project's lane).
+  T1 and T2 both change `bin/lanex-msg` (`SHOW_SQL` and `render` in T1, `cmd_send`, the watcher and `cmd_ack` in
+  T2): one after the other in one lane, T1 first
