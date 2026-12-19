@@ -78,7 +78,11 @@ read-only; this repo follows its own rules.
   stop once to each session of a lane, for 24 hours from its first showing and never once acknowledged; a note or a
   nudge is shown whole to one session of a lane, the next gets a count once and `lanex msg read --notes`;
   the hook `Stop-wait` (`asyncRewake`) is the idle session's waiter, `send --wait` tells the sender whether it was
-  shown. **The watcher** (`watch`, one a host) turns a new row into the flag the hooks look at. **The watch's lines:**
+  shown. **A `stop`** (`send --urgency stop`) stands in the lane's stop file (`inbox/.stop.<lane>`); the template's
+  `PreToolUse` line runs the launcher `hooks/msg-pre` (`#!/bin/bash`: nothing held, no Python, about 9 ms; its test
+  `tests/msg_pre_test.sh`), and `hook PreToolUse` refuses every tool call of a lane `msg.conf`'s `stop=` names but a
+  plain `lanex msg ack|read|list|status|send`, from the file alone; the kill file `pre.off`, the fuse at 20
+  refusals; plan `docs/superpowers/plans/2026-12-19-msgbus-stop-yes.md`. **The watcher** (`watch`, one a host) turns a new row into the flag the hooks look at. **The watch's lines:**
   `bin/lanex-watch` reads the box for `MESSAGE` (the coordinator's own box), `UNREAD` (a lane's message not read in
   time: the nudge) and `WATCHER` (a host's watcher is dead), and its head says what the coordinator does with every
   line (plans `docs/superpowers/plans/2026-12-14-msgbus.md`, the rules its Task 6, and

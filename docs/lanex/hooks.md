@@ -182,6 +182,13 @@ For the user's or the managed settings file of every host that runs sessions (Ta
 }
 ```
 
+The message box's lines are apart, in `template/msg-hooks-settings.json` (`docs/lanex/msg.md`). Its `PreToolUse`
+line has no matcher and is a shell line, not a command of `lanex-msg`:
+`[ -e "${LANEX_HOME:-$HOME/.local/state/lanex}/pre.off" ] || <clone>/hooks/msg-pre; exit 0`. **Exit 2 at
+`PreToolUse` refuses the tool call** (stderr as the reason), so this line must never end in 2: bash exits 2 on a
+syntax error, and the trailing `exit 0` keeps a broken launcher from holding every session. A refusal is only
+ever the JSON answer's `deny`.
+
 ## The inputs, as the documentation shows them
 
 What Task 5's tests feed `lanex hook` (paths shortened):

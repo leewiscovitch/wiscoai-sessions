@@ -1,0 +1,24 @@
+#!/bin/bash
+# msg-pre: the launcher of the message box's tool-call hook (plan docs/superpowers/plans/2026-12-19-msgbus-stop-yes.md
+# T3). The settings' PreToolUse line runs it before every tool call of every session:
+#   [ -e "<home>/pre.off" ] || <clone>/hooks/msg-pre; exit 0
+# Usage: msg-pre (no arguments; the hook's JSON input on stdin, passed on unread).
+# With no <home>/inbox/.stop.* (a lane held by a `stop`) and no <home>/inbox/.approved.* (a lane with the owner's
+# yes) it exits 0 having started nothing and read nothing else: that is every call of a host where nothing is held.
+# Else it runs <its own folder>/../bin/lanex-msg hook PreToolUse with its stdin and stdout, its stderr dropped, and
+# exits 0 whatever that did. <home> is $LANEX_HOME, default ~/.local/state/lanex.
+# Exit codes: 0 always.
+# #!/bin/bash, not /usr/bin/env bash: env alone added 6 ms to each call (15.2 against 8.9 ms, 100 runs, T3 Step 7).
+# Rules it carries: a hook in front of every tool call costs a shell's start and a glob when nothing is held (no
+# Python, no psql; measured in docs/lanex/msg.md); and it never exits 2, which would refuse the call: a broken
+# tool behind it is a hook that does nothing, never one that holds every session of every host that follows main.
+# The settings' line exits 0 by itself as well (a syntax error in this file after a bad merge exits 2 in bash), and
+# looks at the kill file pre.off before any file of this repo is read.
+home=${LANEX_HOME:-$HOME/.local/state/lanex}
+for f in "$home"/inbox/.stop.* "$home"/inbox/.approved.*; do
+  [ -e "$f" ] || continue
+  here=$(dirname "$(readlink -f "$0")")
+  "$here/../bin/lanex-msg" hook PreToolUse 2> /dev/null
+  exit 0
+done
+exit 0

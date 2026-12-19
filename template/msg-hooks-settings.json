@@ -1,5 +1,6 @@
 {
   "hooks": {
+    "PreToolUse": [{"hooks": [{"type": "command", "command": "[ -e \"${LANEX_HOME:-$HOME/.local/state/lanex}/pre.off\" ] || msg-pre; exit 0", "timeout": 5}]}],
     "SessionStart": [{"hooks": [{"type": "command", "command": "lanex-msg hook SessionStart", "timeout": 5}]}],
     "CwdChanged": [{"hooks": [{"type": "command", "command": "lanex-msg hook CwdChanged", "timeout": 5}]}],
     "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "lanex-msg hook UserPromptSubmit", "timeout": 5}]}],

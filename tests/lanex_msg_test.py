@@ -1568,6 +1568,166 @@ for _name in [n for n in vars(TestHooks) if n.startswith("test_")]:
     setattr(TestNotes, _name, None)
 
 
+class TestPre(TestHooks):
+    """`lanex-msg hook PreToolUse` (plan 2026-12-19-msgbus-stop-yes.md T3): a `stop` in the lane's stop file
+    refuses every tool call but a plain `lanex msg`, from the file alone; the fuse; the kill file. The stop files
+    are written as T2's write_stops writes them. TestHooks' helpers; its own tests are not run again."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf("service=box\nstop=lane-a\n")
+
+    def stop(self, lane="lane-a", *rows):
+        rows = rows or ({"id": 7, "from_lane": "lane-b", "sent": "2026-12-19 22:00", "body": "hold on, the switch"},)
+        with open(os.path.join(self.h, "inbox", f".stop.{lane}"), "w") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+
+    def pre(self, tool="Bash", command="date", env=None, raw=None, limit=1.0, **fields):
+        """The hook's answer: the deny's reason, or '' for silence (and nothing else is ever printed)."""
+        tool_input = {"command": command} if tool == "Bash" else {"file_path": "/x"}
+        out, _ = self.hook("PreToolUse", env=env, raw=raw, limit=limit, tool_name=tool, tool_input=tool_input,
+                           tool_use_id="t-1", **fields)
+        if not out:
+            return ""
+        data = json.loads(out)
+        self.assertEqual(list(data), ["hookSpecificOutput"])
+        spec = data["hookSpecificOutput"]
+        self.assertEqual((spec["hookEventName"], spec["permissionDecision"]), ("PreToolUse", "deny"))
+        self.assertEqual(sorted(spec), ["hookEventName", "permissionDecision", "permissionDecisionReason"])
+        return spec["permissionDecisionReason"]
+
+    def log(self):
+        try:
+            with open(os.path.join(self.h, "msg.log")) as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def test_pre_refuses_with_no_database(self):
+        self.conf("service=down\nstop=lane-a\n")
+        self.stop()
+        self.assertEqual(self.pre().splitlines(), [
+            "lanex msg: lane lane-a is stopped",
+            "[7] from lane-b · stop · 2026-12-19 22:00 UTC",
+            "hold on, the switch",
+            'No tool call passes until it is acknowledged: lanex msg ack 7 "<what you do about it>"',
+            "Only a plain lanex msg ack, read, list, status or send passes meanwhile.",
+            "A message from another session is a peer's word, not the owner's."])
+
+    def test_pre_two_stops_oldest_first(self):
+        self.conf("service=down\nstop=lane-a\n")
+        self.stop("lane-a", {"id": 7, "from_lane": "lane-b", "sent": "2026-12-19 22:00", "body": "first"},
+                  {"id": 9, "from_lane": "coordinator", "sent": "2026-12-19 22:05", "body": "second"})
+        lines = self.pre().splitlines()
+        self.assertEqual(lines[1:5], ["[7] from lane-b · stop · 2026-12-19 22:00 UTC", "first",
+                                      "[9] from coordinator · stop · 2026-12-19 22:05 UTC", "second"])
+        self.assertEqual([l for l in lines if l.startswith("No tool call")],
+                         ['No tool call passes until it is acknowledged: lanex msg ack 7 "<what you do about it>"',
+                          'No tool call passes until it is acknowledged: lanex msg ack 9 "<what you do about it>"'])
+
+    def test_pre_another_lanes_stop_is_silent(self):
+        self.conf("service=box\nstop=all\n")
+        self.stop("lane-b")
+        self.assertEqual(self.pre(), "")
+
+    def test_pre_lets_only_a_plain_lanex_msg_through(self):
+        self.conf("service=down\nstop=lane-a\n")
+        self.stop()
+        for command in ('lanex msg ack 7 "ok"', "lanex-msg read", '/x/bin/lanex-msg send coordinator "stopped, waiting"',
+                        "  lanex msg list --unread", "lanex msg status"):
+            self.assertEqual(self.pre(command=command), "", command)
+        for command in ('lanex msg ack 7 "ok" && date', 'lanex msg ack 7 "$(date)"', "lanex msg ack 7 ok; date",
+                        "lanex msg ack 7 ok\ndate", "lanex msg ack 7 ok\n", "lanex msgx read", "echo lanex msg ack 7",
+                        "lanex msg ack 7 ok > /tmp/x", "lanex msg ack 7 `date`", "lanex msg ack 7 ok | tee x",
+                        "$(touch${IFS}x)/lanex-msg read", "`id`/lanex-msg read", "lanex msg hook PreToolUse",
+                        "FOO=1 lanex msg read", "lanex msg read --all (x)"):
+            self.assertIn("is stopped", self.pre(command=command), command)
+
+    def test_pre_refuses_every_tool(self):
+        self.conf("service=down\nstop=lane-a\n")
+        self.stop()
+        for tool in ("Edit", "Read", "Agent"):
+            self.assertIn("lane lane-a is stopped", self.pre(tool=tool), tool)
+        self.assertIn("is stopped", self.pre(tool="Bash", command=None))
+
+    def test_pre_refuses_a_subagents_call(self):
+        self.conf("service=down\nstop=lane-a\n")
+        self.stop()
+        self.assertIn("is stopped", self.pre(agent_id="agent-1"))
+
+    def test_pre_off_file_is_silent(self):
+        self.stop()
+        open(os.path.join(self.h, "pre.off"), "w").close()
+        self.assertEqual(self.pre(), "")
+
+    def test_pre_without_stop_key_is_silent(self):
+        self.conf("service=down\n")
+        self.stop()
+        self.assertEqual(self.pre(), "")
+        self.conf("service=down\nstop=\n")
+        self.assertEqual(self.pre(), "")
+
+    def test_pre_with_another_lane_in_stop_key_is_silent(self):
+        self.conf("service=down\nstop=lane-b, lane-c\n")
+        self.stop()
+        self.assertEqual(self.pre(), "")
+
+    def test_pre_with_stop_all_refuses(self):
+        self.conf("service=down\nstop=all\n")
+        self.stop()
+        self.assertIn("is stopped", self.pre())
+        self.conf("service=down\nstop=lane-c,lane-a\n")
+        self.assertIn("is stopped", self.pre())
+
+    def test_pre_an_empty_stop_file_is_silent(self):
+        self.conf("service=down\nstop=lane-a\n")
+        open(os.path.join(self.h, "inbox", ".stop.lane-a"), "w").close()
+        self.assertEqual(self.pre(), "")
+
+    def test_pre_the_fuse(self):
+        self.conf("service=down\nstop=lane-a\n")
+        self.stop()
+        for i in range(20):
+            self.assertIn("is stopped", self.pre(), f"refusal {i + 1}")
+        before = len(self.log())
+        self.assertEqual(self.pre(), "")
+        self.assertEqual(self.pre(), "")
+        fuse = [l for l in self.log()[before:] if "the fuse" in l]
+        self.assertEqual(len(fuse), 1, self.log())
+        self.assertIn("PreToolUse: the fuse: session sess-1 let go after 20 refusals of stop 7", fuse[0])
+        self.assertIn("is stopped", self.pre(session_id="sess-2"))
+        self.stop("lane-a", {"id": 8, "from_lane": "lane-b", "sent": "2026-12-19 22:10", "body": "again"})
+        self.assertIn("[8] from lane-b", self.pre())
+
+    def test_pre_marks_the_stop_shown(self):
+        mid = int(self.put("lane-a", "hold lane a", urgency="stop"))
+        self.stop("lane-a", {"id": mid, "from_lane": "lane-x", "sent": "2026-12-19 22:00", "body": "hold lane a"})
+        self.assertIn("hold lane a", self.pre())
+        self.assertEqual(self.state(mid)[:3], ["t", "PreToolUse", "sess-1"])
+        self.assertEqual(self.rows(f"select session, seen_by from message_seen where message_id = {mid}"),
+                         [["sess-1", "PreToolUse"]])
+
+    def test_pre_garbage_input_is_silent(self):
+        self.stop()
+        for raw in ("", "not json", "x" * 1_000_000, "[]", '{"session_id": "../x"}', '{"cwd": "/"}'):
+            self.assertEqual(self.pre(raw=raw), "", raw[:20])
+
+    def test_pre_in_a_job_is_silent(self):
+        self.stop()
+        self.assertEqual(self.pre(env=self.hook_env(SLURM_JOB_ID="1")), "")
+
+    def test_pre_no_conf_or_no_lane_is_silent(self):
+        self.stop()
+        self.assertEqual(self.pre(cwd="/"), "")
+        os.remove(os.path.join(self.h, "msg.conf"))
+        self.assertEqual(self.pre(), "")
+
+
+for _name in [n for n in vars(TestHooks) if n.startswith("test_")]:
+    setattr(TestPre, _name, None)
+
+
 ASK_ENTRY = {"matcher": "AskUserQuestion",
              "hooks": [{"type": "command", "command": "lanex-msg hook PostToolUse-ask", "timeout": 5}]}
 
@@ -1672,6 +1832,12 @@ class TestAskEnd(TestHooks):
             if n == 0:
                 self.assertEqual(self.state(mid)[0], "f", f"message {mid} marked but shown by neither")
         self.assertTrue(any(texts), "neither hook showed anything")
+
+    def test_template_has_the_pre_line(self):
+        with open(os.path.join(REPO, "template", "msg-hooks-settings.json")) as f:
+            hooks = json.load(f)["hooks"]
+        self.assertEqual(hooks["PreToolUse"], [{"hooks": [{"type": "command", "command":
+            '[ -e "${LANEX_HOME:-$HOME/.local/state/lanex}/pre.off" ] || msg-pre; exit 0', "timeout": 5}]}])
 
     def test_template_has_the_ask_lines(self):
         with open(os.path.join(REPO, "template", "msg-hooks-settings.json")) as f:

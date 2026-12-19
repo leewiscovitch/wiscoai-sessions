@@ -1582,6 +1582,110 @@ def stop_wait():
     return 2
 
 
+# ---- the tool-call hook: a stop holds (plan 2026-12-19-msgbus-stop-yes.md T3) -----------------------------------
+
+STOP_FUSE = 20        # refusals of one session for one message before the hook lets that session go
+# During a stop only one plain `lanex msg ack|read|list|status|send` passes: no ; & | ` $ < > ( ) { } \ or line
+# break after the word, and only a plain path before `lanex-msg` (a path with `$(...)` in it would run it)
+LET_THROUGH = re.compile(r"\s*(?:lanex\s+msg|(?:[A-Za-z0-9_.~/-]*/)?lanex-msg)\s+(?:ack|read|list|status|send)\b"
+                         r"[^;&|`$<>(){}\\\n]*")
+SHELL_TOOL = "Bash"
+PRE_MARK_SQL = r"""
+update messages m set
+  shown = coalesce(m.shown, now()),
+  shown_by = case when m.shown is null then 'PreToolUse' else m.shown_by end,
+  shown_to = case when m.shown is null then :'session' else m.shown_to end
+ where m.to_lane = :'lane' and m.id = any (string_to_array(:'ids', ',')::bigint[]);
+insert into message_seen (message_id, session, seen_by)
+select m.id, :'session', 'PreToolUse' from messages m
+ where m.to_lane = :'lane' and m.id = any (string_to_array(:'ids', ',')::bigint[]) on conflict do nothing;
+"""
+
+
+def lanes_named(value):
+    """A msg.conf list of lanes (`stop=`, `approved=`): a set of names, {'all'} for all; missing or empty: none."""
+    return {x.strip() for x in (value or "").split(",") if x.strip()}
+
+
+def refusal(lane, stops):
+    out = [f"lanex msg: lane {lane} is stopped"]
+    for r in stops:
+        out.append(f"[{r.get('id')}] from {r.get('from_lane')} · stop · {r.get('sent')} UTC")
+        out.append(str(r.get("body", "")))
+    for r in stops:
+        out.append(f"No tool call passes until it is acknowledged: lanex msg ack {r.get('id')}"
+                   " \"<what you do about it>\"")
+    out.append("Only a plain lanex msg ack, read, list, status or send passes meanwhile.")
+    out.append(PEER_LINE)
+    return "\n".join(out) + "\n"
+
+
+def pre_body(start):
+    """hook PreToolUse: refuse the call while the lane's stop file holds a stop (from the file alone, no database);
+    else print nothing. See the plan's T3 for every case; the fuse lets a session go after STOP_FUSE refusals."""
+    home = lanex_home()
+    if os.path.exists(os.path.join(home, "pre.off")) or os.environ.get("SLURM_JOB_ID"):
+        return
+    settings = hook_conf()
+    if settings is None:
+        return
+    held_for = lanes_named(settings.get("stop"))
+    if not held_for:
+        return
+    try:
+        data = json.loads(sys.stdin.read(1 << 20) or "null")
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+    session = data.get("session_id")
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    if not isinstance(session, str) or not safe_id(session):
+        return
+    lane = hook_lane(session, cwd)
+    if not lane or not LANE_NAME.match(lane) or ("all" not in held_for and lane not in held_for):
+        return
+    inbox = os.path.join(home, "inbox")
+    stops = [r for r in read_stops(inbox, lane) if isinstance(r.get("id"), int)]
+    if not stops:
+        return
+    tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    command = tool_input.get("command")
+    if data.get("tool_name") == SHELL_TOOL and isinstance(command, str) and LET_THROUGH.fullmatch(command):
+        return
+    oldest = stops[0]["id"]
+    fuse = os.path.join(inbox, f".fuse.{session}")
+    try:
+        with open(fuse, encoding="ascii") as f:
+            mid, n = f.read().split()
+        n = int(n) if int(mid) == oldest else 0
+    except (OSError, ValueError):
+        n = 0
+    if n >= STOP_FUSE:
+        if n == STOP_FUSE:
+            hook_log("PreToolUse", f"the fuse: session {session} let go after {STOP_FUSE} refusals of stop {oldest}")
+            try:
+                write_atomic(fuse, f"{oldest} {n + 1}\n")
+            except OSError:
+                pass
+        return
+    answer = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                     "permissionDecisionReason": refusal(lane, stops)}}
+    sys.stdout.write(json.dumps(answer) + "\n")
+    sys.stdout.flush()
+    try:
+        write_atomic(fuse, f"{oldest} {n + 1}\n")
+    except OSError:
+        pass
+    left = start + HOOK_COMMIT - time.monotonic()
+    if left > 0.1:
+        try:
+            sql(PRE_MARK_SQL, {"lane": lane, "session": session, "ids": ",".join(str(r["id"]) for r in stops)},
+                left, statement_ms=min(HOOK_STATEMENT_MS, int(left * 1000)), settings=settings)
+        except (BoxDown, BoxError) as e:
+            hook_log("PreToolUse", f"the stop is not marked shown (service {settings['service']}): {e}")
+
+
 def cmd_hook(args):
     """The session program's hooks: never more than about a second, never exit 2, never a word on stderr. Any
     failure is one line in $LANEX_HOME/msg.log and exit 0. Stop-wait is the exception: it waits, and exits 2 with
@@ -1595,7 +1699,10 @@ def cmd_hook(args):
             hook_log(event, f"{type(e).__name__}: {e}")
             return 0
     try:
-        hook_body(event, start)
+        if event == "PreToolUse":
+            pre_body(start)
+        else:
+            hook_body(event, start)
     except BaseException as e:      # SystemExit too: a hook never exits but 0
         hook_log(event, f"{type(e).__name__}: {e}")
     return 0

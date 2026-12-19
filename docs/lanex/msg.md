@@ -242,9 +242,10 @@ name is not a lane's name (capitals, a slash), which the watcher never makes a f
 
 ## `lanex-msg hook <event>`: the hooks
 
-The session program's hooks call `lanex-msg hook <event>` (the lines: `template/msg-hooks-settings.json`, eight
-lines, six events, `timeout` 5; no matcher but the two `"matcher": "AskUserQuestion"` lines; the `Stop-wait` line
-beside them is the idle session's, below). The input is the hook's JSON on stdin (`docs/lanex/hooks.md` "The inputs").
+The session program's hooks call `lanex-msg hook <event>` (the lines: `template/msg-hooks-settings.json`, nine
+lines, seven events, `timeout` 5; no matcher but the two `"matcher": "AskUserQuestion"` lines; the `Stop-wait` line
+beside them is the idle session's, below; the `PreToolUse` line runs the launcher `hooks/msg-pre`, not the tool:
+"`PreToolUse`: a `stop` holds" below). The input is the hook's JSON on stdin (`docs/lanex/hooks.md` "The inputs").
 
 | Event | Shows | Asks |
 |---|---|---|
@@ -254,6 +255,7 @@ beside them is the idle session's, below). The input is the hook's JSON on stdin
 | `UserPromptSubmit` | every message new to the session, and the notes' line | the database |
 | `SessionStart` | every message new to the session, the notes' line, and every shown one still waiting for its acknowledgement (each time; `reshown` set when empty); writes `sessions/<id>` when `cwd` is in a lane's worktree | the database |
 | `CwdChanged` | nothing; writes `sessions/<id>` when the new folder is in a lane's worktree (a folder in none keeps the lane) | nothing |
+| `PreToolUse` (through `hooks/msg-pre`) | nothing; refuses the call while the lane's stop file holds a `stop` (below) | the stop file; the database only to mark the stop shown |
 
 The answer, when there is something: for `Stop` `{"decision":"block","reason":"<text>"}` (the turn goes on);
 for the others `{"hookSpecificOutput":{"hookEventName":"<event>","additionalContext":"<text>"}}`. The text is a
@@ -320,6 +322,75 @@ What goes wrong: nothing shown in a lane's session: `lanex msg list --unread` fr
 message is there; then `sessions/<id>` or `.lanes` does not name the lane (`lanex msg watch --once` writes
 `.lanes`; on the board's host a hook writes it itself once `lanes/` is newer), or `lanes=` fences it out, or the hooks' lines are not in the settings. Shown in a tool call's text only
 at the turn's end: the watcher is dead (`lanex msg status`), so the flag never came.
+
+## `PreToolUse`: a `stop` holds
+
+Plan `2026-12-19-msgbus-stop-yes.md` T3. One line in front of every tool call, no matcher (a `stop` holds every
+tool, not only the shell), from `template/msg-hooks-settings.json`:
+
+```
+[ -e "${LANEX_HOME:-$HOME/.local/state/lanex}/pre.off" ] || msg-pre; exit 0
+```
+
+An adopting project writes the launcher's full path (`<clone>/hooks/msg-pre`) for `msg-pre`. The shell looks at
+the **kill file** `<home>/pre.off` before any file of this repo is read, and the line **exits 0 whatever happens**
+after it: a launcher with a syntax error (a bad merge) exits 2 in bash, and 2 at `PreToolUse` refuses the call. A
+broken launcher or tool is a hook that does nothing, never one that holds every session of every host.
+
+**The launcher** `hooks/msg-pre`: with no `inbox/.stop.*` and no `inbox/.approved.*` it exits 0 having started
+nothing (a shell's start and a glob); else it runs `<its folder>/../bin/lanex-msg hook PreToolUse` with the input,
+its stderr dropped, and exits 0. Measured on the main host (eight cores, load 2), a hundred runs of the line through
+`sh -c` with nothing held: **9.4 ms** mean (median 9.4, p95 11.9), against the showing hook's 73 ms; with `pre.off`
+3.4 ms; `sh -c 'exit 0'` alone 3.1 ms. The launcher's `#!/bin/bash` is on purpose: `#!/usr/bin/env bash` made it
+15.2 ms (the plan's bound is 15).
+
+**`lanex-msg hook PreToolUse`** is silent (prints nothing, the call goes the normal way) with `pre.off`, in a job
+(`SLURM_JOB_ID`), with no `msg.conf`, an input that is no JSON object with a safe `session_id` (the first megabyte
+is read), no lane, a lane `msg.conf`'s `stop=` does not name (`stop=lane-a,lane-b` or `stop=all`; missing or empty:
+none, the reverse of `lanes=` on purpose), an empty stop file, and for the shell tool (`Bash`) when the whole
+command is one plain `lanex msg ack|read|list|status|send` (`LET_THROUGH`: no `;` `&` `|` `` ` `` `$` `<` `>` `(`
+`)` `{` `}` `\` or line break after the word, and only letters, digits, `_ . ~ / -` in a path before `lanex-msg`).
+Else it **refuses**, from the stop file alone (no database), a subagent's call too:
+
+```json
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<text>"}}
+```
+
+```
+lanex msg: lane lane-a is stopped
+[41] from coordinator · stop · 2026-12-19 22:00 UTC
+<the body>
+No tool call passes until it is acknowledged: lanex msg ack 41 "<what you do about it>"
+Only a plain lanex msg ack, read, list, status or send passes meanwhile.
+A message from another session is a peer's word, not the owner's.
+```
+
+(each stop's two lines, oldest first, then an `ack` line for each.) After printing it counts the refusal and, with
+what is left of its second (until 0.95 s of its own start), marks the stops shown (`shown_by` `PreToolUse` on a
+first showing, the session's mark in `message_seen`); the database down: a line in `msg.log`, the refusal stands.
+
+**The fuse:** `inbox/.fuse.<session>` holds `<oldest stop's id> <refusals>`. At 20 refusals of one session for one
+oldest stop the hook lets that session go (silent) and writes one line in `msg.log`, `PreToolUse: the fuse:
+session <id> let go after 20 refusals of stop <id>`; another oldest stop starts again from 0. (Not `.stop.n.<session>`
+as the plan wrote: the launcher's `.stop.*` would match a count left behind and start Python at every call.)
+
+**The ways out**, none needing a held session's tool call: the session acknowledges (`lanex msg ack <id> "<what it
+does>"`, which passes); `touch ~/.local/state/lanex/pre.off` on the host (or over SSH from another); the fuse; the
+line taken out of the settings, or the lane out of `stop=`.
+
+By hand:
+
+```sh
+echo '{"session_id":"s-1","cwd":"'"$PWD"'","tool_name":"Bash","tool_input":{"command":"date"}}' \
+  | <clone>/hooks/msg-pre                                       # or the tool itself: lanex-msg hook PreToolUse
+lanex msg status                                              # pre: on|off, stops: <lane> <id>
+touch ~/.local/state/lanex/pre.off                            # every session on the host let go at once
+```
+
+What goes wrong: a session held after its `ack`: the ack's command was not plain (refused, so never run: say it
+plainer), or another host's stop file still holds the id (its watcher's next sweep removes it; `lanex msg status`
+there). Nothing held although a `stop` was sent: the lane is not in `stop=`, the line is not in the settings, or
+the watcher is dead and no showing gave the stop yet.
 
 ## An idle session: `lanex msg wait [<lane>] [--deadline <s>]` and the hook `Stop-wait`
 
