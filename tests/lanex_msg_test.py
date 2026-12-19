@@ -311,11 +311,58 @@ class TestMessages(Box):
         self.assertEqual(self.send("lane-b", "")[0], 2)
         self.assertEqual(self.rows("select count(*) from messages"), [["0"]])
 
-    def test_send_stop_is_not_built(self):
-        code, out, err = self.send("lane-b", "x", "--urgency", "stop")
-        self.assertEqual(code, 1)
-        self.assertIn("stop is not built yet (step 5)", err)
-        self.assertEqual(self.rows("select count(*) from messages"), [["0"]])
+    def test_send_stop_is_stored(self):
+        code, out, err = self.send("lane-b", "hold on", "--urgency", "stop")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.rows("select urgency, body from messages"), [["stop", "hold on"]])
+
+    def stop_file(self, lane, home=None):
+        """The lane's stop file as a list of objects; None when there is none."""
+        try:
+            with open(os.path.join(home or self.home, "inbox", f".stop.{lane}")) as f:
+                return [json.loads(line) for line in f.read().splitlines()]
+        except FileNotFoundError:
+            return None
+
+    def test_ack_removes_the_stop_from_the_file(self):
+        self.assertEqual(self.send("lane-b", "first stop", "--urgency", "stop")[0], 0)
+        self.assertEqual(self.send("lane-b", "second stop", "--urgency", "stop")[0], 0)
+        self.assertEqual(self.run_tool("read", env=self.as_lane("lane-b"))[0], 0)
+        self.assertEqual([r["id"] for r in self.stop_file("lane-b")], [1, 2])
+        self.assertEqual(self.run_tool("ack", "1", "held", env=self.as_lane("lane-b")), (0, "acked 1\n", ""))
+        self.assertEqual([(r["id"], r["body"]) for r in self.stop_file("lane-b")], [(2, "second stop")])
+        self.assertEqual(self.run_tool("ack", "2", "held", env=self.as_lane("lane-b"))[0], 0)
+        self.assertIsNone(self.stop_file("lane-b"))
+
+    def test_ack_with_the_box_down_releases_this_host(self):
+        down = os.path.join(self.dir, "stophome")
+        os.makedirs(os.path.join(down, "inbox"), exist_ok=True)
+        with open(os.path.join(down, "msg.conf"), "w") as f:
+            f.write("service=down\n")
+        with open(os.path.join(down, "inbox", ".stop.lane-b"), "w") as f:
+            f.write(json.dumps({"id": 5, "from_lane": "lane-a", "sent": "2026-01-01 00:00", "body": "hold"}) + "\n")
+        code, out, err = self.run_tool("ack", "5", "x", env=self.as_lane("lane-b", LANEX_HOME=down))
+        self.assertEqual((code, out), (3, ""))
+        self.assertEqual(err, "lanex msg: the box is down: stop 5 is released on this host only; acknowledge it"
+                              " again when the box is back\n")
+        self.assertIsNone(self.stop_file("lane-b", home=down))
+        code, out, err = self.run_tool("ack", "6", "x", env=self.as_lane("lane-b", LANEX_HOME=down))
+        self.assertEqual(code, 3)
+        self.assertIn("cannot be reached", err)
+
+    def test_status_names_pre_and_stops(self):
+        lines = self.run_tool("status")[1].splitlines()
+        self.assertIn("pre: on", lines)
+        self.assertIn("stops: none", lines)
+        self.assertEqual(self.send("lane-b", "hold on", "--urgency", "stop")[0], 0)
+        self.assertEqual(self.run_tool("read", env=self.as_lane("lane-b"))[0], 0)
+        open(os.path.join(self.home, "pre.off"), "w").close()
+        try:
+            lines = self.run_tool("status")[1].splitlines()
+        finally:
+            os.remove(os.path.join(self.home, "pre.off"))
+        self.assertIn("pre: off (pre.off)", lines)
+        self.assertIn("stops: lane-b 1", lines)
 
     def test_send_wait_shown_in_time(self):
         p = subprocess.Popen([TOOL, "send", "--wait", "6", "lane-b", "x"], stdout=subprocess.PIPE,
@@ -723,6 +770,42 @@ class TestWatch(Box):
         self.assertFalse(os.path.exists(self.inbox("lane-c")))
         self.assertLess(abs(self.watch_time() - time.time()), 5)
 
+    def put_stop(self, to, body="hold on", expires=None):
+        exp = f"now() + interval '{expires}'" if expires else "null"
+        return int(self.rows(f"insert into messages (from_lane, from_host, to_lane, urgency, body, expires) values"
+                             f" ('lane-a', 'host-a', '{to}', 'stop', '{body}', {exp}) returning id")[0][0])
+
+    def stop_lines(self, lane):
+        try:
+            with open(self.inbox(f".stop.{lane}")) as f:
+                return [json.loads(line) for line in f.read().splitlines()]
+        except FileNotFoundError:
+            return None
+
+    def test_sweep_writes_and_removes_the_stop_file(self):
+        mid = self.put_stop("lane-b", "hold lane b")
+        self.assertEqual(self.run_tool("watch", "--once")[0], 0)
+        lines = self.stop_lines("lane-b")
+        self.assertEqual(len(lines), 1)
+        self.assertEqual((lines[0]["id"], lines[0]["body"], lines[0]["from_lane"]), (mid, "hold lane b", "lane-a"))
+        self.assertEqual(sorted(lines[0]), ["body", "from_lane", "id", "sent"])
+        self.rows(f"update messages set acked = now() where id = {mid}")
+        self.assertEqual(self.run_tool("watch", "--once")[0], 0)
+        self.assertIsNone(self.stop_lines("lane-b"))
+
+    def test_a_notification_writes_the_stop_file(self):
+        self.start_watch()
+        mid = self.put_stop("lane-b")
+        self.wait_for(lambda: (self.stop_lines("lane-b") or [{}])[0].get("id") == mid, 3, "lane-b's stop file")
+
+    def test_an_expired_stop_is_not_in_the_file(self):
+        self.put_stop("lane-b", expires="-1 hour")
+        self.assertEqual(self.run_tool("watch", "--once")[0], 0)
+        self.assertIsNone(self.stop_lines("lane-b"))
+        live = self.put_stop("lane-b", "still holds", expires="1 hour")
+        self.assertEqual(self.run_tool("watch", "--once")[0], 0)
+        self.assertEqual([r["id"] for r in self.stop_lines("lane-b")], [live])
+
     def test_watch_flags_a_new_row_within_3s(self):
         self.start_watch()
         self.put("lane-b")
@@ -1016,6 +1099,13 @@ class TestHooks(Box):
         for raw in ("", "not json", "[1, 2]", '{"session_id": 5}'):
             out, _ = self.hook("UserPromptSubmit", raw=raw)
             self.assertEqual(out, "")
+
+    def test_a_showing_writes_the_stop_file(self):
+        mid = int(self.put("lane-a", "hold lane a", urgency="stop"))
+        self.assertIn("hold lane a", self.text(self.hook("UserPromptSubmit")[0], "UserPromptSubmit"))
+        with open(os.path.join(self.h, "inbox", ".stop.lane-a")) as f:
+            lines = [json.loads(line) for line in f.read().splitlines()]
+        self.assertEqual([(r["id"], r["body"]) for r in lines], [(mid, "hold lane a")])
 
     def test_hook_unknown_event_is_silent(self):
         self.assert_silent("Notification")

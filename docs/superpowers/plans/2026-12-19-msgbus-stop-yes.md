@@ -676,3 +676,10 @@ Model: sonnet · Needs: nothing · After: L5's Y1 to Y4
   tests that showed a `note` to a second session (the flow plan's behaviour) now use an `answer`, which keeps it.
   Two of T1's six tests passed before the change, as they must: the answer kept, and `--notes --all` already a
   usage error. The flow plan's open task is closed in its "Status notes". T2 may start
+- **2026-12-19, T2 done** (lane `msgbus-next`, model opus, in the same session as T1). As written, with these
+  calls: `STOPS_SQL` answers one JSON object, `{"stops": {<lane>: [rows]}}`, not one row a lane: the watcher reads a
+  line at a time and tells the sweep's two answers apart by their key (`lanes`, `stops`); the stops query is sent
+  after each notification, whatever lane it names; `status` lists a stop at a time (`stops: lane-b 41, lane-b 44`);
+  `ack` with the box down and the id not held is the usual exit 3. The expired-stop test was made to hold a live
+  stop beside the expired one, so it could fail first. Nothing is refused yet: T3 is next (the refusal, its
+  launcher, the kill file, the fuse; model per its head)

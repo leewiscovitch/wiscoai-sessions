@@ -4,9 +4,11 @@
 
   lanex msg init      make the box's tables and trigger in the database msg.conf names (idempotent; on a schema-1
                       box it adds message_seen, the migration); prints `schema <n>`
-  lanex msg status    can the database be reached, the schema, the watcher's age, the unread count
+  lanex msg status    can the database be reached, the schema, the watcher's age, the kill file (pre:), this
+                      host's stop files (stops:), the unread count
   lanex msg send [--kind k] [--urgency u] [--reply-to id] [--owner-words w] [--wait <s>] <lane> <body|->
-                      store a message for a lane (or `coordinator`); prints its id. --wait <s>: then wait until it
+                      store a message for a lane (or `coordinator`); prints its id; --urgency stop also stands in
+                      the lane's stop file inbox/.stop.<lane> until acknowledged. --wait <s>: then wait until it
                       is shown: exit 0 when it is within <s> seconds, 4 when not
   lanex msg read [--all | --answer | --notes]
                       show this lane's messages new to this session (--all: also the shown ones still
@@ -15,7 +17,8 @@
                       ack line; none: exit 1. --notes: the lane's notes and nudges of the last 24 hours first shown
                       to another session, not acknowledged, in full, as often as asked
   lanex msg ack <id> [note]
-                      acknowledge a message sent to this lane
+                      acknowledge a message sent to this lane, and take it out of this host's stop file (the box
+                      down and the id held there: taken out on this host only, exit 3)
   lanex msg list [<lane>] [--unread] [--since <time>] [--sent]
                       one line a message to the lane (--sent: from it); marks nothing
   lanex msg coordinator
@@ -323,6 +326,14 @@ def cmd_status(args):
     print("database: reachable")
     print(f"schema: {schema}" if schema else "schema: none (lanex msg init)")
     print(f"watcher: {watcher_age()}")
+    print("pre: off (pre.off)" if os.path.exists(os.path.join(lanex_home(), "pre.off")) else "pre: on")
+    inbox = os.path.join(lanex_home(), "inbox")
+    try:
+        lanes = sorted(n[6:] for n in os.listdir(inbox) if n.startswith(".stop.") and LANE_NAME.match(n[6:]))
+    except OSError:
+        lanes = []
+    stops = [f"{lane} {r.get('id')}" for lane in lanes for r in read_stops(inbox, lane)]
+    print("stops: " + (", ".join(stops) or "none"))
     print("unread: " + (", ".join(f"{k} {v}" for k, v in sorted(unread.items())) or "0"))
     return 0
 
@@ -706,8 +717,6 @@ def cmd_send(args):
         die(2, f"a body is 1 to 4000 characters, this one has {len(body)}")
     if len(opts["words"]) > 1000:
         die(2, "--owner-words is at most 1000 characters")
-    if opts["urgency"] == "stop":
-        die(1, "stop is not built yet (step 5)")
     rows = box_sql(settings, SEND_SQL, {"from": sender, "session": my_session(), "host": socket.gethostname(),
                                         "to": to, "kind": opts["kind"], "urgency": opts["urgency"], "body": body,
                                         "reply": opts["reply"], "words": opts["words"]})
@@ -771,6 +780,7 @@ def cmd_read(args):
         die(3, f"the database refused (service {settings['service']}): {e}")
     if answer and not rows:
         die(1, f"no answer with the owner's words waits for lane {lane}")
+    hold_shown_stops(lane, rows)
     sys.stdout.write(render(lane, rows, more, answer, old,
                             more_cmd="lanex msg read --notes" if notes else "lanex msg read"))
     return 0
@@ -789,9 +799,31 @@ def cmd_ack(args):
         die(2, USAGE)
     settings = conf()
     lane = my_lane()
-    rows = box_sql(settings, ACK_SQL, {"id": args[0], "lane": lane, "note": args[1] if len(args) > 1 else ""})
+    inbox = os.path.join(lanex_home(), "inbox")
+    mid = int(args[0])
+    try:
+        rows = sql(ACK_SQL, {"id": args[0], "lane": lane, "note": args[1] if len(args) > 1 else ""}, 10,
+                   settings=settings)
+    except BoxDown as e:
+        held = read_stops(inbox, lane)
+        if any(r.get("id") == mid for r in held):
+            try:
+                write_stops(inbox, lane, [r for r in held if r.get("id") != mid])
+            except OSError:
+                pass
+            die(3, f"the box is down: stop {mid} is released on this host only; acknowledge it again when the box"
+                   " is back")
+        die(3, f"the database cannot be reached (service {settings['service']}): {e}")
+    except BoxError as e:
+        die(3, f"the database refused (service {settings['service']}): {e}")
     if not rows:
         die(1, f"no message {args[0]} for lane {lane}")
+    held = read_stops(inbox, lane)
+    if any(r.get("id") == mid for r in held):
+        try:
+            write_stops(inbox, lane, [r for r in held if r.get("id") != mid])
+        except OSError:
+            pass
     print(f"acked {args[0]}")
     return 0
 
@@ -873,14 +905,24 @@ LANES_EVERY = 300         # seconds between two writes of inbox/.lanes
 MARKER_WAIT = 10          # seconds a sweep's marker is waited for before the psql is replaced
 RECONNECT = 5             # seconds after a lost connection
 
+# Every lane's stops: one object, {"stops": {<lane>: [{id, from_lane, sent, body}, ...]}}, the rows oldest first: the
+# messages of urgency stop not acknowledged and not expired, shown or not (plan 2026-12-19-msgbus-stop-yes.md T2)
+STOPS_SQL = r"""
+select json_build_object('stops', coalesce((select json_object_agg(to_lane, r) from (
+  select to_lane, json_agg(json_build_object('id', id, 'from_lane', from_lane,
+         'sent', to_char(sent at time zone 'UTC', 'YYYY-MM-DD HH24:MI'), 'body', body) order by id) as r
+    from messages where urgency = 'stop' and acked is null and @NOT_EXPIRED@ group by to_lane) t), '{}'::json));
+""".replace("@NOT_EXPIRED@", NOT_EXPIRED)
+
 SWEEP_SQL = r"""
 select to_regclass('messages') is not null as lanex_has \gset
 \if :lanex_has
 select json_build_object('lanes', coalesce(json_agg(distinct to_lane), '[]'::json)) from messages where @UNSHOWN@;
-\else
+@STOPS@\else
 select json_build_object('lanes', '[]'::json);
+select json_build_object('stops', '{}'::json);
 \endif
-""".replace("@UNSHOWN@", UNSHOWN)
+""".replace("@UNSHOWN@", UNSHOWN).replace("@STOPS@", STOPS_SQL.lstrip("\n"))
 
 
 def watcher_age():
@@ -926,6 +968,80 @@ def apply_sweep(inbox, lanes):
                 os.remove(os.path.join(inbox, name))
             except OSError:
                 pass
+
+
+STOP_KEYS = ("id", "from_lane", "sent", "body")
+
+
+def stop_path(inbox, lane):
+    return os.path.join(inbox, f".stop.{lane}")
+
+
+def write_stops(inbox, lane, rows):
+    """The lane's stop file (one JSON object a line, STOP_KEYS), written whole and atomically; no rows: removed."""
+    path = stop_path(inbox, lane)
+    if not rows:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    write_atomic(path, "".join(json.dumps({k: r.get(k) for k in STOP_KEYS}, ensure_ascii=False) + "\n"
+                               for r in rows))
+
+
+def read_stops(inbox, lane):
+    """The lane's stop file as a list of objects; missing or unreadable: []."""
+    try:
+        with open(stop_path(inbox, lane), encoding="utf-8") as f:
+            rows = [json.loads(line) for line in f.read().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return []
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def apply_stops(inbox, stops):
+    """The stop files as the database's answer says: one for each lane with stops, none for any other."""
+    want = {lane: rows for lane, rows in stops.items() if LANE_NAME.match(lane) and isinstance(rows, list)}
+    for lane, rows in want.items():
+        try:
+            write_stops(inbox, lane, rows)
+        except OSError as e:
+            print(f"lanex msg watch: cannot write the stop file of {lane}: {e.strerror}", file=sys.stderr)
+    try:
+        names = os.listdir(inbox)
+    except OSError:
+        names = []
+    for name in names:
+        if name.startswith(".stop.") and LANE_NAME.match(name[6:]) and name[6:] not in want:
+            try:
+                os.remove(os.path.join(inbox, name))
+            except OSError:
+                pass
+
+
+def hold_shown_stops(lane, rows):
+    """A showing that gave a stop writes it into the lane's stop file (a host whose watcher is dead still holds)."""
+    shown = [r for r in rows if r.get("urgency") == "stop"]
+    if not shown:
+        return
+    inbox = os.path.join(lanex_home(), "inbox")
+    held = read_stops(inbox, lane)
+    ids = {r.get("id") for r in held}
+    try:
+        os.makedirs(inbox, exist_ok=True)
+        write_stops(inbox, lane, held + [r for r in shown if r["id"] not in ids])
+    except OSError:
+        pass
+
+
+def sweep_answer(inbox, answers):
+    """Apply each of a sweep's (or a stops query's) JSON answers by its key."""
+    for a in answers:
+        if "lanes" in a:
+            apply_sweep(inbox, a.get("lanes") or [])
+        if "stops" in a:
+            apply_stops(inbox, a.get("stops") or {})
 
 
 def write_watch(inbox):
@@ -1107,10 +1223,11 @@ class Watcher:
                     m = NOTIFICATION.match(line)
                     if m:
                         set_flag(self.inbox, m.group(1))
+                        self.send(STOPS_SQL)      # the stop files at once, not at the next sweep
                     elif line.startswith("{"):
                         try:
-                            apply_sweep(self.inbox, json.loads(line).get("lanes") or [])
-                        except ValueError:
+                            sweep_answer(self.inbox, [json.loads(line)])
+                        except (ValueError, AttributeError):
                             self.log(f"an answer not understood: {line[:80]}")
                     elif marker is not None and line == marker:
                         marker = None
@@ -1154,8 +1271,7 @@ def cmd_watch(args):
     if once:
         refresh_lanes()
         clean_sessions()
-        rows = box_sql(settings, SWEEP_SQL)
-        apply_sweep(inbox, rows[-1].get("lanes") or [] if rows else [])
+        sweep_answer(inbox, box_sql(settings, SWEEP_SQL))
         write_watch(inbox)
         return 0
     Watcher(settings, sweep).run()
@@ -1417,6 +1533,7 @@ def hook_body(event, start):
         os.remove(down)
     except OSError:
         pass
+    hold_shown_stops(lane, rows)
     if event in AT_TOOL and not rows:
         remove_flag(lane, older_than=asked)
 

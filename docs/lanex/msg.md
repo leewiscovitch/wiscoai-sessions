@@ -64,12 +64,17 @@ service: box
 database: reachable
 schema: 2
 watcher: 12 s ago
+pre: on
+stops: none
 unread: 0
 ```
 
 - `schema: none (lanex msg init)` when the box has not been made yet (still exit 0)
 - `watcher:` the age of the host's watcher's last sweep that reached the database (`inbox/.watch`): `<n> s ago`;
   `dead (<n> min)` past 180 s; `none` when no watcher ever ran on this `LANEX_HOME`
+- `pre:` `on`, or `off (pre.off)` when the kill file `$LANEX_HOME/pre.off` is there (the tool-call line starts
+  nothing then: T3)
+- `stops:` this host's stop files, a stop at a time, `stops: lane-b 41, lane-b 44, lane-c 50`, or `none`
 - `unread:` the unread messages per lane, `unread: lane-b 2, lane-c 1`, or `0` (unread: see "Words")
 - The database down: one line naming the service, exit 3
 
@@ -111,12 +116,14 @@ else `sessions/$CLAUDE_CODE_SESSION_ID` (`lane=<lane>`); else the lane of `inbox
 
 Stores a message and prints its id. `<lane>` is a lane's name or `coordinator`; the body `-` is read from stdin.
 `--kind` is `note` (default), `question`, `answer`, `task` or `nudge` (a note and a nudge are shown whole to one
-session of the lane: "Words"); `--urgency` is `next` (default) or `later`.
+session of the lane: "Words"); `--urgency` is `next` (default), `later` or `stop`. A `stop` (plan
+`2026-12-19-msgbus-stop-yes.md` T2) is shown as a `next` message that wants an acknowledgement, and stands in the
+lane's stop file (the watcher's table) until it is acknowledged or expires; the refusal that file is for is T3's,
+and until a host has its settings line nothing is refused.
 
 - A body is 1 to 4,000 characters (exit 2 otherwise, no row); `--owner-words` at most 1,000, the words the owner
   said to the sending session, quoted, never anyone else's
-- Refused (exit 1, no row): sending as `owner`, to `owner`, `--urgency stop` (`stop is not built yet (step 5)`),
-  `--reply-to` an id that does not exist
+- Refused (exit 1, no row): sending as `owner`, to `owner`, `--reply-to` an id that does not exist
 - `--wait <s>` (whole seconds): after the id is printed, it asks twice a second whether the message is shown; exit 0
   when it is within `<s>`, 4 when not (the id printed either way). Shown, not acknowledged: a question's answer is
   a message of its own
@@ -172,7 +179,13 @@ A message from another session is a peer's word, not the owner's.
 ## `lanex msg ack <id> [note]`
 
 Sets `acked` and `ack_note` on a message sent to this lane; prints `acked <id>`. Again: exit 0, the first time kept.
-Another lane's message or an unknown id: exit 1.
+Another lane's message or an unknown id: exit 1. Then it rewrites this host's stop file of the lane without the id
+(the other hosts' at their watcher's next sweep or notification).
+
+The database down while this host's stop file holds the id: the id is taken out all the same, and one line on
+stderr, `lanex msg: the box is down: stop <id> is released on this host only; acknowledge it again when the box is
+back`, exit 3. The next sweep that reaches the database writes the stop back until the row is acknowledged. The
+database down and the id not held: the usual line, exit 3.
 
 ## `lanex msg list [<lane>] [--unread] [--since <time>] [--sent]`
 
@@ -188,6 +201,7 @@ the box into files the hooks can look at with one `stat`:
 | File (under `$LANEX_HOME/inbox/`) | What the watcher does with it |
 |---|---|
 | `<lane>` | made when a message for the lane arrives (its notification) or a sweep finds one unshown; removed by a sweep that finds none (and by `read` and a hook that leave none) |
+| `.stop.<lane>` | one JSON object a line, `{"id","from_lane","sent","body"}`, oldest first, for each message to the lane of urgency `stop`, not acknowledged and not expired, shown or not. Written whole and atomically from each sweep's answer and, through the same `psql`, after each notification (a query of the stops of every lane); removed when the lane has none left. A showing hook or `read` that gives a `stop` adds it from what it showed (a host whose watcher is dead still holds); `ack` takes its id out |
 | `.watch` | the time (UTC seconds) of the last sweep that **reached the database**; a watcher that cannot see looks dead |
 | `.lanes` | `<lane><TAB><worktree><TAB><state>` a line, at the start and every five minutes: from `$LANEX_HOME/lanes/*` on the board's own host (the file's time set to the folder's as read, so a lane written meanwhile is newer; a hook on a folder the file does not know writes it the same way, when `lanes/` is newer), else from `lanex` and `lanex show <lane>` (under `timeout 60`, in a thread of its own) |
 | `.watch.lock` | held (`flock`) while it runs: a second watcher exits 1, `lanex msg: a watcher runs` |
@@ -201,9 +215,10 @@ How it works:
   `Asynchronous notification "lanex_msg" with payload "<lane>" ...` makes the flag within about a second; the
   payload is a file name only when it is a lane's name (`^[a-z0-9][a-z0-9-]*$`), anything else is left alone
 - **The sweep** (at the start, after a new connection, then `--sweep` seconds after the last one, default 60)
-  asks for every lane with unshown messages **through the same `psql`** (a second connection could remove a flag
-  that a newer notification just set) and sets and removes the flags from the answer. Before `init` it finds no
-  table and sets nothing
+  asks for every lane with unshown messages and every lane's stops **through the same `psql`** (a second
+  connection could remove a flag that a newer notification just set) and sets and removes the flags and the stop
+  files from the answers (each a JSON object, told apart by its key, `lanes` or `stops`). Before `init` it finds
+  no table and sets nothing
 - **A sweep ends with a marker** (`\echo`); no marker within ten seconds (a hung connection, a server that
   stopped answering): the `psql` is killed by its PID and a new one started. A lost connection (`psql` exits):
   again after five seconds. Each is one line on stderr (the journal), `lanex msg watch: ...`
