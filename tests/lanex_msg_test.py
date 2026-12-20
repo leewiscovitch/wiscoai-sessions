@@ -1238,7 +1238,7 @@ class TestHooks(Box):
         self.assertNotIn("a new one", text)
         self.assertEqual(self.state(task)[:2], ["t", ""])
         with open(os.path.join(self.h, "sessions", "sess-1")) as f:
-            self.assertEqual(f.read(), "lane=lane-a\n")
+            self.assertEqual(f.read(), f"start={self.wt}\nlane=lane-a\n")
 
     def test_cwd_changed_writes_the_session_file(self):
         out, _ = self.hook("CwdChanged", old_cwd="/", new_cwd=self.wt)
@@ -1255,6 +1255,73 @@ class TestHooks(Box):
         self.hook("CwdChanged", cwd="/tmp", old_cwd=self.wt, new_cwd="/tmp")
         with open(os.path.join(self.h, "sessions", "sess-1")) as f:
             self.assertEqual(f.read(), "lane=lane-a\n")
+
+    def session_file(self):
+        try:
+            with open(os.path.join(self.h, "sessions", "sess-1")) as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def a_repo(self):
+        """A folder inside a git work tree (a `.git` above it), as another project's checkout."""
+        top = tempfile.mkdtemp(prefix="repo.", dir=self.dir)
+        os.makedirs(os.path.join(top, ".git"))
+        inner = os.path.join(top, "src")
+        os.makedirs(inner)
+        return inner
+
+    def test_lane_session_started_above_its_worktree_is_bound(self):
+        """The coordinator's case: a session started in the hosts' session folder (no repository) cds into its
+        lane's worktree as its first step and is that lane's, also after it steps out."""
+        self.hook("SessionStart", cwd=self.dir, source="startup")
+        self.assertNotIn("lane=", self.session_file() or "")
+        self.hook("CwdChanged", cwd=self.dir, old_cwd=self.dir, new_cwd=self.wt)
+        self.assertIn("lane=lane-a\n", self.session_file())
+        self.hook("CwdChanged", cwd="/tmp", old_cwd=self.wt, new_cwd="/tmp")
+        self.assertIn("lane=lane-a\n", self.session_file())
+        self.put("lane-a", "for the lane")
+        self.touch(self.flag())
+        out, _ = self.hook("PostToolUse", cwd="/tmp")
+        self.assertIn("for the lane", self.text(out, "PostToolUse"))
+
+    def test_session_of_another_repo_visiting_a_worktree_is_not_bound(self):
+        """2026-12-20: a session started in another repository's checkout cd'd into a lane's worktree to read; it
+        must not become that lane's (its sends went out as the lane, the lane's messages would be shown to it)."""
+        start = self.a_repo()
+        self.hook("SessionStart", cwd=start, source="startup")
+        self.hook("CwdChanged", cwd=start, old_cwd=start, new_cwd=self.wt)
+        self.assertNotIn("lane=", self.session_file() or "")
+        self.hook("CwdChanged", cwd=self.wt, old_cwd=self.wt, new_cwd=start)
+        self.put("lane-a", "not for the visitor")
+        out, _ = self.hook("UserPromptSubmit", cwd=start)
+        self.assertEqual(out, "")
+        env = self.env(LANEX_HOME=self.h, CLAUDE_CODE_SESSION_ID="sess-1")
+        env.pop("LANEX_LANE", None)
+        p = subprocess.run([TOOL, "send", "coordinator", "hi"], capture_output=True, text=True, timeout=20,
+                           env=env, cwd=start)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("which lane?", p.stderr)
+
+    def test_bound_session_visiting_another_worktree_keeps_its_lane(self):
+        self.hook("SessionStart", cwd=self.wt, source="startup")
+        self.assertIn("lane=lane-a\n", self.session_file())
+        os.makedirs(self.wt + "-b", exist_ok=True)
+        self.hook("CwdChanged", cwd=self.wt, old_cwd=self.wt, new_cwd=self.wt + "-b")
+        self.assertIn("lane=lane-a\n", self.session_file())
+        self.hook("SessionStart", cwd=self.wt + "-b", source="compact")
+        self.assertIn("lane=lane-a\n", self.session_file())
+
+    def test_lanex_lane_wins_over_a_visit(self):
+        """A command's LANEX_LANE is its lane whatever the session file says."""
+        start = self.a_repo()
+        self.hook("SessionStart", cwd=start, source="startup")
+        self.hook("CwdChanged", cwd=start, old_cwd=start, new_cwd=self.wt)
+        env = self.env(LANEX_HOME=self.h, CLAUDE_CODE_SESSION_ID="sess-1", LANEX_LANE="lane-c")
+        p = subprocess.run([TOOL, "send", "coordinator", "from c"], capture_output=True, text=True, timeout=20,
+                           env=env, cwd=self.wt)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.rows("select from_lane from messages where body = 'from c'"), [["lane-c"]])
 
     def test_coordinator_gets_its_box(self):
         with open(os.path.join(self.h, "sessions", "coordinator"), "w") as f:

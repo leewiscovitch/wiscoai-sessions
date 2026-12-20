@@ -87,6 +87,18 @@ else `sessions/$CLAUDE_CODE_SESSION_ID` (`lane=<lane>`); else the lane of `inbox
 <state>` a line) whose worktree is the current folder or above it (the file missing: the command makes it once from
 `lanex` and `lanex show <lane>` under `timeout 60`); else exit 2 `lanex msg: which lane?`.
 
+**Binding a session** (`sessions/<id>`, `start=<folder>` and `lane=<lane>` lines, written by the hooks
+`SessionStart` and `CwdChanged`). A binding is never overwritten: a bound session that visits another lane's
+worktree stays its own lane. `SessionStart` binds a session that stands in a lane's worktree, and keeps its first
+`cwd` as `start=`. `CwdChanged` binds an unbound session only when its `start=` is outside any git work tree (no
+`.git` in it or above it): the coordinator starts a lane's session in the hosts' session folder and its first step
+is a `cd` into the lane's worktree, so that session is the lane's, also after it steps out. A session started in a
+repository's checkout is that project's, and a lane's worktree it `cd`s into is a visit: no binding (2026-12-20: a
+session of another repository read a stopped lane's worktree, the binding stuck, and its `send` went out as that
+lane). A file with no `start=` (written before it was kept) binds as before. What a hook cannot tell apart: an
+unbound session started outside any repository that visits a worktree first is bound to it; such a session sets
+`LANEX_LANE` for its commands, and removes `sessions/<id>` for its hooks.
+
 `lanex msg coordinator` writes the mark for the session in `$CLAUDE_CODE_SESSION_ID` (exit 1 with none) and prints
 `coordinator: session <id>`.
 
@@ -253,8 +265,8 @@ beside them is the idle session's, below; the `PreToolUse` line runs the launche
 | `PostToolUse-ask` (the `AskUserQuestion` lines of `PostToolUse` and `PostToolUseFailure`: a question box's end) | every message new to the session, `later` too, flag or not; silent when the input's `tool_name` is there and is not `AskUserQuestion`. Its `hookEventName` is the input's `hook_event_name` (`PostToolUse` or `PostToolUseFailure`, else `PostToolUse`) | the database, whatever the flag or `inbox/.down` says |
 | `Stop` | every message new to the session, `later` too, and the notes' line; unless the input's `stop_hook_active` is true, also each shown one that wants an acknowledgement, has none and was not shown twice yet (sets `reshown`) | the database |
 | `UserPromptSubmit` | every message new to the session, and the notes' line | the database |
-| `SessionStart` | every message new to the session, the notes' line, and every shown one still waiting for its acknowledgement (each time; `reshown` set when empty); writes `sessions/<id>` when `cwd` is in a lane's worktree | the database |
-| `CwdChanged` | nothing; writes `sessions/<id>` when the new folder is in a lane's worktree (a folder in none keeps the lane) | nothing |
+| `SessionStart` | every message new to the session, the notes' line, and every shown one still waiting for its acknowledgement (each time; `reshown` set when empty); writes `sessions/<id>`: `start=` its `cwd` the first time, and `lane=` when `cwd` is in a lane's worktree (below, "Binding a session") | the database |
+| `CwdChanged` | nothing; writes `lane=` in `sessions/<id>` when the new folder is in a lane's worktree and the session started outside any repository (below, "Binding a session"); a folder in none keeps the lane | nothing |
 | `PreToolUse` (through `hooks/msg-pre`) | nothing; refuses the call while the lane's stop file holds a `stop` (below) | the stop file; the database only to mark the stop shown |
 
 The answer, when there is something: for `Stop` `{"decision":"block","reason":"<text>"}` (the turn goes on);

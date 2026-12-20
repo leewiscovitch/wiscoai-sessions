@@ -47,6 +47,8 @@
 Who is who (the lane of a command): `coordinator` when sessions/coordinator names $CLAUDE_CODE_SESSION_ID; else
 $LANEX_LANE (`coordinator` there without the mark is refused); else sessions/<session id>; else the lane of
 inbox/.lanes whose worktree is the current folder or above it; else exit 2 `which lane?`.
+sessions/<id> is written by the hooks SessionStart and CwdChanged, never overwritten; CwdChanged binds only a
+session that started outside any repository (docs/lanex/msg.md "Binding a session").
 
 Settings: $LANEX_HOME/msg.conf (LANEX_HOME defaults to ~/.local/state/lanex), `key=value` lines, `#` a comment:
   service=<a PostgreSQL service name>   needed; the client's own files (pg_service.conf, .pgpass, the
@@ -1422,6 +1424,43 @@ def hook_lane(session, cwd):
     return hook_lane_by_folder(cwd)
 
 
+def in_repository(folder):
+    """True when `folder` is inside a git work tree (a `.git`, folder or file, in it or above it)."""
+    folder = os.path.realpath(folder)
+    while True:
+        if os.path.exists(os.path.join(folder, ".git")):
+            return True
+        up = os.path.dirname(folder)
+        if up == folder:
+            return False
+        folder = up
+
+
+def bind_session(event, session, data, cwd):
+    """sessions/<id>: `start=` the folder of the session's first SessionStart, `lane=` the lane it is bound to.
+    A binding is never overwritten (a bound session that visits another lane's worktree stays its own lane).
+    SessionStart binds when it stands in a lane's worktree. CwdChanged binds only a session that started outside
+    any repository (the hosts' session folder, where the coordinator starts a lane's session that then cds into
+    its worktree): a session started in a repository's checkout is that project's, and a lane's worktree it cds
+    into is a visit (2026-12-20: such a visit bound a session, its sends went out as that lane). A file written
+    before `start=` was kept (no start known) binds as before."""
+    path = os.path.join(lanex_home(), "sessions", session)
+    kv = read_kv(path)
+    if kv.get("lane"):
+        return
+    start = kv.get("start", "")
+    if event == "SessionStart" and not start and cwd:
+        start = cwd
+    folder = data.get("new_cwd") if isinstance(data.get("new_cwd"), str) else cwd
+    lane = hook_lane_by_folder(folder)
+    if lane and event == "CwdChanged" and start and in_repository(start):
+        lane = None
+    text = (f"start={start}\n" if start else "") + (f"lane={lane}\n" if lane else "")
+    if text and text != "".join(f"{k}={v}\n" for k, v in kv.items()):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_atomic(path, text)
+
+
 def hook_log(event, text):
     """One line in $LANEX_HOME/msg.log; past LOG_MAX lines it is cut to its last LOG_KEEP. Never raises."""
     path = os.path.join(lanex_home(), "msg.log")
@@ -1468,12 +1507,7 @@ def hook_body(event, start):
     if not isinstance(session, str) or not safe_id(session):
         return
     if event in ("SessionStart", "CwdChanged") and not is_coordinator(session):
-        folder = data.get("new_cwd") if isinstance(data.get("new_cwd"), str) else cwd
-        lane = hook_lane_by_folder(folder)
-        if lane:
-            sessions = os.path.join(lanex_home(), "sessions")
-            os.makedirs(sessions, exist_ok=True)
-            write_atomic(os.path.join(sessions, session), f"lane={lane}\n")
+        bind_session(event, session, data, cwd)
     if event not in SHOWING:
         return
     if event == ASK_END and "tool_name" in data and data["tool_name"] != "AskUserQuestion":
