@@ -683,3 +683,23 @@ Model: sonnet · Needs: nothing · After: L5's Y1 to Y4
   `ack` with the box down and the id not held is the usual exit 3. The expired-stop test was made to hold a live
   stop beside the expired one, so it could fail first. Nothing is refused yet: T3 is next (the refusal, its
   launcher, the kill file, the fuse; model per its head)
+- **2026-12-20, T3 done** (lane `msgbus-next`, model opus, the same session as T1 and T2; the owner's "Approve as
+  is" relayed by the coordinator). Not as written, each a call of this session:
+  - **The fuse's count is `inbox/.fuse.<session>`**, not `.stop.n.<session>` ("The record"): the launcher's glob
+    `.stop.*` would match a count left behind and start Python at every tool call for good
+  - **`LET_THROUGH` is tighter than "The record"**: only blanks and tabs between its words (a line break there is a
+    second command: `lanex-msg` newline `ack secret /etc` ran the program `ack`), no `\r`, and only a plain path
+    before `lanex-msg` (`\S*/` let `$(cmd)/lanex-msg read` run `cmd`); matched whole (`fullmatch`)
+  - **The launcher is `#!/bin/bash`**: with `#!/usr/bin/env bash` Step 7 measured 15.2 ms, over the bound; with it
+    9.4 ms mean (median 9.4, p95 11.9; a hundred runs through `sh -c`, nothing held, the main host at load 2)
+  - **The input is read whole** (a cut megabyte was silent, so a held `Write` of two megabytes passed), and **the
+    fuse counts before it refuses** (a count it cannot write lets the session go, logged)
+  - The stops are marked shown at every refusal (idempotent), not only the first
+  - The fable reviewer's three Important findings were these last three; each has its test, seen failing first.
+    Its minors, left: the refusal does not say which character refused a natural ack; `.fuse.*` files are never
+    removed (a few bytes a session); a fused session is free of newer stops until the oldest is acknowledged
+    (documented); the marking at each refusal costs up to 0.9 s while the box is down (`.down` not consulted).
+    Its open questions go to L1: whether the session program minds a hook that does not read a large input (the
+    nothing-held path reads none; try a 200 KB `Write` with the line in), and whether marking a stop shown at
+    `PreToolUse` quiets `lanex-watch`'s `UNREAD` nudge
+  - Merged, nothing changes on any host: no settings hold the line, no `msg.conf` holds `stop=`. L1 is next

@@ -1641,7 +1641,8 @@ class TestPre(TestHooks):
                         "lanex msg ack 7 ok\ndate", "lanex msg ack 7 ok\n", "lanex msgx read", "echo lanex msg ack 7",
                         "lanex msg ack 7 ok > /tmp/x", "lanex msg ack 7 `date`", "lanex msg ack 7 ok | tee x",
                         "$(touch${IFS}x)/lanex-msg read", "`id`/lanex-msg read", "lanex msg hook PreToolUse",
-                        "FOO=1 lanex msg read", "lanex msg read --all (x)"):
+                        "FOO=1 lanex msg read", "lanex msg read --all (x)",
+                        "lanex-msg\nack secret /etc", "lanex msg\nread x", "lanex\nmsg ack 7", "lanex msg\tread\r\nx"):
             self.assertIn("is stopped", self.pre(command=command), command)
 
     def test_pre_refuses_every_tool(self):
@@ -1650,6 +1651,25 @@ class TestPre(TestHooks):
         for tool in ("Edit", "Read", "Agent"):
             self.assertIn("lane lane-a is stopped", self.pre(tool=tool), tool)
         self.assertIn("is stopped", self.pre(tool="Bash", command=None))
+
+    def test_pre_refuses_a_large_input(self):
+        self.conf("service=down\nstop=lane-a\n")
+        self.stop()
+        data = {"session_id": "sess-1", "cwd": self.wt, "hook_event_name": "PreToolUse", "tool_name": "Write",
+                "tool_input": {"file_path": "/x", "content": "y" * 2_000_000}}
+        out, _ = self.hook("PreToolUse", raw=json.dumps(data), limit=2.0)
+        self.assertIn("is stopped", out)
+
+    def test_pre_a_fuse_that_cannot_count_lets_go(self):
+        self.conf("service=down\nstop=lane-a\n")
+        self.stop()
+        inbox = os.path.join(self.h, "inbox")
+        os.chmod(inbox, 0o555)
+        try:
+            self.assertEqual(self.pre(), "")
+        finally:
+            os.chmod(inbox, 0o755)
+        self.assertTrue(any("cannot count" in l for l in self.log()), self.log())
 
     def test_pre_refuses_a_subagents_call(self):
         self.conf("service=down\nstop=lane-a\n")

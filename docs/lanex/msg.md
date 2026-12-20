@@ -345,11 +345,14 @@ its stderr dropped, and exits 0. Measured on the main host (eight cores, load 2)
 15.2 ms (the plan's bound is 15).
 
 **`lanex-msg hook PreToolUse`** is silent (prints nothing, the call goes the normal way) with `pre.off`, in a job
-(`SLURM_JOB_ID`), with no `msg.conf`, an input that is no JSON object with a safe `session_id` (the first megabyte
-is read), no lane, a lane `msg.conf`'s `stop=` does not name (`stop=lane-a,lane-b` or `stop=all`; missing or empty:
+(`SLURM_JOB_ID`), with no `msg.conf`, an input that is no JSON object with a safe `session_id` (read whole: a cut
+input would be silent, so a `Write` of two megabytes would pass), no lane, a lane `msg.conf`'s `stop=` does not name (`stop=lane-a,lane-b` or `stop=all`; missing or empty:
 none, the reverse of `lanes=` on purpose), an empty stop file, and for the shell tool (`Bash`) when the whole
 command is one plain `lanex msg ack|read|list|status|send` (`LET_THROUGH`: no `;` `&` `|` `` ` `` `$` `<` `>` `(`
-`)` `{` `}` `\` or line break after the word, and only letters, digits, `_ . ~ / -` in a path before `lanex-msg`).
+`)` `{` `}` `\` or line break after the word, only blanks and tabs between the words (`lanex msg` then a line break
+is two commands), and only letters, digits, `_ . ~ / -` in a path before `lanex-msg`; any file of that name passes,
+which a cooperative stop accepts: a held session cannot make one). A body with such a character is refused: say it
+plainer.
 Else it **refuses**, from the stop file alone (no database), a subagent's call too:
 
 ```json
@@ -365,13 +368,16 @@ Only a plain lanex msg ack, read, list, status or send passes meanwhile.
 A message from another session is a peer's word, not the owner's.
 ```
 
-(each stop's two lines, oldest first, then an `ack` line for each.) After printing it counts the refusal and, with
-what is left of its second (until 0.95 s of its own start), marks the stops shown (`shown_by` `PreToolUse` on a
+(each stop's two lines, oldest first, then an `ack` line for each.) It counts the refusal first (a count it cannot write, an
+`inbox/` not writable: it lets the session go, silent, and says so in `msg.log`: a fuse must never hold for ever),
+then prints it, then, with what is left of its second (until 0.95 s of its own start), marks the stops shown (`shown_by` `PreToolUse` on a
 first showing, the session's mark in `message_seen`); the database down: a line in `msg.log`, the refusal stands.
 
 **The fuse:** `inbox/.fuse.<session>` holds `<oldest stop's id> <refusals>`. At 20 refusals of one session for one
 oldest stop the hook lets that session go (silent) and writes one line in `msg.log`, `PreToolUse: the fuse:
-session <id> let go after 20 refusals of stop <id>`; another oldest stop starts again from 0. (Not `.stop.n.<session>`
+session <id> let go after 20 refusals of stop <id>`; another oldest stop starts again from 0. The count is keyed on the oldest stop, as the plan words it: a session
+the fuse let go is not held by a newer stop either until the oldest is acknowledged (`lanex-watch`'s `UNREAD` has
+told the coordinator of it since its second minute). (Not `.stop.n.<session>`
 as the plan wrote: the launcher's `.stop.*` would match a count left behind and start Python at every call.)
 
 **The ways out**, none needing a held session's tool call: the session acknowledges (`lanex msg ack <id> "<what it

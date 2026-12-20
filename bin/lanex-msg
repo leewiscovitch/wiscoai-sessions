@@ -1586,9 +1586,10 @@ def stop_wait():
 
 STOP_FUSE = 20        # refusals of one session for one message before the hook lets that session go
 # During a stop only one plain `lanex msg ack|read|list|status|send` passes: no ; & | ` $ < > ( ) { } \ or line
-# break after the word, and only a plain path before `lanex-msg` (a path with `$(...)` in it would run it)
-LET_THROUGH = re.compile(r"\s*(?:lanex\s+msg|(?:[A-Za-z0-9_.~/-]*/)?lanex-msg)\s+(?:ack|read|list|status|send)\b"
-                         r"[^;&|`$<>(){}\\\n]*")
+# break after the word, only blanks and tabs between the words (a line break there is a second command), and only
+# a plain path before `lanex-msg` (a path with `$(...)` in it would run it)
+LET_THROUGH = re.compile(r"[ \t]*(?:lanex[ \t]+msg|(?:[A-Za-z0-9_.~/-]*/)?lanex-msg)[ \t]+"
+                         r"(?:ack|read|list|status|send)\b[^;&|`$<>(){}\\\n\r]*")
 SHELL_TOOL = "Bash"
 PRE_MARK_SQL = r"""
 update messages m set
@@ -1633,7 +1634,7 @@ def pre_body(start):
     if not held_for:
         return
     try:
-        data = json.loads(sys.stdin.read(1 << 20) or "null")
+        data = json.loads(sys.stdin.read() or "null")     # whole: a cut input would be silent, so a pass
     except ValueError:
         return
     if not isinstance(data, dict):
@@ -1669,14 +1670,15 @@ def pre_body(start):
             except OSError:
                 pass
         return
+    try:                     # counted before the refusal: a fuse that cannot count must not hold for ever
+        write_atomic(fuse, f"{oldest} {n + 1}\n")
+    except OSError as e:
+        hook_log("PreToolUse", f"the fuse cannot count ({e.strerror}): session {session} let go of stop {oldest}")
+        return
     answer = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                      "permissionDecisionReason": refusal(lane, stops)}}
     sys.stdout.write(json.dumps(answer) + "\n")
     sys.stdout.flush()
-    try:
-        write_atomic(fuse, f"{oldest} {n + 1}\n")
-    except OSError:
-        pass
     left = start + HOOK_COMMIT - time.monotonic()
     if left > 0.1:
         try:
