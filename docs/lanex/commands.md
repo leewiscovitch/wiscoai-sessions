@@ -162,10 +162,17 @@ not the repo), `branch=`, for a queued lane `reason=`, for a lane with a session
 `silent since <time>`); then the three sections as the script prints them (`newest log entry:` followed by the
 path or `-`; the last two are empty on a host without the worktree). The script's `repo=` held a path.
 
-### `lanex merge [<lane>] [--no-wait]` (also `--lane <lane>`)
+### `lanex merge [<lane>] [--no-wait] [--allow-check-change]` (also `--lane <lane>`)
 
 Rebases the lane onto `origin/main` (no `origin`: `main`), runs its `.lanex/check`, pushes it to `main`,
 fast-forwards the main checkout. Writes nothing on the board. Every message is on stderr.
+
+**The check guard.** After the rebase, before the check runs, the lane's `.lanex/check` (as it will be merged) is
+held against `origin/main`'s: refused when it is missing or not executable where `origin/main` has one, when it is
+empty or only comments and blanks, or when it has under half the lines of `origin/main`'s (only where that has 10
+or more: a rewrite keeps most of a file, an accident empties it). A repo with no check at all merges as before.
+`--allow-check-change` passes it, for a deliberate rewrite. (An accident deleted a whole check and the empty file
+passed, so merges ran no checks.)
 
 **The merge lock.** After the lane's own checks (its branch, clean) and before anything else, `merge` takes the
 repo's merge lock: an exclusive `flock` on `<git dir of the main checkout>/lanex-merge.lock`, held through the
@@ -220,6 +227,7 @@ those dropped (`git rebase -i --empty=drop`, its todo edited, nothing asked). Th
 | `main` has commits `origin` lacks | 1 | `lanex: main in <repo> has unpushed commits; push or drop them first` |
 | the rebase conflicts | 1 | `lanex: the rebase onto <base> conflicts, nothing changed; in:` and the files; the rebase is aborted |
 | the rebase is refused without a conflict (an untracked file in the way, any other failure) | 1 | `lanex: the rebase onto <base> was refused, nothing changed; git said:` and git's message, which names the files |
+| the check is missing, not executable, empty or shrunk | 1 | `lanex: merge: <path> <is missing (<n> lines on <base>) \| is not executable \| is empty or only comments \| shrank from <n> to <m> lines against <base>>; nothing merged (a deliberate rewrite: lanex merge --allow-check-change)` |
 | the check fails | 1 | `lanex: .lanex/check failed, nothing merged` |
 | waiting for the lock | - | `lanex: waiting for <holder>` once, then goes on when it is free; `<holder>` is `the merge of <lane> (since HH:MM <zone>)`, `the push of main (since ...)` or `another merge or push` (an empty file); the time in `LANEX_DISPLAY_TZ` (America/New_York when unset) |
 | the lock is held, `--no-wait` | 1 | `lanex: busy: <holder> holds the merge lock; nothing done (--no-wait)` |

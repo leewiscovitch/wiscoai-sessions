@@ -15,7 +15,7 @@
 #   lanex claim --any <pool> [--lane <lane>] [--for "<text>"]   claim the first free thing of the pool, print its name
 #   lanex release <thing>                                       free a claim, from any lane
 #   lanex list                                                  "<thing>  free" or "<thing>  <lane>  <since>  <for>"
-#   lanex merge [<lane>] [--no-wait]  rebase the lane onto origin/main (no origin: main), run its .lanex/check, push
+#   lanex merge [<lane>] [--no-wait] [--allow-check-change]  rebase the lane onto origin/main (no origin: main), run its .lanex/check, push
 #                              it to main, fast-forward the main checkout; refused when either side is dirty. Under the
 #                              merge lock (waits for another merge or push of the repo on this host; --no-wait: exit 1);
 #                              a push refused because main moved meanwhile is rebased, checked again (LANEX_CHECK_SINCE=
@@ -23,6 +23,8 @@
 #                              main checkout is fast-forwarded too (when it cannot: fetch, origin/main, or main's own
 #                              commits replayed on it). A rebase that fails for any reason stops with exit 1. The
 #                              check gets LANEX_CHECK_FAILED=<state>/checks/<lane>: what failed, kept for the next one
+#                              Refused when .lanex/check is missing, not executable, empty or comments only, or under
+#                              half the lines of origin/main's (10+ lines); --allow-check-change: a deliberate rewrite
 #                              Before the rebase, the lane's commits whose change is on main already under another
 #                              hash (an older copy of the lane merged back) are left out, each named
 #   lanex push [main|HEAD] [--no-wait]  in a main checkout on main: a direct commit (a doc, a log entry) under the
@@ -588,10 +590,33 @@ fetch_origin() {
     { echo "lanex: main in $1 has unpushed commits; push or drop them first" >&2; exit 1; }
 }
 
+# check_guard <wt> <base> <allow>: refuses (exit 1) a merge whose .lanex/check was lost by accident: missing or not
+# executable where base has one, empty or only comments and blanks, or under half the lines of base's when base's has
+# 10 or more (a rewrite keeps most of the file; an accident empties it). allow=1 (--allow-check-change): a deliberate
+# rewrite, passes
+check_guard() {
+  local f="$1/.lanex/check" old=0 new=0 why=''
+  git -C "$1" cat-file -e "$2:.lanex/check" 2> /dev/null && old=$(git -C "$1" show "$2:.lanex/check" | wc -l)
+  if [ ! -e "$f" ]; then
+    [ "$old" -gt 0 ] && why="$f is missing ($old lines on $2)"
+  elif [ ! -x "$f" ]; then
+    why="$f is not executable"
+  elif ! grep -qv '^[[:space:]]*\(#.*\)\?$' "$f"; then
+    why="$f is empty or only comments"
+  else
+    new=$(wc -l < "$f")
+    [ "$old" -ge 10 ] && [ $((new * 2)) -lt "$old" ] && why="$f shrank from $old to $new lines against $2"
+  fi
+  [ -z "$why" ] || [ "$3" = 1 ] && return 0
+  echo "lanex: merge: $why; nothing merged (a deliberate rewrite: lanex merge --allow-check-change)" >&2
+  exit 1
+}
+
 cmd_merge() {
   need_home
-  local lane repo wt base files has_origin='' nowait rest since='' tries=0
-  no_wait_arg "$@"
+  local lane repo wt base files has_origin='' nowait rest since='' tries=0 allow=0 a args=()
+  for a in "$@"; do if [ "$a" = --allow-check-change ]; then allow=1; else args+=("$a"); fi; done
+  no_wait_arg "${args[@]}"
   lane=$(lane_arg "${rest[@]}") || exit $?
   lane_paths "$lane"
   [ -d "$wt" ] || die 3 "lane $lane: its worktree $wt is missing"
@@ -617,6 +642,7 @@ cmd_merge() {
       echo "lanex: nothing to merge, $lane is on $base; the main checkout is at it" >&2
       exit 0
     fi
+    check_guard "$wt" "$base" "$allow"
     if [ -x "$wt/.lanex/check" ]; then
       # LANEX_CHECK_SINCE on a retry only: the origin/main the last check passed on. LANEX_CHECK_FAILED always: the
       # lane's file where the check keeps what failed, read by the next one (a fix is checked again by that part)

@@ -84,6 +84,57 @@ is 0 "$lanex" merge two
 [ "$(omain)" = "$(git -C "$wt" rev-parse HEAD)" ] || miss "merge_runs_check: a passing check did not merge"
 is 0 "$lanex" close two
 
+# merge_check_guard: a check lost by accident (empty, comments only, not executable, deleted, shrunk by over half)
+# is refused unless --allow-check-change; a repo with no check at all still merges
+wt=$("$lanex" open guard --repo "$repo")
+mkdir -p "$wt/.lanex"
+{ printf '#!/usr/bin/env bash\n'; for i in $(seq 1 12); do echo ": step $i"; done; } > "$wt/.lanex/check"
+chmod +x "$wt/.lanex/check"
+git -C "$wt" add .lanex/check
+git -C "$wt" commit -q -m "a 13-line check"
+is 0 "$lanex" merge guard
+before=$(omain)
+guard_case() { # guard_case <label> <word>: the commit in $wt is refused, then passes with the flag
+  is 1 "$lanex" merge guard
+  has "lanex: merge: " "$1"
+  has "$2" "$1"
+  has "--allow-check-change" "$1"
+  [ "$(omain)" = "$before" ] || miss "$1: origin/main moved"
+  is 0 "$lanex" merge guard --allow-check-change
+  before=$(omain)
+}
+: > "$wt/.lanex/check"
+git -C "$wt" commit -q -am "empty check"
+guard_case guard_empty "empty or only comments"
+printf '#!/usr/bin/env bash\n# nothing\n\n' > "$wt/.lanex/check"
+git -C "$wt" commit -q -am "comments only"
+is 1 "$lanex" merge guard
+has "empty or only comments" guard_comments
+is 0 "$lanex" merge guard --allow-check-change
+before=$(omain)
+{ printf '#!/usr/bin/env bash\n'; for i in $(seq 1 12); do echo ": step $i"; done; } > "$wt/.lanex/check"
+git -C "$wt" commit -q -am "restored"
+is 0 "$lanex" merge guard
+before=$(omain)
+{ printf '#!/usr/bin/env bash\n'; for i in $(seq 1 3); do echo ": step $i"; done; } > "$wt/.lanex/check"
+git -C "$wt" commit -q -am "shrunk"
+guard_case guard_shrunk "shrank from 13 to 4 lines"
+{ printf '#!/usr/bin/env bash\n'; for i in $(seq 1 12); do echo ": step $i"; done; } > "$wt/.lanex/check"
+git -C "$wt" commit -q -am "restored again"
+is 0 "$lanex" merge guard
+before=$(omain)
+chmod -x "$wt/.lanex/check"
+git -C "$wt" commit -q -am "not executable"
+guard_case guard_not_exec "not executable"
+chmod +x "$wt/.lanex/check"
+git -C "$wt" commit -q -am "executable again"
+is 0 "$lanex" merge guard
+before=$(omain)
+git -C "$wt" rm -q .lanex/check
+git -C "$wt" commit -q -m "deleted"
+guard_case guard_deleted "is missing (13 lines"
+is 0 "$lanex" close guard
+
 # merge_conflict_restores
 wt=$("$lanex" open three --repo "$repo")
 printf 'one\nlane\n' > "$wt/f"
