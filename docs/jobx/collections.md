@@ -35,8 +35,9 @@ Then the worktree's `ansible_collections` is replaced whole. No match: the job's
 `ansible-galaxy` is asked; when that fails too, the job is refused with both reasons and nothing begins. Another
 version is never taken instead.
 
-`ansible-galaxy` run again in that worktree without `--force` (a script that installs for itself) finds every
-version there and changes nothing.
+`ansible-galaxy` run again in that worktree without `--force` (a script that installs for itself) leaves every
+version it finds and only fetches the git lines again, at the same commit, from their own repositories: seen with
+Galaxy down, exit 0, every file the same.
 
 ## Filling it by hand
 
