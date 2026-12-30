@@ -140,7 +140,7 @@ with a hand-over block.
   answer, merged it and asked to archive itself). With `jobx` on the PATH and no job runner every answer worried about a missing file (`look` fixed)
 - A headless session with a `msg.conf` ends only when its idle waiter does: give it a time limit
 
-### Real sessions on the owner's board, 2026-12-30: **pass, the archive's approval the owner's**
+### Real sessions on the owner's board, 2026-12-30: **pass**
 
 - **An open session** had the command seconds after the link was made, no restart; asked, it saw its own test run in
   the background and was "in progress"
@@ -148,6 +148,6 @@ with a hand-over block.
   words alone gave "done and saved" and the question. A yes with an unsaved file put into its worktree: `look
   --saved` said no, it archived nothing and named the file (it offered to archive anyway: the text now rules that
   out). A yes with the file gone: the check, the report through the box, one line, then its own `archive_session`,
-  which stood at the app's approval box
+  which stood at the app's approval box; approved, the session was archived
 - **A fault of the trial:** a peer's "what's up?" is answered through the session tools, which ask for an approval of
   their own; the owner's is answered in the window
