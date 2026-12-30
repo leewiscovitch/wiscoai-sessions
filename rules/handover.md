@@ -13,10 +13,10 @@ How a session ends, and what it does when the work belongs elsewhere.
 - **Before the closing message, read `handover-start.md`** (beside this file): a session that can start sessions
   then offers, after the block, to start the next one. That offer is the one question a closing message may carry.
 - **A question or a hand-over, never both.** A message that asks the owner something is not a closing message: it
-  has no hand-over block, and the owner answers in the same session. Nor has an answer to "what's
-  up?" (`/whatsup`). The block comes only when nothing is open for
+  has no hand-over block, and the owner answers in the same session. Nor has an answer to
+  "what's up?" (`/whatsup`). The block comes only when nothing is open for
   this session. If a decision is still the owner's and the session ends anyway (long work would follow), the
   decision is written into the block as the next session's first step, and the message asks nothing.
 - **Work that needs another place.** If a task needs another place (another host, another clone), say so and stop:
-  don't work around it. Name it and give the owner a markdown block to paste there: what to do, the exact commands,
+  don't work around it. Name it and give the owner a markdown block to paste there: what to do, exact commands,
   what to expect, what to report back.
