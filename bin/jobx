@@ -86,11 +86,11 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   none on main) are held against `Writes:`. Why: a job built on a stale base reworks or undoes what main already holds.
 - The place's Ansible collections (ansible/requirements.yml, when the repo has one; not in git, so a new worktree has
   none) come from the settings' `collections_store` when it holds exactly what the file names: a Galaxy line's
-  version, a git line's commit, each one's files as its own FILES.json says, and every dependency in its range. Then
-  nothing is asked of the network. Anything less is no match, said with what is missing, and ansible-galaxy is asked;
-  when that fails too the job is refused with both reasons. Never another version instead. Why: 2026-12-26 Galaxy
-  went offline after a security incident and every job in a fresh worktree failed in 4 s. How the store is laid out
-  and filled: docs/jobx/collections.md.
+  version, a git line's commit, each one's files as its own FILES.json says, and every dependency in its range.
+  Anything less is no match and the job is refused with what is missing: with the setting, ansible-galaxy never runs
+  and nothing is asked of the network; never another version instead. Without the setting ansible-galaxy installs
+  them. Why: a version number does not say what the public index hands out for it, and an index that is down stopped
+  every job. How the store is laid out and filled: docs/jobx/collections.md.
 - The push reads origin as it is then: an origin/<lane> that is not in the run's head but all on main by content
   (a session pushed it and merged it to main during the run: jobs 415, 417) is deleted by lease and the head pushed
   as a new branch, as above; one with work of its own is never overwritten (a refused push fails the job).
@@ -249,7 +249,7 @@ gate_rate ({seconds: 5, per_day: 30}), gate_user (jobgate: the page's user, who 
 guest_check (a command, a list of words; none: no guest is checked), ask_allow (an ask's own exact commands),
 ask_budget_usd (per model; {sonnet: 1, opus: 3, fable: 5}), ask_minutes (10), ask_max_turns (30), ask_poll_seconds
 (5: how often a waiting `ask` looks at the queue), pinned_always (paths every chain pins),
-collections_store (a folder of built collections, docs/jobx/collections.md; none: always ansible-galaxy),
+collections_store (a folder of built collections, their only source, docs/jobx/collections.md; none: ansible-galaxy),
 pinned_live (paths only a live chain pins; none: nothing more), tofu_wrapper (none:
 no tofu line is checked), tofu_verbs (apply-shape, apply-file), tofu_held (folders), credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
 models; try_all; timeout_seconds, 15; refusal_words; key_refusal_words. None: no job is on the credit). The state
@@ -2163,7 +2163,8 @@ class Runner:
     def collections(self):
         """The worktree's Ansible collections (ignored by git, so a new worktree has none), installed when
         ansible/requirements.yml differs from the one they were installed for (a stamp beside them): from the local
-        copy (`collections_store`) when it holds exactly what the file names, else by ansible-galaxy."""
+        copy (`collections_store`), which must hold exactly what the file names, or, without that setting, by
+        ansible-galaxy."""
         req = self.wt / "ansible" / "requirements.yml"
         if not req.exists():
             return
@@ -2171,26 +2172,24 @@ class Runner:
         stamp = self.wt / "ansible" / "collections" / ".jobx-requirements"
         if stamp.exists() and stamp.read_text().strip() == want:
             return
-        lacks = None
-        if self.c["collections_store"]:
+        store = self.c["collections_store"]
+        if store:
             try:
-                found = from_store(pathlib.Path(self.c["collections_store"]), req.read_text())
+                found = from_store(pathlib.Path(store), req.read_text())
             except NoCopy as e:
-                lacks = f"the local copy {self.c['collections_store']} is no exact match: {e}"
-                self.note(f"collections: {lacks}; asking Galaxy")
-            else:
-                self.copy_collections(found)
-                extra = ", ".join(f"{n} {v}" for n, (v, _, pinned) in sorted(found.items()) if not pinned)
-                self.note(f"collections: {len(found)} from the local copy {self.c['collections_store']} for "
-                          f"requirements.yml {want[:12]}" + (f" (dependencies it does not name: {extra})" if extra else ""))
-                stamp.write_text(want + "\n")
-                return
+                raise Refused(1, f"the worktree's collections not installed: the local copy {store} is no exact "
+                                 f"match: {e}; nothing begun")
+            self.copy_collections(found)
+            extra = ", ".join(f"{n} {v}" for n, (v, _, pinned) in sorted(found.items()) if not pinned)
+            self.note(f"collections: {len(found)} from the local copy {store} for requirements.yml {want[:12]}"
+                      + (f" (dependencies it does not name: {extra})" if extra else ""))
+            stamp.write_text(want + "\n")
+            return
         r = run(["ansible-galaxy", "collection", "install", "-r", "requirements.yml", "-p", "./collections",
                  "--force"], cwd=self.wt / "ansible", timeout=900)
         if r.returncode != 0:
             raise Refused(1, f"the worktree's collections not installed (ansible-galaxy exit {r.returncode}): "
-                             f"{(r.stderr or r.stdout).strip()[-400:]}" + (f"; {lacks}" if lacks else "")
-                             + "; nothing begun")
+                             f"{(r.stderr or r.stdout).strip()[-400:]}; nothing begun")
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(want + "\n")
         self.note(f"collections: installed for requirements.yml {want[:12]}")

@@ -2,11 +2,13 @@
 
 A job runs in its lane's worktree. Ansible collections are not in git, so `jobx run` puts them there before the work:
 those `ansible/requirements.yml` names. With the setting `collections_store` it takes them from a folder on the
-machine and asks the network for nothing; without the setting, or when the folder is no exact match, it runs
-`ansible-galaxy collection install`, as before.
+machine and asks the network for nothing: the folder is then the only source, and a job whose list it does not hold
+exactly is refused. Without the setting it runs `ansible-galaxy collection install`.
 
 Why: a job runner whose every job needs a public index is down when the index is. On 2026-12-26 Ansible Galaxy went
-offline after a security incident, and from then on every job in a fresh worktree failed within seconds.
+offline after a security incident, and from then on every job in a fresh worktree failed within seconds. And a
+version number does not say what an index hands out for it: a git commit does, so a list whose every line is
+`type: git` with a whole commit is the one to prefer.
 
 ## The layout
 
@@ -31,13 +33,13 @@ store root's, so that a job (the clone's user) cannot change it.
 A built collection does not say which commit it came from: for a git line the folder's name is the only record, and
 whoever fills the store vouches for it.
 
-Then the worktree's `ansible_collections` is replaced whole. No match: the job's output says what is missing, then
-`ansible-galaxy` is asked; when that fails too, the job is refused with both reasons and nothing begins. Another
-version is never taken instead.
+Then the worktree's `ansible_collections` is replaced whole. No match: the job is refused, the line says what is
+missing, and nothing begins; `ansible-galaxy` is not asked, and another version is never taken instead. So a new line
+needs its folder in the store first.
 
-`ansible-galaxy` run again in that worktree without `--force` (a script that installs for itself) leaves every
-version it finds and only fetches the git lines again, at the same commit, from their own repositories: seen with
-Galaxy down, exit 0, every file the same.
+`ansible-galaxy` run in that worktree by a script that installs for itself: with every line `type: git`, every
+dependency's too, it asks the index for nothing (seen with a stand-in index that logs each request) and builds each
+again from its repository. A dependency no line names is asked of the index.
 
 ## Filling it by hand
 

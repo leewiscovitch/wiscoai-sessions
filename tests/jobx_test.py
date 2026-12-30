@@ -1280,15 +1280,15 @@ class Jobx(unittest.TestCase):
             self.repos / f"repo-{LANE}" / "ansible/collections/ansible_collections"
 
     def refused_by_the_store(self, *words):
-        """Galaxy down and no exact copy: refused before the work, the line naming <words>; nothing left half made."""
-        self.rule("ansible-galaxy", "install", err="[ERROR]: HTTP Code: 503\n", rc=1)
+        """No exact copy: refused before the work, the line naming <words>; Galaxy not asked, though it would answer;
+        nothing left half made."""
         r, got = self.run_script_job()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        for w in words + ("503", "nothing begun"):
+        for w in words + ("no exact match", "nothing begun"):
             self.assertIn(w, r.stderr)
         self.assertNotIn("hello", r.stdout)
         self.assertFalse(got.exists())
-        self.assertEqual(len(self.calls("ansible-galaxy")), 1)
+        self.assertEqual(self.calls("ansible-galaxy"), [])
 
     def test_run_collections_from_the_store_with_galaxy_down(self):
         self.with_requirements(self.PINNED)
@@ -1390,14 +1390,18 @@ class Jobx(unittest.TestCase):
                 self.stored("community.general", "13.5.0")
                 self.refused_by_the_store(word)
 
-    def test_run_collections_galaxy_is_asked_when_the_store_has_no_match(self):
-        self.with_requirements("collections:\n  - name: community.general\n    version: 13.5.1\n")
-        self.stored("community.general", "13.5.0")
-        r, _ = self.run_script_job()
+    def test_run_collections_refused_keeps_what_was_there(self):
+        self.with_requirements("collections:\n  - name: community.general\n    version: 1.0.0\n")
+        self.stored("community.general", "1.0.0")
+        r, got = self.run_script_job()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(self.calls("ansible-galaxy")), 1)
-        self.assertIn("community.general 13.5.1", r.stdout)        # what the copy lacks is said, then Galaxy
-        self.assertIn("asking Galaxy", r.stdout)
+        self.with_requirements("collections:\n  - name: community.general\n    version: 2.0.0\n")
+        for _ in range(2):                                        # and again: a refusal is never taken for installed
+            r, got = self.run_script_job()
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("community.general 2.0.0 is missing (there: 1.0.0)", r.stderr)
+            self.assertEqual(self.calls("ansible-galaxy"), [])
+            self.assertTrue((got / "community/general/MANIFEST.json").exists())
 
     def test_run_no_requirements_no_galaxy(self):
         self.jobx("submit", "--script", "tools/hello.sh")
