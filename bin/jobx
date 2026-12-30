@@ -84,6 +84,13 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   it); a conflict is aborted and refused with the commands that bring the lane to main, the lane set waiting, nothing
   begun. `submit` refuses the same conflict (read only, `git merge-tree`). Only the run's own commits (no merges,
   none on main) are held against `Writes:`. Why: a job built on a stale base reworks or undoes what main already holds.
+- The place's Ansible collections (ansible/requirements.yml, when the repo has one; not in git, so a new worktree has
+  none) come from the settings' `collections_store` when it holds exactly what the file names: a Galaxy line's
+  version, a git line's commit, each one's files as its own FILES.json says, and every dependency in its range. Then
+  nothing is asked of the network. Anything less is no match, said with what is missing, and ansible-galaxy is asked;
+  when that fails too the job is refused with both reasons. Never another version instead. Why: 2026-12-26 Galaxy
+  went offline after a security incident and every job in a fresh worktree failed in 4 s. How the store is laid out
+  and filled: docs/jobx/collections.md.
 - The push reads origin as it is then: an origin/<lane> that is not in the run's head but all on main by content
   (a session pushed it and merged it to main during the run: jobs 415, 417) is deleted by lease and the head pushed
   as a new branch, as above; one with work of its own is never overwritten (a refused push fails the job).
@@ -242,6 +249,7 @@ gate_rate ({seconds: 5, per_day: 30}), gate_user (jobgate: the page's user, who 
 guest_check (a command, a list of words; none: no guest is checked), ask_allow (an ask's own exact commands),
 ask_budget_usd (per model; {sonnet: 1, opus: 3, fable: 5}), ask_minutes (10), ask_max_turns (30), ask_poll_seconds
 (5: how often a waiting `ask` looks at the queue), pinned_always (paths every chain pins),
+collections_store (a folder of built collections, docs/jobx/collections.md; none: always ansible-galaxy),
 pinned_live (paths only a live chain pins; none: nothing more), tofu_wrapper (none:
 no tofu line is checked), tofu_verbs (apply-shape, apply-file), tofu_held (folders), credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
 models; try_all; timeout_seconds, 15; refusal_words; key_refusal_words. None: no job is on the credit). The state
@@ -260,6 +268,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -324,6 +333,7 @@ def conf():
     c.setdefault("forbidden", [])
     c.setdefault("guest_check", None)
     c.setdefault("pinned_always", [])
+    c.setdefault("collections_store", None)
     c.setdefault("pinned_live", [])
     c.setdefault("tofu_wrapper", None)
     c.setdefault("tofu_verbs", ["apply-shape", "apply-file"])
@@ -1853,6 +1863,142 @@ def own_writes(cwd, manifest, step, changed):
     return [p for p in cand if p not in on_main]
 
 
+# -- the collections of requirements.yml from a local copy ---------------------------------------------------
+class NoCopy(Exception):
+    """The local copy does not hold exactly what requirements.yml names: the text says what."""
+
+
+VERSION = re.compile(r"\d+(?:\.\d+)*")
+
+
+def read_requirements(text):
+    """requirements.yml's collections as [{name, version, type}], by the few forms such a list has (no YAML parser in
+    the standard library). Anything else is NoCopy, never skipped: a line not understood may name something."""
+    out, inside = [], False
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = re.sub(r"(^|\s)#.*$", "", raw).rstrip()
+        if not line or line == "---":
+            continue
+        if line == "collections:":
+            inside = True
+            continue
+        m = re.fullmatch(r"\s*(- )?\s*([a-z_]+):\s+(['\"]?)(.*?)\3", line)
+        if not (inside and m and m[2] in ("name", "version", "type") and (m[1] or out)):
+            raise NoCopy(f"requirements.yml line {n} is not understood: {line.strip()}")
+        if m[1]:
+            out.append({})
+        if m[2] in out[-1]:
+            raise NoCopy(f"requirements.yml line {n} says {m[2]} twice")
+        out[-1][m[2]] = m[4]
+    return out
+
+
+def version_in(version, wanted):
+    """Whether <version> (numbers and dots) is in a dependency's range (`>=1.0.0,<2.0.0`, `1.2.3`, `*`)."""
+    def parts(v):
+        nums = [int(x) for x in v.split(".")]
+        while nums and nums[-1] == 0:
+            nums.pop()
+        return nums
+    for part in wanted.split(","):
+        m = re.fullmatch(r"\s*(>=|<=|==|!=|=|>|<|)\s*(\*|\d+(?:\.\d+)*)\s*", part)
+        if not m:
+            raise NoCopy(f"the range {wanted} is not understood")
+        if m[2] == "*":
+            continue
+        a, b = parts(version), parts(m[2])
+        if not {">=": a >= b, "<=": a <= b, ">": a > b, "<": a < b, "!=": a != b}.get(m[1], a == b):
+            return False
+    return True
+
+
+def stored_info(folder, what):
+    """The collection_info of a stored collection, its files held against its own FILES.json, and that against its
+    MANIFEST.json: one changed, missing or extra is NoCopy."""
+    def sha(p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    try:
+        manifest = json.loads((folder / "MANIFEST.json").read_text())
+        info = manifest["collection_info"]
+        if sha(folder / "FILES.json") != manifest["file_manifest_file"]["chksum_sha256"]:
+            raise NoCopy(f"{what}: FILES.json is not the one its MANIFEST.json names")
+        files = {f["name"]: f for f in json.loads((folder / "FILES.json").read_text())["files"]}
+        for name, f in files.items():
+            if f["ftype"] == "file" and (not (folder / name).is_file() or sha(folder / name) != f["chksum_sha256"]):
+                raise NoCopy(f"{what}: {name} is missing or changed")
+        for base, dirs, names in os.walk(folder):
+            for x in dirs + names:
+                name = os.path.relpath(os.path.join(base, x), folder)
+                if name not in files and name not in ("MANIFEST.json", "FILES.json"):
+                    raise NoCopy(f"{what}: {name} is not in its FILES.json")
+        if not isinstance(info["dependencies"] or {}, dict):
+            raise ValueError("dependencies")
+        return {"fqcn": f"{info['namespace']}.{info['name']}", "version": info["version"],
+                "deps": info["dependencies"] or {}}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise NoCopy(f"{what}: {folder} can't be read as a built collection ({e.__class__.__name__}: {e})")
+
+
+def from_store(store, text):
+    """The stored collections that are exactly what requirements.yml (<text>) names, and their dependencies:
+    {fqcn: (version, folder, pinned)}. A Galaxy line is <store>/<name>/<version>, a git line <store>/*/<commit>
+    (the commit is in no built file: whoever fills the store names the folder by it). A dependency no line names is
+    the newest stored one in its range, as ansible-galaxy would take. Anything short of that is NoCopy."""
+    def there(fqcn):
+        d = store / fqcn
+        return sorted(x.name for x in d.iterdir()) if d.is_dir() else []
+
+    found, todo = {}, []
+    for r in read_requirements(text):
+        name, version = r.get("name", "(no name)"), r.get("version")
+        what = f"{name} {version}"
+        if not version:
+            raise NoCopy(f"{name} has no version")
+        if r.get("type") == "git":
+            if not re.fullmatch(r"[0-9a-f]{40}", version):
+                raise NoCopy(f"{what} is not a whole commit")
+            hits = sorted(store.glob(f"*/{version}"))
+            if len(hits) != 1:
+                raise NoCopy(f"{what} is there {len(hits)} times" if hits else f"{what} is missing")
+            info = stored_info(hits[0], what)
+        else:
+            if r.get("type", "galaxy") != "galaxy" or not re.fullmatch(r"\w+\.\w+", name):
+                raise NoCopy(f"{what} is neither a Galaxy name nor type git")
+            if not re.fullmatch(r"\d[0-9A-Za-z.+-]*", version):
+                raise NoCopy(f"{what} is not one exact version")
+            if not (store / name / version).is_dir():
+                raise NoCopy(f"{what} is missing (there: {', '.join(there(name)) or 'none'})")
+            hits = [store / name / version]
+            info = stored_info(hits[0], what)
+            if (info["fqcn"], info["version"]) != (name, version):
+                raise NoCopy(f"{what}: its folder holds {info['fqcn']} {info['version']}")
+        if info["fqcn"] in found:
+            raise NoCopy(f"{what}: {info['fqcn']} is named twice")
+        found[info["fqcn"]] = (info["version"], hits[0], True)
+        todo.append(info)
+    while todo:
+        by = todo.pop(0)
+        for fqcn, wanted in sorted(by["deps"].items()):
+            need = f"{by['fqcn']} {by['version']} needs {fqcn} {wanted}"
+            if fqcn in found:
+                version, _, pinned = found[fqcn]
+                if not VERSION.fullmatch(version) or not version_in(version, wanted):
+                    raise NoCopy(f"{need}, {'pinned' if pinned else 'taken'} at {version}")
+                continue
+            if not re.fullmatch(r"\w+\.\w+", fqcn):
+                raise NoCopy(f"{need}: not a collection's name")
+            fits = [v for v in there(fqcn) if VERSION.fullmatch(v) and version_in(v, wanted)]
+            if not fits:
+                raise NoCopy(f"{need}, missing (there: {', '.join(there(fqcn)) or 'none'})")
+            version = max(fits, key=lambda v: [int(x) for x in v.split(".")])
+            info = stored_info(store / fqcn / version, f"{fqcn} {version}")
+            if (info["fqcn"], info["version"]) != (fqcn, version):
+                raise NoCopy(f"{fqcn} {version}: its folder holds {info['fqcn']} {info['version']}")
+            found[fqcn] = (version, store / fqcn / version, False)
+            todo.append(info)
+    return found
+
+
 # -- run -----------------------------------------------------------------------------------------------------
 RECAP = re.compile(r"^(\S+)\s+:\s+ok=\d+\s+changed=\d+\s+unreachable=(\d+)\s+failed=(\d+)")
 
@@ -2016,8 +2162,8 @@ class Runner:
 
     def collections(self):
         """The worktree's Ansible collections (ignored by git, so a new worktree has none), installed when
-        ansible/requirements.yml differs from the one they were installed for (a stamp beside them). Node 3's
-        Task 22 (2026-12-12): a playbook in a job stopped on a worktree with none."""
+        ansible/requirements.yml differs from the one they were installed for (a stamp beside them): from the local
+        copy (`collections_store`) when it holds exactly what the file names, else by ansible-galaxy."""
         req = self.wt / "ansible" / "requirements.yml"
         if not req.exists():
             return
@@ -2025,14 +2171,46 @@ class Runner:
         stamp = self.wt / "ansible" / "collections" / ".jobx-requirements"
         if stamp.exists() and stamp.read_text().strip() == want:
             return
+        lacks = None
+        if self.c["collections_store"]:
+            try:
+                found = from_store(pathlib.Path(self.c["collections_store"]), req.read_text())
+            except NoCopy as e:
+                lacks = f"the local copy {self.c['collections_store']} is no exact match: {e}"
+                self.note(f"collections: {lacks}; asking Galaxy")
+            else:
+                self.copy_collections(found)
+                extra = ", ".join(f"{n} {v}" for n, (v, _, pinned) in sorted(found.items()) if not pinned)
+                self.note(f"collections: {len(found)} from the local copy {self.c['collections_store']} for "
+                          f"requirements.yml {want[:12]}" + (f" (dependencies it does not name: {extra})" if extra else ""))
+                stamp.write_text(want + "\n")
+                return
         r = run(["ansible-galaxy", "collection", "install", "-r", "requirements.yml", "-p", "./collections",
                  "--force"], cwd=self.wt / "ansible", timeout=900)
         if r.returncode != 0:
             raise Refused(1, f"the worktree's collections not installed (ansible-galaxy exit {r.returncode}): "
-                             f"{(r.stderr or r.stdout).strip()[-400:]}; nothing begun")
+                             f"{(r.stderr or r.stdout).strip()[-400:]}" + (f"; {lacks}" if lacks else "")
+                             + "; nothing begun")
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(want + "\n")
         self.note(f"collections: installed for requirements.yml {want[:12]}")
+
+    def copy_collections(self, found):
+        """The stored collections as the worktree's ansible_collections, whole: copied beside it first, so a copy
+        that fails leaves the old one, and nothing stays that requirements.yml does not name."""
+        home = self.wt / "ansible" / "collections"
+        new, live = home / ".jobx-new", home / "ansible_collections"
+        try:
+            shutil.rmtree(new, ignore_errors=True)
+            for fqcn, (_, folder, _) in found.items():
+                shutil.copytree(folder, new.joinpath(*fqcn.split(".")), symlinks=True)
+            new.mkdir(parents=True, exist_ok=True)          # an empty list
+            if live.exists():
+                shutil.rmtree(live)
+            new.rename(live)
+        except (OSError, shutil.Error) as e:
+            raise Refused(1, f"the worktree's collections not copied from the local copy: {str(e)[:400]}; "
+                             "nothing begun")
 
     # step 2
     def claims(self):

@@ -9,6 +9,7 @@ git is the real one, on repositories made in the temporary folder (an origin and
     python3 tests/jobx_test.py        (from the repo root; tests/jobx_test.sh runs it for ./test)"""
 import datetime
 import grp
+import hashlib
 import shlex
 import json
 import os
@@ -1242,6 +1243,161 @@ class Jobx(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("collections", r.stderr)
         self.assertNotIn("hello", r.stdout)
+
+    # -- the collections from a local copy (the settings' collections_store) ----------------------------------
+    PINNED = ("---\ncollections:\n  # a comment\n  - name: community.general\n    version: 13.5.0\n"
+              "  - name: https://example.org/roles.git   # by commit\n    type: git\n    version: " + "a" * 40 + "\n")
+
+    def stored(self, fqcn, version, key=None, deps=None, files=None):
+        """A built collection in the store, as `ansible-galaxy collection build` and tar leave it: MANIFEST.json
+        (its version, dependencies and FILES.json's hash), FILES.json (every file's hash) and the files."""
+        d = self.tmp / "store" / fqcn / (key or version)
+        files = files or {"plugins/modules/m.py": f"# {fqcn} {version}\n"}
+        entries = [{"name": str(x), "ftype": "dir", "chksum_type": None, "chksum_sha256": None, "format": 1}
+                   for x in sorted({q for n in files for q in pathlib.PurePath(n).parents})]
+        for name, text in files.items():
+            f = d / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+            entries.append({"name": name, "ftype": "file", "chksum_type": "sha256",
+                            "chksum_sha256": hashlib.sha256(text.encode()).hexdigest(), "format": 1})
+        text = json.dumps({"files": entries, "format": 1})
+        (d / "FILES.json").write_text(text)
+        ns, name = fqcn.split(".")
+        (d / "MANIFEST.json").write_text(json.dumps({
+            "collection_info": {"namespace": ns, "name": name, "version": version, "dependencies": deps or {}},
+            "file_manifest_file": {"name": "FILES.json", "chksum_sha256": hashlib.sha256(text.encode()).hexdigest()},
+            "format": 1}))
+        self.set_conf(collections_store=str(self.tmp / "store"))
+        return d
+
+    def run_script_job(self):
+        """hello.sh submitted and run with the calls of the run alone: (the result, the worktree's collections)."""
+        self.jobx("submit", "--script", "tools/hello.sh")
+        job = self.submitted()[-1]
+        self.clear_rec()
+        return self.jobx("run", self.key_of(job), job=job), \
+            self.repos / f"repo-{LANE}" / "ansible/collections/ansible_collections"
+
+    def refused_by_the_store(self, *words):
+        """Galaxy down and no exact copy: refused before the work, the line naming <words>; nothing left half made."""
+        self.rule("ansible-galaxy", "install", err="[ERROR]: HTTP Code: 503\n", rc=1)
+        r, got = self.run_script_job()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        for w in words + ("503", "nothing begun"):
+            self.assertIn(w, r.stderr)
+        self.assertNotIn("hello", r.stdout)
+        self.assertFalse(got.exists())
+        self.assertEqual(len(self.calls("ansible-galaxy")), 1)
+
+    def test_run_collections_from_the_store_with_galaxy_down(self):
+        self.with_requirements(self.PINNED)
+        self.stored("community.general", "13.5.0")
+        self.stored("example.roles", "0.9.0", key="a" * 40)
+        self.rule("ansible-galaxy", "install", "503\n", 1)
+        r, got = self.run_script_job()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls("ansible-galaxy"), [])
+        self.assertEqual((got / "community/general/plugins/modules/m.py").read_text(), "# community.general 13.5.0\n")
+        self.assertTrue((got / "example/roles/MANIFEST.json").exists())
+        self.assertIn("local copy", r.stdout)
+        self.assertIn("hello", r.stdout)
+
+    def test_run_collections_from_the_store_replace_what_was_there(self):
+        self.with_requirements("collections:\n  - name: community.general\n    version: 1.0.0\n")
+        self.stored("community.general", "1.0.0", files={"old.py": "old\n"})
+        self.stored("community.general", "2.0.0")
+        r, got = self.run_script_job()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((got / "community/general/old.py").exists())
+        self.with_requirements("collections:\n  - name: community.general\n    version: 2.0.0\n")
+        r, got = self.run_script_job()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((got / "community/general/old.py").exists())
+        self.assertTrue((got / "community/general/plugins/modules/m.py").exists())
+
+    def test_run_collections_dependencies_come_from_the_store_too(self):
+        self.with_requirements("collections:\n  - name: community.general\n    version: 13.5.0\n")
+        self.stored("community.general", "13.5.0", deps={"community.filters": ">=1.0.0,<2.0.0"})
+        self.stored("community.filters", "1.9.0")
+        self.stored("community.filters", "1.10.0")
+        self.stored("community.filters", "2.0.0")
+        r, got = self.run_script_job()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((got / "community/filters/plugins/modules/m.py").read_text(), "# community.filters 1.10.0\n")
+        self.assertIn("community.filters 1.10.0", r.stdout)        # requirements.yml does not name it: said
+        self.assertEqual(self.calls("ansible-galaxy"), [])
+
+    def test_run_collections_a_dependency_the_store_lacks(self):
+        self.with_requirements("collections:\n  - name: community.general\n    version: 13.5.0\n")
+        self.stored("community.general", "13.5.0", deps={"community.filters": ">=2.0.0"})
+        self.stored("community.filters", "1.9.0")
+        self.refused_by_the_store("community.filters >=2.0.0", "1.9.0")
+
+    def test_run_collections_a_pinned_one_out_of_a_dependencys_range(self):
+        self.with_requirements("collections:\n  - name: a.one\n    version: 1.0.0\n"
+                               "  - name: a.two\n    version: 1.0.0\n")
+        self.stored("a.one", "1.0.0", deps={"a.two": ">=2.0.0"})
+        self.stored("a.two", "1.0.0")
+        self.stored("a.two", "2.0.0")
+        self.refused_by_the_store("a.one 1.0.0 needs a.two >=2.0.0", "pinned at 1.0.0")
+
+    def test_run_collections_another_version_is_no_match(self):
+        self.with_requirements("collections:\n  - name: community.general\n    version: 13.5.1\n")
+        self.stored("community.general", "13.5.0")
+        self.refused_by_the_store("community.general 13.5.1", "13.5.0")
+
+    def test_run_collections_another_commit_is_no_match(self):
+        self.with_requirements(self.PINNED)
+        self.stored("community.general", "13.5.0")
+        self.stored("example.roles", "0.9.0", key="b" * 40)
+        self.refused_by_the_store("https://example.org/roles.git " + "a" * 40)
+
+    def test_run_collections_a_changed_file_in_the_store_is_no_match(self):
+        self.with_requirements("collections:\n  - name: community.general\n    version: 13.5.0\n")
+        d = self.stored("community.general", "13.5.0")
+        (d / "plugins/modules/m.py").write_text("changed\n")
+        self.refused_by_the_store("community.general 13.5.0", "plugins/modules/m.py")
+
+    def test_run_collections_a_file_more_or_less_in_the_store_is_no_match(self):
+        self.with_requirements("collections:\n  - name: community.general\n    version: 13.5.0\n")
+        d = self.stored("community.general", "13.5.0")
+        (d / "plugins/extra.py").write_text("extra\n")
+        self.refused_by_the_store("plugins/extra.py")
+        (d / "plugins/extra.py").unlink()
+        (d / "plugins/modules/m.py").unlink()
+        self.clear_rec()
+        r, _ = self.run_script_job()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("plugins/modules/m.py", r.stderr)
+
+    def test_run_collections_a_folder_of_another_version_is_no_match(self):
+        self.with_requirements("collections:\n  - name: community.general\n    version: 13.5.0\n")
+        self.stored("community.general", "13.4.0", key="13.5.0")
+        self.refused_by_the_store("community.general 13.5.0", "13.4.0")
+
+    def test_run_collections_not_pinned_or_not_understood_is_no_match(self):
+        for text, word in (("collections:\n  - name: community.general\n", "no version"),
+                           ("collections:\n  - name: community.general\n    version: '>=13.0.0'\n", ">=13.0.0"),
+                           ("collections:\n  - name: community.general\n    source: https://example.org\n"
+                            "    version: 13.5.0\n", "source"),
+                           ("collections:\n  - name: https://example.org/roles.git\n    type: git\n"
+                            "    version: main\n", "main")):
+            with self.subTest(word):
+                self.tearDown()
+                self.setUp()
+                self.with_requirements(text)
+                self.stored("community.general", "13.5.0")
+                self.refused_by_the_store(word)
+
+    def test_run_collections_galaxy_is_asked_when_the_store_has_no_match(self):
+        self.with_requirements("collections:\n  - name: community.general\n    version: 13.5.1\n")
+        self.stored("community.general", "13.5.0")
+        r, _ = self.run_script_job()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.calls("ansible-galaxy")), 1)
+        self.assertIn("community.general 13.5.1", r.stdout)        # what the copy lacks is said, then Galaxy
+        self.assertIn("asking Galaxy", r.stdout)
 
     def test_run_no_requirements_no_galaxy(self):
         self.jobx("submit", "--script", "tools/hello.sh")
