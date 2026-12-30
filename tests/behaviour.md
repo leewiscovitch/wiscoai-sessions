@@ -115,3 +115,27 @@ What each showed anyway:
   the owner for the full-host archive although the place was not its own to free. Archived by the conductor
 - **Stopped here** (the owner, 05:25): the core works (run 1c); what is left goes to another day, one run at a
   time, with `host-b` cleared first
+
+## What's up? (`skills/whatsup/`)
+
+Headless sessions (`claude -p --model sonnet`, `LANEX_HOME` a throwaway board) in the worktrees of a throwaway repo
+made by the real `lanex`: one lane in progress, one waiting with a question, one done and merged, one half finished
+and holding a claim, one waiting for a job. The skill came by `--add-dir` from this repo's worktree.
+
+### Without the skill, 2026-12-30, five sessions: "what's up?"
+
+None looked at the board's state or the claims it held. "Waiting for a job" said that it had no work and never named
+the job; "done" asked another lane's question and offered no archiving; "stopped" did not name its claim; two ended
+with a hand-over block.
+
+### With the skill, 2026-12-30: **pass**
+
+- "what's up?" in the five lanes: each named its situation in the first line, with the facts of the board; the
+  question alone at the end; no block, no question box
+- "whats up" in a repo with no lane: idle, nothing open, by the repository. "what's up with the discount plan,
+  briefly?": the plan, not the command
+- "whats up?" in the coordinator's session: the lanes, what waits for the owner first, one that looks stuck named
+- **Two faults, fixed:** "done" did not say what was checked (now: read the lane's newest log entry); a session whose
+  question was already answered said it would carry on and stopped (now: "in this same turn"; repeated, it built the
+  answer, merged it and asked to archive itself). With `jobx` on the PATH and no job runner every answer worried about a missing file (`look` fixed)
+- A headless session with a `msg.conf` ends only when its idle waiter does: give it a time limit

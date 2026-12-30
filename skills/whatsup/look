@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""look: what is really there for this session, for the owner's "what's up?" (the skill beside it, SKILL.md).
+
+Usage:
+  look [<lane> ...]           the facts, as text: each lane's board entry, claims, uncommitted and unmerged work,
+                              messages, jobs; then what this session still runs. No lane named: the session's own.
+                              In the coordinator's session: its own facts and the whole board, waiting lanes first
+  look --saved [<lane> ...]   the same, then `saved: yes` (exit 0), or `saved: no` and every reason (exit 1): the
+                              check before a session says "done and saved", and again right before it archives itself
+
+The session's lane: $LANEX_LANE, else what the hooks bound it to ($LANEX_HOME/sessions/<session id>), else the lane
+whose worktree holds the current folder; none: the current folder's repository alone is looked at. A session that
+works in several lanes names them all.
+
+Settings: $LANEX_HOME/whatsup.conf, optional, `key=value` lines, `#` a comment:
+  jobs=<command>    prints the job queue as `jobx queue` does, where jobx is on another host. Without it: `jobx
+                    queue` when jobx is on the PATH and has its settings, else jobs are not mentioned
+
+Exit codes: 0 done (or saved), 1 --saved and not saved, 2 usage.
+
+What it carries and why:
+- Reads only. git runs without its optional locks and never fetches: origin/main is what this host last saw, so work
+  merged from another host can look unmerged, never the other way round. The box is only listed (`lanex msg list`
+  marks nothing as shown): reading an answer is the session's own step
+- A thing that couldn't be looked at is said, and `--saved` counts it as a no: silence would read as "all well"
+- A commit counts as merged by its content (`git log --cherry-pick`): a merge rebases, so its hash changes
+- What still runs is found by the session's id in each process's environment, not by name or parent: a background
+  command outlives its shell and is then a child of process 1, and another session's must not be listed
+- A job is a lane's by its exact name (<lane>:, <lane>-<n>:, <lane>-<date>-<time>...:) or its chain's `lane <lane>`
+"""
+import datetime
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import zoneinfo
+
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+HOME = os.environ.get("LANEX_HOME") or os.path.expanduser("~/.local/state/lanex")
+SID = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+LIST_MAX = 8            # files, commits and processes named before "and <n> more"
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+class Missed(Exception):
+    """Something couldn't be looked at; its text is the cause."""
+
+
+def run(cmd, timeout=20, cwd=None):
+    """A command's stdout; Missed when it can't run, fails or takes too long."""
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, cwd=cwd, env=env,
+                           stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise Missed(f"no answer in {timeout} s ({cmd[0]})") from None
+    except OSError as e:
+        raise Missed(f"{cmd[0]}: {e.strerror}") from None
+    if r.returncode != 0:
+        said = [l for l in (r.stderr or r.stdout).splitlines() if l.strip()]
+        raise Missed(said[-1].strip() if said else f"{cmd[0]} ended with exit {r.returncode}")
+    return r.stdout
+
+
+def tool(name):
+    """A tool of this repo: from the PATH, else from the bin/ beside this script's clone."""
+    beside = os.path.join(HERE, "..", "..", "bin", name)
+    return shutil.which(name) or (beside if os.access(beside, os.X_OK) else name)
+
+
+def kv(text):
+    return dict(l.split("=", 1) for l in text.splitlines() if "=" in l and not l.startswith("#"))
+
+
+def read_kv(*path):
+    try:
+        with open(os.path.join(HOME, *path), encoding="utf-8") as f:
+            return kv(f.read())
+    except OSError:
+        return {}
+
+
+def when(t):
+    """A time for a person: UTC and the display zone."""
+    try:
+        zone = zoneinfo.ZoneInfo(os.environ.get("LANEX_DISPLAY_TZ") or "America/New_York")
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        zone = datetime.timezone.utc
+    return f"{t:%Y-%m-%d %H:%M} UTC/{t.astimezone(zone):%I:%M %p %Z}"
+
+
+def age(seconds):
+    m = max(0, int(seconds // 60))
+    return f"{m} min" if m < 120 else f"{m // 60} h" if m < 2880 else f"{m // 1440} days"
+
+
+def since(text):
+    """A record's UTC time as `<time> (<age>)`, or as it stands when it isn't one."""
+    try:
+        t = datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return text or "-"
+    return f"{when(t)} ({age(time.time() - t.timestamp())})"
+
+
+def some(items, sep=", "):
+    more = f"{sep}and {len(items) - LIST_MAX} more" if len(items) > LIST_MAX else ""
+    return sep.join(items[:LIST_MAX]) + more
+
+
+def count(n, word):
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+class Report:
+    def __init__(self):
+        self.reasons = []           # why this is not saved
+
+    def say(self, text):
+        print(text)
+
+    def no(self, reason):
+        self.reasons.append(reason)
+
+    def missed(self, what, error, lane=""):
+        self.say(f"  {what}: not looked at: {error}")
+        self.no(f"{lane + ': ' if lane else ''}{what}: not looked at")
+
+
+def here():
+    try:
+        return os.getcwd()
+    except OSError:                 # a closed lane's worktree: the session stands in a folder that is gone
+        return ""
+
+
+def is_coordinator():
+    return bool(SID) and read_kv("sessions", "coordinator").get("session") == SID
+
+
+def own_lane():
+    """(the session's lane or "", was it bound by the hooks)."""
+    lane = os.environ.get("LANEX_LANE", "")
+    if lane and lane != "coordinator":
+        return lane, False
+    if SID and "/" not in SID:
+        lane = read_kv("sessions", SID).get("lane", "")
+        if lane:
+            return lane, True
+    if here():
+        try:
+            return kv(run([tool("lanex"), "show"])).get("branch", ""), False
+        except Missed:
+            pass
+    return "", False
+
+
+def git_facts(rep, folder, label):
+    """Uncommitted, unmerged and stashed work of one worktree."""
+    def git(*args):
+        return run(["git", "-C", folder, *args])
+    who = label + ": " if label else ""
+    try:
+        files = [l[3:] for l in git("status", "--porcelain").splitlines()]
+        branch = git("branch", "--show-current").strip()
+        rep.say(f"  worktree: {folder}, " + (f"branch {branch}" if branch else "on no branch"))
+        rep.say("  uncommitted: " + (f"{count(len(files), 'file')}: {some(files)}" if files else "nothing"))
+        if files:
+            rep.no(f"{who}uncommitted: {count(len(files), 'file')}")
+        for name in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD"):
+            path = git("rev-parse", "--git-path", name).strip()
+            if os.path.exists(os.path.join(folder, path)):
+                rep.say(f"  unfinished: a rebase or merge ({name})")
+                rep.no(f"{who}a rebase or merge is unfinished")
+        stashed = [l for l in git("stash", "list").splitlines()
+                   if branch and re.search(rf": (WIP on|On) {re.escape(branch)}:", l)]
+        if stashed:
+            rep.say(f"  stashed on {branch}: {len(stashed)}")
+            rep.no(f"{who}a stash of {branch}")
+    except Missed as e:
+        rep.missed("git", e, label)
+        return
+    try:
+        main = "origin/main"
+        try:
+            git("rev-parse", "--verify", "-q", main)
+        except Missed:
+            main = "main"
+        left = git("log", "--format=%h %s", "--cherry-pick", "--right-only", "--no-merges",
+                   f"{main}...HEAD").splitlines()
+        if not left:
+            rep.say("  not on main: nothing")
+            return
+        nowhere = git("log", "--format=%h", "HEAD", "--not", "--remotes").splitlines()
+        pushed = f"{len(nowhere)} of them pushed nowhere" if nowhere else "all pushed"
+        rep.say(f"  not on main: {count(len(left), 'commit')} ({pushed}): {some(left, '; ')}")
+        rep.no(f"{who}not on main: {count(len(left), 'commit')}")
+    except Missed as e:
+        rep.missed("commits", e, label)
+
+
+def message_facts(rep, lane, label):
+    """The box's messages for the lane that nobody has seen, or that still want an answer."""
+    if not os.path.exists(os.path.join(HOME, "msg.conf")):
+        return
+    day = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        lines = run([tool("lanex-msg"), "list", lane, "--since", day]).splitlines()
+    except Missed as e:
+        rep.missed("messages", e, label)
+        return
+    # <id> <date> <time> <from> -> <to> <kind> <urgency> <state> <text>
+    open_ = [w for w in (l.split(" ", 9) for l in lines) if len(w) >= 9 and
+             (w[8] == "unshown" or (w[8] == "shown" and (w[6] in ("answer", "question", "task") or w[7] == "stop")))]
+    rep.say("  messages: " + (f"{len(open_)} open (the last 3 days, times UTC)" if open_ else "none open"))
+    for w in open_:
+        rep.say("    " + " ".join(w))
+    if open_:
+        rep.no(f"{label}: {count(len(open_), 'message')} open")
+
+
+def job_lines():
+    """The queue's lines, or None where there is no queue to ask."""
+    cmd = read_kv("whatsup.conf").get("jobs", "").strip()
+    if cmd:
+        return run(shlex.split(cmd)).splitlines()
+    if shutil.which("jobx") and os.path.exists(os.environ.get("JOBX_CONF") or "/etc/jobx/jobx.json"):
+        return run(["jobx", "queue"]).splitlines()
+    return None
+
+
+def job_facts(rep, lines, lane):
+    if lines is None:
+        return
+    if isinstance(lines, Missed):
+        rep.missed("jobs", lines, lane)
+        return
+    name = re.compile(rf"^\s*\d+\s+{re.escape(lane)}(-\d+|-\d{{8}}-\d{{4}}\S*)?:")
+    mine, inside = [], False
+    for l in lines:
+        if l.startswith("chain "):
+            inside = f" lane {lane} " in l
+        elif re.match(r"\s*\d+\s+\S+:", l) and not name.match(l):    # a job of its own, or another lane's
+            inside = False
+        if inside or name.match(l):
+            mine.append(l)
+    rep.say("  jobs: " + ("in the queue" if mine else "none in the queue"))
+    for l in mine:
+        rep.say("    " + l)
+    if mine:
+        rep.no(f"{lane}: a job in the queue")
+
+
+def lane_facts(rep, lane, bound, jobs):
+    try:
+        text = run([tool("lanex"), "show", lane], timeout=70)
+    except Missed as e:
+        if "unknown lane" in str(e) and bound:
+            rep.say(f"lane {lane}: closed (no longer on the board; its worktree and branch are gone with it)")
+            message_facts(rep, lane, lane)
+        elif "unknown lane" in str(e):
+            rep.say(f"lane {lane}: not on the board")
+            rep.no(f"{lane}: not on the board")
+        else:
+            rep.say(f"lane {lane}:")
+            rep.missed("board", e, lane)
+        return
+    head, _, rest = text.partition("\nclaims:")
+    row = kv(head)
+    held, _, rest = rest.partition("\ncommits not on main:")
+    entry = rest.rpartition("newest log entry:")[2].strip()
+    state = row.get("state", "?")
+    rep.say(f"lane {lane}: {state} since {since(row.get('since', ''))}: {row.get('note') or 'no note'}")
+    if row.get("task") or row.get("model"):
+        rep.say(f"  task: {row.get('task') or '-'} (model {row.get('model') or '-'}, needs {row.get('needs') or '-'})")
+    if state not in ("stopped", "done"):
+        rep.no(f"{lane}: the board says {state}")
+    # "<thing> is held by <lane> since <since> for <for>"
+    claims = re.findall(r"(?m)^(\S+) is held by \S+ since (\S+) for (.*)$", held)
+    rep.say("  claims: " + ("; ".join(f"{t} (since {since(s)}: {f})" for t, s, f in claims) or "none"))
+    if claims:
+        rep.no(f"{lane}: holds {', '.join(t for t, _, _ in claims)}")
+    wt = row.get("worktree", "")
+    if os.path.isdir(wt):
+        git_facts(rep, wt, lane)
+    else:
+        rep.missed("worktree", f"{wt or '-'} is not on this host", lane)
+    rep.say(f"  newest log entry of the lane: {entry if entry not in ('', '-') else 'none'}")
+    message_facts(rep, lane, lane)
+    job_facts(rep, jobs, lane)
+
+
+def processes():
+    """{pid: (parent, age in s, command)} of the processes that carry this session's id."""
+    out = {}
+    ticks, up = os.sysconf("SC_CLK_TCK"), float(open("/proc/uptime", encoding="ascii").read().split()[0])
+    want = f"CLAUDE_CODE_SESSION_ID={SID}".encode()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                if want not in f.read().split(b"\0"):
+                    continue
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+                stat = f.read().rpartition(")")[2].split()
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                words = f.read().decode("utf-8", "replace").strip("\0").split("\0")
+        except OSError:             # gone meanwhile, or not ours to read
+            continue
+        if stat[0] != "Z":
+            out[int(pid)] = (int(stat[1]), up - int(stat[19]) / ticks, " ".join(words))
+    return out
+
+
+def background_facts(rep):
+    """What this session started and still runs, its own look and the box's waiter left out."""
+    if not SID:
+        rep.say("background: not looked at: no session id")
+        rep.no("background: not looked at")
+        return
+    try:
+        procs = processes()
+    except (OSError, ValueError) as e:
+        rep.say(f"background: not looked at: {e}")
+        rep.no("background: not looked at")
+        return
+    kids = {}
+    for pid, (parent, _, _) in procs.items():
+        kids.setdefault(parent, []).append(pid)
+    top = os.getpid()
+    while procs.get(top, (0,))[0] in procs:
+        top = procs[top][0]
+
+    def shell(pid):                 # the session program's wrapper around a command: its children say more
+        return "/shell-snapshots/" in procs[pid][2]
+    lines, todo = [], [p for p in procs if procs[p][0] not in procs and p != top]
+    while todo:
+        pid = todo.pop()
+        text = " ".join(procs[pid][2].split())
+        if "lanex-msg hook " in text:
+            continue
+        if shell(pid) and kids.get(pid):
+            todo += kids[pid]
+            continue
+        text = "a shell command" if shell(pid) else text if len(text) <= 120 else text[:117] + "..."
+        lines.append(f"{pid}, {age(procs[pid][1])}: {text}")
+    rep.say("background: " + (f"{len(lines)} of this session's commands still running" if lines else
+                              "nothing of this session's runs"))
+    for l in lines[:LIST_MAX]:
+        rep.say("  " + l)
+    if len(lines) > LIST_MAX:
+        rep.say(f"  and {len(lines) - LIST_MAX} more")
+    if lines:
+        rep.no(f"{count(len(lines), 'background command')} still running")
+
+
+def board(rep):
+    """Every lane on one line, the waiting ones first, then running, queued, stopped."""
+    try:
+        rows = [re.sub(r" {2,}", "  ", l.rstrip()) for l in run([tool("lanex")], timeout=70).splitlines() if l.strip()]
+    except Missed as e:
+        rep.say(f"the board: not looked at: {e}")
+        return
+    order = ["waiting", "running", "open", "queued"]
+
+    def rank(line):
+        m = re.search(r"  (\w+)  (?:\d\d-\d\d \d\d:\d\d)", line)
+        return order.index(m.group(1)) if m and m.group(1) in order else len(order)
+    free = [l for l in rows[1:] if l.startswith("free:")]
+    lanes = [l for l in rows[1:] if not l.startswith("free:")]
+    rep.say("the board (waiting first; its times are in the display zone):")
+    for l in rows[:1] + sorted(lanes, key=rank) + free:
+        rep.say("  " + (l if len(l) <= 330 else l[:327] + "..."))
+
+
+def main(args):
+    saved = "--saved" in args
+    lanes = [a for a in args if a != "--saved"]
+    if any(not NAME.match(a) for a in lanes):
+        print("look: usage: look [--saved] [<lane> ...]", file=sys.stderr)
+        return 2
+    rep = Report()
+    rep.say(f"now: {when(datetime.datetime.now(datetime.timezone.utc))}")
+    coordinator = is_coordinator() and not lanes
+    bound = False
+    if coordinator:
+        rep.say("this session is the coordinator")
+        rep.no("this session is the coordinator: it ends by its own hand-over")
+    elif not lanes:
+        lane, bound = own_lane()
+        lanes = [lane] if lane else []
+    if lanes:
+        try:
+            jobs = job_lines()
+        except (Missed, ValueError) as e:
+            jobs = e if isinstance(e, Missed) else Missed(str(e))
+        for lane in lanes:
+            lane_facts(rep, lane, bound, jobs)
+    else:
+        if coordinator:
+            message_facts(rep, "coordinator", "coordinator")
+        else:
+            rep.say("lane: none")
+        try:
+            top = run(["git", "-C", here() or "/", "rev-parse", "--show-toplevel"]).strip()
+            git_facts(rep, top, "")
+        except Missed:
+            rep.say(f"  no repository here ({here() or 'the folder is gone'})")
+    background_facts(rep)
+    if coordinator:
+        board(rep)
+    if saved:
+        rep.say("saved: " + ("no" if rep.reasons else "yes"))
+        for r in rep.reasons:
+            rep.say("  " + r)
+        return 1 if rep.reasons else 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

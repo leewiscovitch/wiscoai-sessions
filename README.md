@@ -14,6 +14,7 @@ any one lab in it.
 | `rules/handover-start.md` | how a closing session starts its successor and archives itself; **not imported**: read only at closing, by a session that can start sessions |
 | `rules/coordinator.md` | the one session the owner drives lanes through: the board, starting lanes, reports, tidying, its own hand-over, and the owner's two commands ("let's talk about", "let's work on ... on ..."); **not imported**: read by the coordinator |
 | `rules/chains.md` | tasks the owner approved once to run in a row, each checked by `bin/lanex-chain` (`show`, `approve`, `begin`, `end`, `stop`, `answer`, `cancel`, `status`); **not imported**: read by a session that writes, approves or runs a chain, and by the coordinator |
+| `skills/whatsup/` | the command `/whatsup`, or "what's up?" asked of any session: how it stands (waiting on the owner, waiting on something else, in progress, stopped, done and saved), with the owner's open questions asked again, or an offer to report and archive itself; in the coordinator's session the overview of all lanes. `look` beside it gathers the facts and writes nothing (`--saved`: is anything unsaved; its head says all). Tests: `tests/whatsup_test.py`, by `tests/whatsup_test.sh` |
 | `bin/lanex` | lanes, claims, the board, merge and close (one file; usage in its head) |
 | `bin/lanex-chain` | the chain checker (usage and record in its head); `bin/lanex-watch` waits for a lane that needs the coordinator, `OVER` for a chain's task past its limit |
 | `bin/jobx` | a plan's task, a chain or a script run as Slurm jobs, the owner's yes a held job released (Python, standard library; every rule it carries in its head); `rules/chains.md` "With a job runner". On a job runner a project installs it root's (a job must not change the tool that runs it) with its settings in `/etc/jobx/jobx.json`. A task's `Credit: yes|no` line and `submit --credit|--plan` say whether a job wants the API credit (kept in its `.job.json`; with a `credit` block in the settings a second rules file `<key>.credit.json` carries `apiKeyHelper`; with none nothing changes). At `run` such a job reserves its budget with the block's `reserve` command (between the claims and the gate), runs on `<key>.credit.json` when it is taken and on the plan with one line why when not, settles after, and goes on once on the plan when the API refuses it; the ledger says who paid (`paid`). The day's cap counts the plan's lines and only warns (`jobx pause|resume --words` is the owner's answer). `jobx ask "<what>"` is a question as a small read-only job, not held: `dontAsk` with the read tools, Claude Code's own read-only commands (git's among them; no `git ... *` line: `--output` writes), the queue, the lanes and the settings' exact `ask_allow` lines, `xargs` denied; in `<repo>-ask` at `origin/main`; 30 turns, 10 minutes, $1 / $3 / $5; the answer in `jobx show`. Tests: `tests/jobx_test.py`, by `tests/jobx_test.sh` |
@@ -47,7 +48,16 @@ and import the rule files, then your projects' own, from that folder's `CLAUDE.m
 
 (`docs.md` only where a project's docs carry the header and are checked by `bin/docsx`.)
 
-The files are read from disk when a session starts. A wrong path fails silently, so ask a new session which
+Link the command into the user's skills, so every session of that user has it (and follows this clone):
+
+```
+mkdir -p ~/.claude/skills
+ln -s "$PWD/wiscoai-sessions/skills/whatsup" ~/.claude/skills/whatsup
+```
+
+Where `jobx` runs on another host, `~/.local/state/lanex/whatsup.conf` says how to ask it: `jobs=ssh <host> jobx queue`.
+
+The rule files are read from disk when a session starts. A wrong path fails silently, so ask a new session which
 instruction files it was given.
 
 ### Sharing the notes between machines

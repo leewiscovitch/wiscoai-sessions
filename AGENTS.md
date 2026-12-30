@@ -90,6 +90,11 @@ read-only; this repo follows its own rules.
   the rules it carries). Its contract is `docs/lanex/msg.md`; its tests
   `tests/lanex_msg_test.py` (a throwaway cluster by `initdb`), run by `tests/lanex_msg_test.sh`. With no `msg.conf` it
   changes nothing
+- **`skills/whatsup/`** is the command `/whatsup` ("what's up?" to a session): `SKILL.md`, the five situations and
+  what is said in each (at most 900 words), and `look`, the read-only facts it starts from (Python, standard library, its head the
+  rules it carries; it lists the box and marks nothing). A change to the text is tried on real sessions, as
+  `tests/behaviour.md` "What's up?" says; tests `tests/whatsup_test.py`, run by `tests/whatsup_test.sh`. A host links the
+  folder into `~/.claude/skills/`
 - **`docs/superpowers/`**: this repo's own designs and plans. The hand-over that starts the next session (design
   of 2026-11-26, its plan) is there; its design's last section lines it up with lanes
 - **`docs/lanex/`**: the contract of `lanex` as a tool (`format.md`, `commands.md`, `hooks.md`), written before

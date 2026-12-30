@@ -88,6 +88,8 @@ check "$coord" 'standard first message' 'send_message' 'lanex state <lane> open'
 if [ -f "$coord" ] && grep -qF -- 'after `interrupt_session`' "$coord"; then
   miss "$coord still holds: after \`interrupt_session\`"
 fi
+check rules/handover.md "what's up?" '/whatsup'
+check "$coord" '/whatsup'
 check rules/models.md 'A model per task' 'Model: sonnet|opus|fable' 'Needs:' 'One model per session' 'only where they pay' \
   'chains.md'
 check "$chains" 'clear path' 'Expect:' 'Judge:' 'Allowed:' 'never changes a check' 'approve / edit / cancel' \

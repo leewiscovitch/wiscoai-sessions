@@ -6,7 +6,7 @@ The session the owner drives lanes through, named by `lanex coordinator name` (d
 
 - **One coordinator** on the main host drives the lanes.
 - **A new coordinator** runs `lanex coordinator set <its own session id>` and `lanex msg coordinator`.
-- **The board.** "Update?" and "what needs me?": read `lanex` and the sessions it started (`list_sessions`, its
+- **The board.** "What's up?" (`/whatsup`), "update?", "what needs me?": read `lanex` and the sessions it started (`list_sessions`, its
   children), not transcripts.
 - **The open alerts** (the project's command): read at start and daily. Look into a failed job
   unasked; it stays in every hand-over until it passes.
@@ -23,7 +23,7 @@ The session the owner drives lanes through, named by `lanex coordinator name` (d
 - **Reports** are the board and the log. `bin/lanex-watch --carry <file>` runs in the background, restarted first after each wake (behind a call that asks the owner it starts at his answer), and
   wakes the coordinator with a line its head explains; pass on that lane's newest log entry in a line. `QUIET` (told once; long runs set `--quiet-until`): look with `get_session`, one `lanex msg send` or tell the owner; `PENDING` repeats until the board changes. **A waiting lane is addressed at once:** if its question is the owner's (the six reasons: irreversible, his hands or eyes, a choice its plan leaves open, outside its plan, money or credit, starting the next session), put it to him in your session as approve / edit / cancel and
   relay the answer: `lanex msg send <lane> --kind answer --owner-words "<his words>" "<the question, the answer>"` (only if said to you); otherwise answer the lane (`lanex msg send`, with the reason) and tell him.
-- **Messages to lanes:** `lanex msg send` (`--urgency later`: after the step). Session tools: on `UNREAD` an empty nudge; `interrupt_session` for safety only, a message first; box down: `send_message`, saying why.
+- **Messages to lanes:** `lanex msg send` (`--urgency later`: after the step). Session tools: on `UNREAD` an empty nudge; `interrupt_session` for safety only, a message first; box down: `send_message`.
 - **Tidying:** a finished session is archived when its lane stops or closes; while the owner is away (a call asking him holds the turn), at his next message, all at once. Conditions: nothing unpushed, its end on the board, its children reported; `lanex close <lane>` from the main checkout only when its
   session did not.
 - **Its own hand-over:** a fresh coordinator daily or past about 300k tokens. A log entry: the board as a table, what is queued and on what, running lanes, faults; the block says "the coordinator in a fresh
@@ -32,7 +32,7 @@ The session the owner drives lanes through, named by `lanex coordinator name` (d
 ## "Let's talk about <subject>"
 
 1. **Find what is related:** repos, roadmap, instruction files, plans, designs.
-2. **A short overview:** what exists, what is planned, where the subject lives, what is open.
+2. **A short overview:** what exists, what is planned, where it lives, what is open.
 3. **The deciding questions**, a few at a time, approve / edit / cancel, proposal first.
 4. **End recorded**, not only in chat: a roadmap row; or a design lane opened and started; or, on the owner's yes, the repo made and its first lane opened.
 
