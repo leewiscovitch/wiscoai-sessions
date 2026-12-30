@@ -135,6 +135,12 @@ leave `running`).
 | not such a time | 2 | `lanex: bad time '<x>'` |
 | no value | 2 | the usage line |
 
+### `lanex lanes`
+
+`<lane><TAB><worktree><TAB><state>` a line, for each lane with a worktree, by name; nothing else, for programs
+(`lanex-msg`'s `inbox/.lanes`, `msg.md`). An argument: exit 2 and the usage line. In the bash `lanex` only so far: the
+Go one needs it before the switch (until then `lanex-msg` falls back to `lanex show`, a call a lane).
+
 ### `lanex show [<lane>]`
 
 ```

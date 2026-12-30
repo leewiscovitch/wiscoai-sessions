@@ -880,6 +880,45 @@ class TestWatch(Box):
         with open(self.inbox(".lanes")) as f:
             self.assertEqual(f.read(), "lane-a\t/r-lane-a\tstopped\n")
 
+    # -- a host without the board: .lanes asked of lanex --
+
+    def ask_lanex(self, body):
+        """watch --once with no lanes/ folder and a lanex that logs its arguments, then runs `body` (sh). Returns
+        (the calls, .lanes)."""
+        folder = os.path.join(self.dir, "asked")
+        shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(folder)
+        log = os.path.join(folder, "calls")
+        with open(os.path.join(folder, "lanex"), "w") as f:
+            f.write(f'#!/bin/sh\necho "lanex $*" >> "{log}"\n{body}\n')
+        os.chmod(os.path.join(folder, "lanex"), 0o755)
+        env = self.env()
+        env["PATH"] = folder + os.pathsep + env["PATH"]
+        code, out, err = self.run_tool("watch", "--once", env=env)
+        self.assertEqual(code, 0, err)
+        with open(log) as f, open(self.inbox(".lanes")) as g:
+            return [line.rstrip() for line in f.read().splitlines()], g.read()
+
+    def test_watch_asks_a_board_elsewhere_once(self):
+        """One call however many lanes: each is an SSH login where the board is on another host."""
+        calls, lanes = self.ask_lanex("printf 'lane-a\\t/r-lane-a\\tstopped\\nlane-b\\t/r-lane-b\\trunning\\n'")
+        self.assertEqual(calls, ["lanex lanes"])
+        self.assertEqual(lanes, "lane-a\t/r-lane-a\tstopped\nlane-b\t/r-lane-b\trunning\n")
+
+    def test_watch_asks_an_older_lanex_lane_by_lane(self):
+        calls, lanes = self.ask_lanex(
+            "case \"$*\" in lanes) exit 2 ;; '') echo 'lane-a - - opus running' ;;"
+            " 'show lane-a') printf 'worktree=/r-lane-a\\nstate=running\\n' ;; *) exit 2 ;; esac")
+        self.assertEqual(calls, ["lanex lanes", "lanex", "lanex show lane-a"])
+        self.assertEqual(lanes, "lane-a\t/r-lane-a\trunning\n")
+
+    def test_watch_keeps_the_lanes_when_the_board_is_unreachable(self):
+        with open(self.inbox(".lanes"), "w") as f:
+            f.write("lane-a\t/r-lane-a\trunning\n")
+        calls, lanes = self.ask_lanex("exit 3")
+        self.assertEqual(calls, ["lanex lanes"])
+        self.assertEqual(lanes, "lane-a\t/r-lane-a\trunning\n")
+
     def test_watch_removes_old_session_files(self):
         folder = os.path.join(self.home, "sessions")
         for name, days in (("old", 40), ("new", 1), ("coordinator", 40)):

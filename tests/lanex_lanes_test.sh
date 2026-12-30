@@ -123,6 +123,15 @@ case $out in *pxe-new.md*) ;; *) miss "show: newest log entry missing" ;; esac
 case $out in *pxe-old.md* | *other-x.md*) miss "show: wrong log entry listed" ;; esac
 is 2 "$lanex" show nolane
 
+# lanes: a line a lane, tabs between; a lane with no worktree is left out
+printf 'repo=%s\nworktree=-\nstate=open\n' "$repo" > "$LANEX_HOME/lanes/nowt"
+out=$("$lanex" lanes) || miss "lanes: failed"
+printf '%s\n' "$out" | grep -qxF "$(printf 'pxe\t%s\trunning' "$wt")" || miss "lanes: no pxe line ($out)"
+[ "$(printf '%s\n' "$out" | wc -l)" -eq "$(grep -lE '^worktree=[^-]' "$LANEX_HOME"/lanes/* | wc -l)" ] || miss "lanes: the count ($out)"
+case $out in *nowt*) miss "lanes: a lane with no worktree listed" ;; esac
+rm "$LANEX_HOME/lanes/nowt"
+is 2 "$lanex" lanes extra
+
 # msg: the message box, passed through; no box here (no msg.conf) is exit 3
 LANEX_HOME="$tmp/nobox" is 3 "$lanex" msg status
 case $out in *"no box here"*) ;; *) miss "msg: no box here missing ($out)" ;; esac

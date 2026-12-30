@@ -11,6 +11,8 @@
 #                              Stored as quiet_until=; any later state drops it
 #   lanex show [<lane>]                                         the lane's values, claims, commits not on main, newest log
 #   lanex                                                       the board: every lane, then the free things
+#   lanex lanes                                                 "<lane>TAB<worktree>TAB<state>" per lane with a worktree, for
+#                              programs: lanex-msg's inbox/.lanes in one call (over SSH, one login instead of one a lane)
 #   lanex claim <thing> [--lane <lane>] [--for "<text>"]        claim one thing
 #   lanex claim --any <pool> [--lane <lane>] [--for "<text>"]   claim the first free thing of the pool, print its name
 #   lanex release <thing>                                       free a claim, from any lane
@@ -325,6 +327,19 @@ cmd_show() {
   [ -e "$newest" ] || newest=''
 
   echo "${newest:--}"
+  return 0
+}
+
+cmd_lanes() {
+  [ $# -eq 0 ] || die 2 "usage: lanex lanes"
+  need_home
+  local f wt
+  for f in "$home"/lanes/*; do
+    [ -f "$f" ] || continue
+    wt=$(kv "$f" worktree)
+    [ -n "$wt" ] && [ "$wt" != - ] || continue
+    printf '%s\t%s\t%s\n' "$(basename "$f")" "$wt" "$(kv "$f" state)"
+  done
   return 0
 }
 
@@ -879,6 +894,7 @@ case $cmd in
   open) cmd_open "$@" ;;
   state) cmd_state "$@" ;;
   show) cmd_show "$@" ;;
+  lanes) cmd_lanes "$@" ;;
   merge) cmd_merge "$@" ;;
   push) cmd_push "$@" ;;
   close) cmd_close "$@" ;;
