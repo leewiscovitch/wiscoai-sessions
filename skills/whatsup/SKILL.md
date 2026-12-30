@@ -60,8 +60,9 @@ given stands; its `Next` line is said in words.
 
 1. Board still says `running`: `lanex state <lane> stopped "<what is done; what is next>"`; a lane that ends:
    `lanex close <lane>` from the main checkout.
-2. `look --saved`, with every lane of yours. Anything but `saved: yes`: say what, archive nothing. The same when your
-   own background task or a session you started still runs.
+2. `look --saved`, with every lane of yours. Anything but `saved: yes`: archive nothing, say what is unsaved and
+   offer to settle it; archiving anyway is no choice to offer. The same when your own background task or a session
+   you started still runs.
 3. `lanex msg send coordinator "<lane>: <what is done>; next: <the Next line>; archiving my session"`. The box down:
    the session tools' `send_message`. No coordinator set: say so and go on.
 4. One line to the owner: reported, and the app may ask them to approve the archive.
