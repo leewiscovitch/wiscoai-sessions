@@ -1,0 +1,5 @@
+{
+  "hooks": {
+    "PreToolUse": [{"matcher": "Bash|PowerShell|Monitor|Write|Edit", "hooks": [{"type": "command", "command": "[ -e \"${LANEX_HOME:-$HOME/.local/state/lanex}/ps-guard.off\" ] || ps-guard; exit 0", "timeout": 5}]}]
+  }
+}

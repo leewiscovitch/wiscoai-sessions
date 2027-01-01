@@ -1,0 +1,19 @@
+#!/bin/bash
+# ps-guard: the launcher of the PowerShell alias guard, a PreToolUse hook (docs/ps-guard.md). The settings' line
+# (template/ps-guard-settings.json) runs it before every call of a tool that carries commands or files:
+#   [ -e "<home>/ps-guard.off" ] || <clone>/hooks/ps-guard; exit 0
+# Usage: ps-guard (no arguments; the hook's JSON input on stdin). Prints the refusal's JSON, or nothing: it passes.
+# Exit codes: 0 always.
+# Rules it carries: a call without the words "function" or "filter" (98 of 100) costs a shell's start and no Python;
+# and it never exits 2, which would refuse the call: a broken checker behind it is a hook that does nothing. The
+# settings' line exits 0 by itself as well, and looks at the switch before any file of this repo is read.
+# cat, not $(< /dev/stdin): the session program gives a socket, which cannot be opened by that name; and not `read -d`:
+# bash reads one byte at a time for it.
+input=$(cat)
+shopt -s nocasematch
+case $input in
+  *function* | *filter*) ;;
+  *) exit 0 ;;
+esac
+printf '%s' "$input" | python3 -I -S "$(dirname "$(readlink -f "$0")")/ps-guard.py" 2> /dev/null
+exit 0

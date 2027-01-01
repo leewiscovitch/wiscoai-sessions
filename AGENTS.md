@@ -111,4 +111,8 @@ read-only; this repo follows its own rules.
 - **`hooks/memory-sync`** keeps a folder of memory notes (a git clone) in step between machines, as the
   `SessionStart` and `SessionEnd` hooks, and fast-forwards this repo's clone in the background when it is clean.
   Its offline test: `tests/memory_sync_test.sh`
+- **`hooks/ps-guard`** (with `ps-guard.py`) is a `PreToolUse` hook in front of every Bash, Monitor, PowerShell, Write
+  and Edit call: it refuses PowerShell that defines a function named after a built-in alias. It may never hold a
+  session up: exit 0 whatever happens, an unclear case passes, its switch is the file `ps-guard.off`
+  (`docs/ps-guard.md`). Its tests give it its input over a socket, as the session program does
 - Hosts follow `main`: every push reaches their next session. Keep `main` working
