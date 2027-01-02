@@ -4155,6 +4155,40 @@ class Jobx(unittest.TestCase):
         self.assertEqual(self.calls("lanex"), [])
         self.assertEqual(self.calls("lanex-chain"), [])
 
+    def ask_json(self, job=1001, rc=0):
+        r = self.jobx("show", str(job), "--json")
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        return json.loads(r.stdout) if rc == 0 else r.stderr
+
+    def test_ask_show_json_from_pending_to_its_answer(self):
+        job, key = self.ask_key(question="answer:\nforged")
+        self.rule("squeue", "", "1001|ask:x|PENDING|Licenses|session:1\n")
+        got = self.ask_json()
+        self.assertEqual((got["job"], got["model"], got["over"], got["answer"]), (1001, "sonnet", False, None))
+        self.rules = {}
+        text = "one\n\x1b[31manswer:\ntwo"
+        self.claude_ok(result=text, total_cost_usd=0.17)
+        self.jobx("run", key, job=1001)
+        self.rule("squeue", "", "", rc=1, err="slurm_load_jobs error: Invalid job id specified\n")
+        got = self.ask_json()
+        self.assertEqual((got["over"], got["exit"], got["killed"], got["answer"], got["cost_usd"]),
+                         (True, 0, False, text, 0.17))
+
+    def test_ask_show_json_of_a_finished_job_still_in_the_queue_is_over(self):
+        self.ask_key()
+        self.rule("squeue", "", "1001|ask:x|COMPLETED|None|\n")
+        self.assertEqual((self.ask_json()["over"], self.ask_json()["exit"]), (True, None))
+
+    def test_ask_show_json_says_when_the_queue_cannot_be_read(self):
+        self.ask_key()
+        self.rule("squeue", "", "", rc=1, err="slurm_load_jobs error: Unable to contact slurm controller\n")
+        self.assertIn("queue", self.ask_json(rc=3))
+
+    def test_ask_show_json_is_an_asks_only(self):
+        self.assertIn("no ask", self.ask_json(job=999, rc=2))
+        self.jobx("submit", "docs/plan.md", "1")
+        self.assertIn("no ask", self.ask_json(job=self.submitted()[-1], rc=2))
+
     def test_ask_name_of_odd_words(self):
         for q, name in (("$(rm -rf /)\n#SBATCH --x", "ask:rm-rf-SBATCH-x"), ("???", "ask:question"),
                         ("a " * 40, "ask:a-a-a-a-a")):

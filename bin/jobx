@@ -18,7 +18,8 @@ verdicts), `lanex` stays the truth for claims.
                                  a job, as before the blocks
   jobx counts                    the queue in numbers, one JSON line: waiting (for the owner), running, queued,
                                  stopped, chains_waiting ("lane/chain"); no command, id or words (a status widget)
-  jobx show <job>                the task, its rights, its checks, its output so far, its cost (an ask: its answer)
+  jobx show <job> [--json]       the task, its rights, its checks, its output so far, its cost (an ask: its answer);
+                                 --json, an ask only: whether it is over and its answer, as a program reads them
   jobx ask "<what>" [--model sonnet|opus|fable] [--credit|--plan] [--repo <r>] [--no-wait] [--walled]   a question as a
                                  small read-only job, not held: on a terminal it waits and prints the answer
                                  (Ctrl-C leaves the job), else it prints the job's number (below, "An ask")
@@ -231,7 +232,9 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   block or rule that could take it) or not run
   (exit 1), never put back: an answer hours late is no answer. The answer is the run's last message, whole, in
   result.json (`answer`); `show` prints it under `answer:` with the cost and who paid, `history` its first line
-  (both, and the hook, without terminal escapes). On a terminal `ask` waits while the queue says the job is
+  (both, and the hook, without terminal escapes). `show --json` gives a program the same as one object: `over` (false
+  while the queue has it), `exit` (null and over: it left no result), `killed`, `cost_usd`, `paid`, `answer` as the run
+  wrote it; a queue that can't be read is exit 3, never an answer. On a terminal `ask` waits while the queue says the job is
   pending or running (a queue it can't read: it says so and returns).
 - An ask's wall (`ask_wall`, a list of words put before its `claude`: a program that runs the rest where the disk is
   read-only and the secrets are not there, `bwrap` and its options; none: as above). The rules file is text matched
@@ -1152,6 +1155,7 @@ ASK_GIT = {"GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_COUNT": "3",   # an ask's git:
            "GIT_CONFIG_KEY_1": "core.fsmonitor", "GIT_CONFIG_VALUE_1": "false",
            "GIT_CONFIG_KEY_2": "diff.external", "GIT_CONFIG_VALUE_2": ""}
 ASK_QUESTION_MAX = 4000
+UNFINISHED = ("PENDING", "CONFIGURING", "RUNNING", "COMPLETING", "SUSPENDED")     # a job's states before it is over
 WALL_PLACES = ("own", "place", "clone", "state")
 WALL_ENV = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TZ")   # all of a job's environment a walled ask sees
 WALL_LOGIN_LEFT = 300                # seconds: a login that ends sooner is renewed before the run
@@ -1308,7 +1312,7 @@ def cmd_ask(c, args):
             if r.returncode != 0:
                 print(f"the queue can't be read ({oneline(r.stderr)[:200]}): the job may go on; jobx show {jid}")
                 return 0
-            if r.stdout.strip() not in ("PENDING", "CONFIGURING", "RUNNING", "COMPLETING", "SUSPENDED"):
+            if r.stdout.strip() not in UNFINISHED:
                 break                                 # gone, or COMPLETED and the like (kept for MinJobAge)
             time.sleep(float(c["ask_poll_seconds"]))
         return cmd_show(c, [jid])
@@ -3431,9 +3435,34 @@ def chain_blocks(c, rows, needs_owner=False):
     return blocks, used
 
 
+def show_ask(c, jid):
+    """An ask as one JSON object, for the program that started it. The queue is read before the result: a job that
+    ends between the two is over at the next look, never over with no result."""
+    idx = index(c, jid)
+    if idx.get("kind") != "ask":
+        raise Refused(2, f"show --json: job {jid} is no ask of this jobx's")
+    r = run(["squeue", "-h", "-j", jid, "-o", "%i|%j|%T|%r|%W"])
+    if r.returncode != 0 and "Invalid job id" not in r.stderr:       # Slurm's word for one it has forgotten
+        raise Refused(3, f"show --json: the queue can't be read: {oneline(r.stderr)[:200]}")
+    states = [f[2] for f in (line.split("|") for line in r.stdout.splitlines()) if len(f) > 2 and f[0] == jid]
+    over = not any(s in UNFINISHED for s in states)
+    try:
+        d = json.loads((pathlib.Path(c["state_dir"]) / jid / "result.json").read_text()) if over else {}
+    except FileNotFoundError:
+        d = {}
+    except (OSError, ValueError) as e:
+        raise Refused(3, f"show --json: job {jid}'s result can't be read: {e}") from None
+    print(json.dumps({"job": int(jid), "model": idx.get("model"), "over": over, "exit": d.get("exit"),
+                      "killed": bool(d.get("killed")), "cost_usd": d.get("total_cost_usd"), "paid": paid_text(d),
+                      "answer": d.get("answer")}))
+    return 0
+
+
 def cmd_show(c, args):
+    if args[1:] == ["--json"] and args[0].isdigit():
+        return show_ask(c, args[0])
     if len(args) != 1 or not args[0].isdigit():
-        raise Refused(2, "usage: jobx show <job>")
+        raise Refused(2, "usage: jobx show <job> [--json]")
     jid = args[0]
     idx = index(c, jid)
     rows = squeue(c, jid)

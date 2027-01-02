@@ -32,7 +32,7 @@ read-only; this repo follows its own rules.
   it; the day's cap counts the plan's lines only and warns, never holds (`jobx pause|resume --words`, the owner's).
   `jobx ask "<what>"` (the lab plan's Task 9) is a question as a small read-only job, not held, in `<repo>-ask`
   detached at `origin/main`: `dontAsk`, the read tools, Claude Code's own read-only commands, the queue, the lanes and the settings'
-  `ask_allow` lines (exact commands of plain words only); no lane, claim, gate or push; the answer in `jobx show`.
+  `ask_allow` lines (exact commands of plain words only); no lane, claim, gate or push; the answer in `jobx show` (`--json` for a program).
   With `ask_wall` (words before its `claude`) it runs behind a wall of the operating system's: its head, "An ask's wall"
   An approval has a size (`jobx approve <chain> --through <n> | --next`, `lanex-chain approve --through <n>`),
   every approve and cancel is a line in the approvals log (`approvals_log`, `jobx history --approvals`), `jobx
