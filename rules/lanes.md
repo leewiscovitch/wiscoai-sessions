@@ -4,6 +4,7 @@ How several sessions work on one repo at once. A repo that has lanes says so in 
 
 - **A lane is a stream of work** (`pxe`), never a machine: a worktree beside the repo (`<repo>-<lane>`) on a
   branch of the same name, one session at a time. `lanex open <lane> --repo <path>` makes it.
+  Where the project has cards, who opens a lane puts it on its card: `cardx lane <card> <lane>` (none yet: `cardx new`).
 - **One writer per worktree.** A session works only in its lane's worktree. The repo's main checkout is for
   merges and for what the repo's own file names.
 - **Claim before you touch.** A host or tool is claimed first (`lanex claim <thing>`, `lanex claim --any <pool>`)

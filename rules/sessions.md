@@ -8,6 +8,9 @@ How work carries over between sessions: the log, the commits, one writer per wor
   session's closing entry creates it. A project may keep the log as one file per entry in `docs/log/`
   (`lanex log <slug>` names the file): then the newest three are the last three names, and a new entry is a new
   file.
+- **Then your card,** where the project keeps its open work as cards (its own file says so): `cardx show <id>`,
+  `cardx take <id>`, `cardx next --lane <lane>` for its next item; without items, the card's `Next:` line and its
+  plan. At the end `cardx done`, or `cardx ready <card> --next "<what, on which model>"`.
 - **The repo is the memory** for the work: sessions and agents share nothing else about it (the memory notes,
   `memory.md`, are only for how the owner works). Every work session ends with changes committed and pushed, a
   short entry at the top of the log (done / next), and the docs updated to match. A finding goes into the
