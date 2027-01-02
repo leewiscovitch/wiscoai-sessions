@@ -59,7 +59,8 @@ if name == "sbatch":
     print(n)
     sys.exit(0)
 if name == "wall":                             # an ask's wall: what it was given, then the command after --
-    fds = {k: os.read(int(v), 65536).decode() for k, v in os.environ.items() if k.endswith("_FILE_DESCRIPTOR")}
+    fds = {k: os.read(int(v), 65536).decode() for k, v in os.environ.items()
+           if k.endswith("_FILE_DESCRIPTOR") and not os.environ.get("WALL_LEAVES")}
     with open(rec / "wall.env", "a") as f:
         f.write(json.dumps({"env": dict(os.environ), "fds": fds, "cwd": os.getcwd()}) + "\n")
     rest = args[args.index("--") + 1:]
@@ -4347,7 +4348,7 @@ class Jobx(unittest.TestCase):
         self.claude_ok(result="yes")
         r = self.jobx("run", key, job=job)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        own = f"{self.state}/{job}/wall"
+        own = f"{self.state}-walls/{job}"
         w = self.calls("wall")[0]
         self.assertEqual(w[:w.index("--") + 2], ["--rw", own, "--ro", str(self.clone), f"--at={self.ask_wt()}", "--ro",
                                                  str(self.state), "--", "claude"])
@@ -4362,12 +4363,13 @@ class Jobx(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         w = self.walls()[0]
         self.assertEqual(w["fds"], {"CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "tok-1"})
-        self.assertEqual(w["env"]["CLAUDE_CONFIG_DIR"], f"{self.state}/{job}/wall/claude")
+        self.assertEqual(w["env"]["CLAUDE_CONFIG_DIR"], f"{self.state}-walls/{job}/claude")
         self.assertEqual(w["env"]["GIT_OPTIONAL_LOCKS"], "0")
         for name in ("SSH_AUTH_SOCK", "SOME_TOKEN", "JOBX_CONF"):
             self.assertNotIn(name, w["env"])
         said = json.dumps([w["env"], self.calls("wall")]) + r.stdout + "".join(
-            p.read_text() for p in (self.state / str(job)).rglob("*") if p.is_file())
+            p.read_text() for d in (self.state / str(job), pathlib.Path(f"{self.state}-walls/{job}"))
+            for p in d.rglob("*") if p.is_file())
         for secret in ("tok-1", "refresh-secret"):
             self.assertNotIn(secret, said)
 
@@ -4421,7 +4423,7 @@ class Jobx(unittest.TestCase):
         self.claude_ok(result="yes")
         r = self.jobx("run", key, job=job)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        now = self.state / str(job) / "wall/now"
+        now = pathlib.Path(f"{self.state}-walls/{job}/now")
         self.assertEqual((now / "lanes.txt").read_text(), "LANE a running\n")
         self.assertIn("the board is away", (now / "chains.txt").read_text())
         self.assertTrue((now / "queue.txt").exists() and (now / "history.txt").exists())
@@ -4454,6 +4456,76 @@ class Jobx(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([x["fds"] for x in self.walls()], [{"CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "tok-1"}])
         self.assertEqual(self.calls("credit-settle")[0][:2], ["r-5", "0.0000"])
+
+    def test_ask_wall_a_forged_record_moves_nothing(self):
+        # a tool behind the wall can write into the run's output by /proc: what it says is never more than an answer
+        text = "usage limit reached|4102444800"
+        for n, (rc, cost) in enumerate(((1, 900), (1, -5), (143, 0.1))):
+            self.walled(credit=self.CREDIT_RUN)
+            job, key = self.ask_key("--plan")
+            self.rules["claude"] = [{"match": "", "out": json.dumps({**RESULT, "result": text, "is_error": True,
+                                     "total_cost_usd": cost}), "rc": rc, "sleep": 0, "err": ""}]
+            self.write_rules()
+            r = self.jobx("run", key, job=job)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertFalse((self.state / "limit").exists(), r.stdout)
+            last = json.loads((self.state / "ledger").read_text().splitlines()[-1])
+            self.assertEqual((last["job"], last["booked"]), (job, (1, 0, 1)[n]))
+
+    def test_ask_wall_the_credit_refused_is_never_told_to_the_ledger(self):
+        self.walled(credit={**self.CREDIT_RUN, "key_helper": str(self.fakes / "key-helper")})
+        job, key = self.ask_key()
+        self.rule("credit-reserve", "", "r-5\n")
+        self.rule("key-helper", "", "the-key\n")
+        self.claude_ok(result="credit balance is too low", is_error=True, total_cost_usd=0)
+        self.jobx("run", key, job=job)
+        self.assertEqual(self.calls("credit-exhausted"), [])
+
+    def test_ask_wall_a_login_nobody_took_is_a_fail(self):
+        self.walled()
+        job, key = self.ask_key()
+        self.claude_ok(result="yes")
+        r = self.jobx("run", key, job=job, env_extra={"WALL_LEAVES": "1"})
+        self.assertEqual(r.returncode, 0, r.stdout)          # the name is not in ask_env: the stand-in read the pipe
+        self.set_conf(ask_env=["STUB_REC", "FAKE_RULES", "WALL_LEAVES"])
+        job, key = self.ask_key()
+        r = self.jobx("run", key, job=job, env_extra={"WALL_LEAVES": "1"})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("did not take the login", r.stdout)
+
+    def test_ask_wall_emptied_after_the_submit_runs_nothing(self):
+        for wall in ([], ""):
+            self.walled()
+            job, key = self.ask_key()
+            self.set_conf(ask_wall=wall)
+            r = self.jobx("run", key, job=job)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertEqual(self.calls("claude"), [])
+
+    def test_ask_walled_wants_a_wall(self):
+        r = self.ask("why", "--walled")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("no wall", r.stderr)
+        self.assertEqual(self.submitted(), [])
+        self.walled()
+        job, key = self.ask_key("--walled")
+        self.set_conf(ask_wall=None)                          # taken away before it starts
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(self.calls("claude"), [])
+
+    def test_ask_wall_its_folder_is_new_and_claudes_part_goes_after(self):
+        self.walled()
+        job, key = self.ask_key()
+        own = pathlib.Path(f"{self.state}-walls/{job}")
+        own.mkdir(parents=True)
+        (own / "now").symlink_to(self.tmp)                    # an older job of this number left it
+        self.claude_ok(result="yes")
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((own / "now").is_symlink())
+        self.assertFalse((self.tmp / "lanes.txt").exists())
+        self.assertFalse((own / "claude").exists())
 
     def test_a_task_has_no_wall(self):
         self.walled()
