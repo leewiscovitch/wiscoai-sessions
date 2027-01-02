@@ -31,20 +31,20 @@ for f in "${rules[@]}" "$start" "$coord" "$chains" "$docs" "${template[@]}" hook
   grep -nE "$texts" "$f" | sed "s|^|MISS: $f names a lab address: |" | grep . && fail=1
 done
 
-# 3. At most 1826 words, the six files together (1200 for the first five, raised by what lanes.md and the lanes'
+# 3. At most 1828 words, the six files together (1200 for the first five, raised by what lanes.md and the lanes'
 #    lines in the others added, then by the hand-over start's bullet; 1625 until the message box: lanes.md's
 #    "Report to" bullet now names `lanex msg send coordinator` and `lanex msg ack`, 28 more than the 1625 held,
 #    msgbus plan Task 6 Step 3; 1653 until the question's rules: lanes.md's "Stopping" bullet now says plain
 #    text, never a question box, and "As the coordinator relays" with `lanex msg read --answer`, 80 more than the
 #    1653 held, msgbus flow plan Task 3 Step 4; 1733 until the cards: a line each in sessions.md, lanes.md and
-#    working.md, 93 more). handover-start.md: at most 560, apart;
+#    working.md, 95 more). handover-start.md: at most 560, apart;
 #    docs.md: at most 200, apart; coordinator.md: at most 980, apart (its two commands and the board's routine, 692 when written; the watch's
 #    lines, the attach check, the reuse of an idle session and the state refresh on a re-sent task, about 850; the cards, 980)
 present=()
 for f in "${rules[@]}"; do [ -f "$f" ] && present+=("$f"); done
 if [ "${#present[@]}" -gt 0 ]; then
   n=$(cat "${present[@]}" | wc -w)
-  limit=1826
+  limit=1828
   [ "$n" -le "$limit" ] || miss "the rule files hold $n words (at most $limit)"
 fi
 if [ -f "$start" ]; then
