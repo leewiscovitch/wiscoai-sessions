@@ -220,7 +220,7 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   holds; else exit 2); git's reads are Claude Code's own read-only forms, never a `git ... *` line (`git log
   --output=<file>` writes, and `echo --output=x | xargs git log` passes a text deny: the reviewer, 2026-12-16);
   deny = Edit, Write, NotebookEdit, `xargs` (it adds words to an exact line), `git *--output*`, `git *--ext-diff*`
-  and the settings' deny list. Not closed by the rules file: an ask reads whatever the job's user can read, its
+  and the settings' deny list. Not closed by the rules file (the wall below closes it): an ask reads whatever the job's user can read, its
   answer is shown by `show` and its first line goes to the hooks; the job user's own settings
   (`--setting-sources user`) add to its rights; an `ask_allow` line's harmlessness is the owner's (its shape is
   checked, not what it does; an `ssh` line's far side is the far host's). Its size:
@@ -233,6 +233,20 @@ What it carries and why (the design's "Rights" and "What `jobx run` does, in ord
   result.json (`answer`); `show` prints it under `answer:` with the cost and who paid, `history` its first line
   (both, and the hook, without terminal escapes). On a terminal `ask` waits while the queue says the job is
   pending or running (a queue it can't read: it says so and returns).
+- An ask's wall (`ask_wall`, a list of words put before its `claude`: a program that runs the rest where the disk is
+  read-only and the secrets are not there, `bwrap` and its options; none: as above). The rules file is text matched
+  against text; the wall is the operating system's. `{own}` in the words is the ask's own folder (<job>/wall, the one
+  place it may write), `{place}` its worktree, `{clone}` the repo's clone, `{state}` the state folder. Only an ask has
+  one. Its environment is made new: HOME, USER, LOGNAME, PATH, LANG, LC_ALL, TZ, the settings' `ask_env` names, the
+  ask's git's, and CLAUDE_CONFIG_DIR in `{own}` (so the job user's own settings no longer add to its rights). What
+  pays goes in by a pipe that Claude Code reads once (CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR, or
+  CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR on the credit, the key_helper run outside): only the login's access token
+  (`ask_login`, its file), never the refresh token, and neither as a file nor as a variable, which the ask's tools
+  could read. Those two names are in no page of Claude Code's documentation: one that stops reading them ends the ask
+  as not logged in, never without the wall. A login with under 5 minutes left is renewed first by one smallest run
+  outside. An `ssh` line of `ask_allow`, `lanex` and the queue have no way out of it: what `jobx queue`, `jobx
+  history`, `lanex` and `lanex-chain status` say is written to `{own}/now` before the run, and the ask is told.
+  The wall's program missing, no login: exit 1, nothing run.
   A denied call does not end the run (the message says so; the answer says what it could not read).
 
 Settings: /etc/jobx/jobx.json ($JOBX_CONF): repos_dir (the clones; a lane's worktree is <repo>-<lane> beside its
@@ -248,7 +262,7 @@ gate_rate ({seconds: 5, per_day: 30}), gate_user (jobgate: the page's user, who 
 (/etc/jobx/tokens, root's, with used/), token_minutes (30), chains_dir (/etc/jobx/chains, the manifests, root's), forbidden (a list of {pattern, why}),
 guest_check (a command, a list of words; none: no guest is checked), ask_allow (an ask's own exact commands),
 ask_budget_usd (per model; {sonnet: 1, opus: 3, fable: 5}), ask_minutes (10), ask_max_turns (30), ask_poll_seconds
-(5: how often a waiting `ask` looks at the queue), pinned_always (paths every chain pins),
+(5: how often a waiting `ask` looks at the queue), ask_wall (words; none), ask_login (~/.claude/.credentials.json), ask_env (names; []), pinned_always (paths every chain pins),
 collections_store (a folder of built collections, their only source, docs/jobx/collections.md; none: ansible-galaxy),
 pinned_live (paths only a live chain pins; none: nothing more), tofu_wrapper (none:
 no tofu line is checked), tofu_verbs (apply-shape, apply-file), tofu_held (folders), credit (a block: key_helper, the helper that prints the key; reserve, settle, exhausted, each a list of words;
@@ -342,6 +356,9 @@ def conf():
     c.setdefault("ask_minutes", 10)
     c.setdefault("ask_max_turns", 30)
     c.setdefault("ask_allow", [])
+    c.setdefault("ask_wall", None)
+    c.setdefault("ask_login", "~/.claude/.credentials.json")
+    c.setdefault("ask_env", [])
     c.setdefault("ask_poll_seconds", 5)
     return c
 
@@ -1130,6 +1147,13 @@ ASK_GIT = {"GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_COUNT": "3",   # an ask's git:
            "GIT_CONFIG_KEY_1": "core.fsmonitor", "GIT_CONFIG_VALUE_1": "false",
            "GIT_CONFIG_KEY_2": "diff.external", "GIT_CONFIG_VALUE_2": ""}
 ASK_QUESTION_MAX = 4000
+WALL_PLACES = ("own", "place", "clone", "state")
+WALL_ENV = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TZ")   # all of a job's environment a walled ask sees
+WALL_LOGIN_LEFT = 300                # seconds: a login that ends sooner is renewed before the run
+# what an ask's commands can't reach from behind the wall (the queue's and the board's ways in are not there)
+WALL_NOW = {"queue.txt": [sys.executable, os.path.abspath(__file__), "queue"],
+            "history.txt": [sys.executable, os.path.abspath(__file__), "history"],
+            "lanes.txt": ["lanex"], "chains.txt": ["lanex-chain", "status"]}
 CONTROL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)?|[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -1167,6 +1191,22 @@ def ask_rules(c):
     return allow, ASK_DENY + [d for d in c["deny"] if d not in ASK_DENY]
 
 
+def ask_wall(c, **places):
+    """The words that stand before an ask's `claude` (None: no wall), each `{own}`, `{place}`, `{clone}` and `{state}`
+    in them the path given. Not a list of words, an empty one, or another `{name}`: exit 2, nothing submitted."""
+    wall = c.get("ask_wall")
+    if wall is None:
+        return None
+    if not isinstance(wall, list) or not wall or not all(isinstance(w, str) and w for w in wall):
+        raise Refused(2, "the settings' ask_wall is not a list of words; nothing submitted")
+    for w in wall:
+        for name in re.findall(r"\{(\w*)\}", w):
+            if name not in WALL_PLACES:
+                raise Refused(2, f"the settings' ask_wall names {{{name}}}: only "
+                                 f"{', '.join('{' + n + '}' for n in WALL_PLACES)}; nothing submitted")
+    return [re.sub(r"\{(\w+)\}", lambda m: str(places.get(m[1], m[0])), w) for w in wall]
+
+
 def ask_name(question):
     """The job's name: `ask:` and the question's first five words of letters and digits, at most 40 characters
     (it lands in the batch script's #SBATCH line: nothing of the question but such words)."""
@@ -1174,7 +1214,14 @@ def ask_name(question):
     return ("ask:" + "-".join(words))[:40] if words else "ask:question"
 
 
-def ask_message(question):
+def ask_message(question, now=None):
+    """What an ask is told; `now`: the folder of what was written down for it before the run (behind a wall)."""
+    wall = [] if now is None else [
+        "You run behind a wall: the disk is read-only, and the keys, the logins and most of this machine's files are "
+        "not there (\"does not exist\" can mean just that). `jobx queue`, `jobx history`, `lanex` and `lanex-chain "
+        f"status` don't work from here; what they said just before you started is in {now}: "
+        f"{', '.join(WALL_NOW)}.",
+        ""]
     return "\n".join([
         "You answer one question as a job on a queue (jobx ask): nobody can be asked and nobody can approve "
         "anything. You change nothing anywhere: no file, no commit, no host, no job. You only read: this worktree "
@@ -1184,6 +1231,7 @@ def ask_message(question):
         "a substitution) is denied unless every part is allowed. Run each command alone. A denied call does not end "
         "your run: go on with what you can read.",
         "",
+        *wall,
         "Your last message is the answer: the answer first, in a few lines; then what you read to get it. If "
         "answering needs something you may not do, say which command would answer it. If the answer is that "
         "something needs work, say what, as a proposal: do not do it.",
@@ -1227,6 +1275,7 @@ def cmd_ask(c, args):
     if not (clone / ".git").exists():
         raise Refused(2, f"no clone of {repo} in {c['repos_dir']}")
     allow, deny = ask_rules(c)
+    ask_wall(c)
     wish = credit_wish(None, flags[0] if flags else None)
     block = credit_block(c)
     on_plan = wish == "no" or block is None or not (wish == "yes" or block.get("try_all") or
@@ -2048,6 +2097,7 @@ class Runner:
         self.head0 = None
         self.put_back_to = None               # refused by the API while the plan's usage limit stands: its reset
         self.ask = self.spec["kind"] == "ask"
+        self.own = self.dir / "wall"          # a walled ask's own folder, the one place it may write
         self.what = f"ask#{self.job}" if self.ask else \
             f"{self.lane}:{self.task if self.task is not None else 'script'}#{self.job}"
         self.result = {"job": int(self.job), "key": key, "kind": self.spec["kind"], "lane": self.lane,
@@ -2264,7 +2314,7 @@ class Runner:
     # step 4
     def message(self):
         if self.ask:
-            return ask_message(self.spec["question"])
+            return ask_message(self.spec["question"], self.own / "now" if self.c["ask_wall"] else None)
         s = self.spec
         lines = [f"You are lane {self.lane}, working Task {s['task']} of the plan {s['plan']} in this worktree, as a "
                  "job on the queue (jobx): nobody can be asked and nobody can approve anything.", "",
@@ -2455,10 +2505,24 @@ class Runner:
                "--setting-sources", "user"]           # a worktree's own .claude/settings*.json never widens a job
         if budget is not None:
             cmd += ["--max-budget-usd", str(budget)]
+        env, fds = git_env() if self.ask else None, ()
+        if self.ask and self.c["ask_wall"]:
+            secret, name = self.wall_secret(paid)
+            if secret is None:                            # as Claude Code says it: the plan, once (change_over)
+                data = {"is_error": True, "result": "apiKeyHelper script is failing", "num_turns": 0,
+                        "total_cost_usd": 0, "api_error_status": 401}
+                (self.dir / "claude.json").write_text(json.dumps(data))
+                return 1, data
+            fd, w = os.pipe()                             # 64 KiB fit without a reader; a login is far smaller
+            os.write(w, secret.encode())
+            os.close(w)
+            fds = (fd,)
+            env = {**self.wall_env(), name: str(fd)}
+            cmd = self.wall() + cmd
         with open(self.dir / "claude.json", "w") as out, open(self.dir / "claude.err", "a") as err:
             try:
                 p = subprocess.run(["timeout", "-k", "30", str(max(int(limit), 1)), *cmd], cwd=self.wt, stdout=out,
-                                   stderr=err, stdin=subprocess.DEVNULL, env=git_env() if self.ask else None)
+                                   stderr=err, stdin=subprocess.DEVNULL, env=env, pass_fds=fds)
                 rc = p.returncode
             except OSError as e:
                 err.write(str(e))
@@ -2467,6 +2531,9 @@ class Runner:
                 self.result["killed"] = True
                 self.pay(paid, None, budget)
                 raise
+            finally:
+                for fd in fds:
+                    os.close(fd)
         try:
             data = json.loads((self.dir / "claude.json").read_text())
         except ValueError:
@@ -3053,13 +3120,74 @@ def _ask_place(self):
     self.note(f"place: {wt} at origin/main {head[:12]}")
 
 
+def _wall(self):
+    """The wall's words with this ask's places in them."""
+    _, clone = clone_of(self.c, {"repo": self.spec["repo"]})
+    return ask_wall(self.c, own=self.own, place=self.wt, clone=clone, state=self.state)
+
+
+def _wall_env(self):
+    """A walled run's whole environment: nothing of the job's own but WALL_ENV and the settings' ask_env."""
+    keep = {k: os.environ[k] for k in (*WALL_ENV, *self.c["ask_env"]) if k in os.environ}
+    return {**keep, **ASK_GIT, "CLAUDE_CONFIG_DIR": str(self.own / "claude")}
+
+
+def _wall_login(self):
+    """(access token, seconds it has left) of the job user's login; the token is never said or written."""
+    try:
+        d = json.loads(pathlib.Path(self.c["ask_login"]).expanduser().read_text())["claudeAiOauth"]
+        token, left = d["accessToken"], float(d["expiresAt"]) / 1000 - time.time()
+        if not isinstance(token, str) or not token:
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Refused(1, f"no login of Claude Code to read in {self.c['ask_login']}: nothing run") from None
+    return token, left
+
+
+def _wall_secret(self, paid):
+    """(what pays this run, the variable naming the pipe it goes in by): the key from the credit's key_helper, run
+    out here (its vault is not behind the wall; it fails: None), or the login's access token. Never the login's
+    file, never its refresh token, never an environment variable: a tool behind the wall could read those."""
+    if paid == "credit":
+        r = run([credit_block(self.c)["key_helper"]], timeout=60)
+        key = r.stdout.strip()
+        return (key if r.returncode == 0 and key else None), "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR"
+    return self.wall_login()[0], "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"
+
+
+def _wall_ready(self):
+    """Before a walled ask begins: the wall's program is there, the login lasts (else one smallest run out here has
+    Claude Code renew it), and the queue and the lanes are written down. Anything missing: nothing run, never an ask
+    without its wall."""
+    program = self.wall()[0]
+    if not shutil.which(program):
+        raise Refused(1, f"the wall's {program} is not on this machine: nothing run")
+    if self.wall_login()[1] < WALL_LOGIN_LEFT:
+        run(["claude", "-p", "Say ok.", "--model", "haiku", "--max-turns", "1", "--tools", "",
+             "--no-session-persistence"], cwd=self.wt, timeout=120)
+        if self.wall_login()[1] < WALL_LOGIN_LEFT:
+            raise Refused(1, "the login of Claude Code has run out and was not renewed (log in again): nothing run")
+        self.note("login renewed before the run")
+    for d in ("claude", "now"):
+        (self.own / d).mkdir(parents=True, exist_ok=True)
+    for name, cmd in WALL_NOW.items():
+        r = run(cmd, cwd=self.wt, timeout=30)
+        (self.own / "now" / name).write_text(r.stdout if r.returncode == 0 else
+                                             f"not read (exit {r.returncode}): {oneline(r.stderr)[:200]}\n")
+    self.note(f"behind the wall ({program}); it may write only in {self.own}")
+
+
 def _ask_steps(self):
     """An ask: its place, the credit (tool ask) or the plan, one run, the answer. No lane, claim, gate, verdict or
     push. On the plan while the owner's pause or the usage limit stands it is not run and never put back: an
     answer hours late is no answer (the question is asked again)."""
     self.place_ask()
+    if self.c["ask_wall"]:
+        self.wall_ready()
     if self.credit_wanted():
         self.reserve()
+        if self.credit and self.c["ask_wall"]:            # the key goes in by the pipe, not by the rules file's helper
+            self.settings_file = self.rules / f"{self.spec['key']}.json"
     if self.credit is None:
         stands = plan_stands(self.c)
         if stands:
@@ -3081,6 +3209,8 @@ def _ask_steps(self):
 
 Runner.place_ask = _ask_place
 Runner.ask_steps = _ask_steps
+Runner.wall, Runner.wall_env, Runner.wall_login = _wall, _wall_env, _wall_login
+Runner.wall_secret, Runner.wall_ready = _wall_secret, _wall_ready
 
 
 def cmd_run(c, args):

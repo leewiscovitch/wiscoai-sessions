@@ -19,12 +19,14 @@ import pwd
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 TOOL = HERE.parent / "bin" / "jobx"
 FAKES = ("sbatch", "squeue", "scontrol", "scancel", "sacct", "claude", "lanex", "lanex-chain", "sudo",
-         "ansible-galaxy", "credit-reserve", "credit-settle", "credit-exhausted", "ssh", "ansible-playbook")
+         "ansible-galaxy", "credit-reserve", "credit-settle", "credit-exhausted", "ssh", "ansible-playbook",
+         "wall", "key-helper")
 
 STUB = r'''#!{python}
 import json, os, pathlib, sys, time
@@ -56,6 +58,12 @@ if name == "sbatch":
     (rec / ("sbatch.%d.args" % n)).write_text(json.dumps(args))
     print(n)
     sys.exit(0)
+if name == "wall":                             # an ask's wall: what it was given, then the command after --
+    fds = {k: os.read(int(v), 65536).decode() for k, v in os.environ.items() if k.endswith("_FILE_DESCRIPTOR")}
+    with open(rec / "wall.env", "a") as f:
+        f.write(json.dumps({"env": dict(os.environ), "fds": fds, "cwd": os.getcwd()}) + "\n")
+    rest = args[args.index("--") + 1:]
+    os.execvp(rest[0], rest)
 if name == "claude":
     with open(rec / "claude.env", "a") as f:
         f.write(json.dumps({"cwd": os.getcwd(), "stdin_tty": os.isatty(0)}) + "\n")
@@ -4316,6 +4324,144 @@ class Jobx(unittest.TestCase):
         self.assertIn("ask sonnet", line)
         self.assertIn("It is on node-1.", line)
         self.assertIn("$0.12 plan", line)
+
+    # -- an ask behind a wall (ask_wall; the lab's credit plan, Task 11) ------------------------------------------
+    def walled(self, left=3600, **kw):
+        """The settings with a wall, and a login file whose access token has `left` seconds to go."""
+        self.login = self.tmp / "login.json"
+        self.put_login("tok-1", left)
+        self.set_conf(ask_wall=["wall", "--rw", "{own}", "--ro", "{clone}", "--at={place}", "--ro", "{state}", "--"],
+                      ask_login=str(self.login), ask_env=["STUB_REC", "FAKE_RULES"], **kw)
+
+    def put_login(self, token, left):
+        self.login.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": token, "refreshToken": "refresh-secret", "expiresAt": int((time.time() + left) * 1000)}}))
+
+    def walls(self):
+        p = self.rec / "wall.env"
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def test_ask_wall_stands_before_claude_with_its_places(self):
+        self.walled()
+        job, key = self.ask_key()
+        self.claude_ok(result="yes")
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        own = f"{self.state}/{job}/wall"
+        w = self.calls("wall")[0]
+        self.assertEqual(w[:w.index("--") + 2], ["--rw", own, "--ro", str(self.clone), f"--at={self.ask_wt()}", "--ro",
+                                                 str(self.state), "--", "claude"])
+        self.assertEqual(len(self.calls("claude")), 1)
+        self.assertIn("behind the wall", r.stdout)
+
+    def test_ask_wall_login_goes_in_by_a_pipe_alone(self):
+        self.walled()
+        job, key = self.ask_key()
+        self.claude_ok(result="yes")
+        r = self.jobx("run", key, job=job, env_extra={"SSH_AUTH_SOCK": "/run/agent", "SOME_TOKEN": "s3cret"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        w = self.walls()[0]
+        self.assertEqual(w["fds"], {"CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "tok-1"})
+        self.assertEqual(w["env"]["CLAUDE_CONFIG_DIR"], f"{self.state}/{job}/wall/claude")
+        self.assertEqual(w["env"]["GIT_OPTIONAL_LOCKS"], "0")
+        for name in ("SSH_AUTH_SOCK", "SOME_TOKEN", "JOBX_CONF"):
+            self.assertNotIn(name, w["env"])
+        said = json.dumps([w["env"], self.calls("wall")]) + r.stdout + "".join(
+            p.read_text() for p in (self.state / str(job)).rglob("*") if p.is_file())
+        for secret in ("tok-1", "refresh-secret"):
+            self.assertNotIn(secret, said)
+
+    def test_ask_wall_an_old_login_is_renewed_outside_first(self):
+        self.walled(left=60)
+        job, key = self.ask_key()
+        fresh = json.dumps({"claudeAiOauth": {"accessToken": "tok-2", "expiresAt": int((time.time() + 9000) * 1000)}})
+        self.rule("claude", "--no-session-persistence", "ok")
+        self.rules["claude"][0]["sh"] = f"printf %s {shlex.quote(fresh)} > {self.login}"
+        self.rule("claude", "", json.dumps({**RESULT, "result": "yes"}))
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([x["fds"] for x in self.walls()], [{"CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "tok-2"}])
+        self.assertIn("login renewed", r.stdout)
+
+    def test_ask_wall_without_a_login_runs_nothing(self):
+        for state in ("gone", "odd", "old"):
+            self.walled(left=60)
+            job, key = self.ask_key()
+            if state == "gone":
+                self.login.unlink()
+            elif state == "odd":
+                self.login.write_text("[1]")
+            r = self.jobx("run", key, job=job)
+            self.assertEqual(r.returncode, 1, (state, r.stdout + r.stderr))
+            self.assertEqual(self.calls("wall"), [], state)
+            self.assertIn("login", r.stdout + r.stderr, state)
+
+    def test_ask_wall_gone_runs_nothing(self):
+        self.walled()
+        self.set_conf(ask_wall=["no-such-wall", "--"])
+        job, key = self.ask_key()
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.calls("claude"), [])
+        self.assertIn("no-such-wall", r.stdout + r.stderr)
+
+    def test_ask_wall_that_is_no_list_of_words_submits_nothing(self):
+        for wall in ("bwrap", [], ["bwrap", 3], ["bwrap", "{home}"]):
+            self.set_conf(ask_wall=wall)
+            r = self.ask("why")
+            self.assertEqual(r.returncode, 2, (wall, r.stderr))
+            self.assertIn("ask_wall", r.stderr)
+        self.assertEqual(self.submitted(), [])
+
+    def test_ask_wall_the_queue_and_the_lanes_are_written_down_before(self):
+        self.walled()
+        job, key = self.ask_key()
+        self.rule("lanex", "", "LANE a running\n")
+        self.rule("lanex-chain", "status", "", rc=3, err="the board is away\n")
+        self.claude_ok(result="yes")
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        now = self.state / str(job) / "wall/now"
+        self.assertEqual((now / "lanes.txt").read_text(), "LANE a running\n")
+        self.assertIn("the board is away", (now / "chains.txt").read_text())
+        self.assertTrue((now / "queue.txt").exists() and (now / "history.txt").exists())
+        c = self.calls("claude")[0]
+        message = c[c.index("-p") + 1]
+        self.assertIn(str(now), message)
+        self.assertTrue(message.endswith("\nwhich node is admin on"), message)
+
+    def test_ask_wall_on_the_credit_the_key_goes_in_by_the_pipe(self):
+        self.walled(credit={**self.CREDIT_RUN, "key_helper": str(self.fakes / "key-helper")})
+        job, key = self.ask_key()
+        self.rule("credit-reserve", "", "r-5\n")
+        self.rule("key-helper", "", "the-key\n")
+        self.claude_ok(result="yes", total_cost_usd=0.09)
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.walls()[0]["fds"], {"CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR": "the-key"})
+        # the helper can't run behind the wall: the rules file is the one without it
+        self.assertEqual(self.settings_of(self.calls("claude")[0]), str(self.rulesdir / f"{key}.json"))
+        self.assertEqual(self.calls("credit-settle")[0][:2], ["r-5", "0.0900"])
+        self.assertNotIn("the-key", r.stdout)
+
+    def test_ask_wall_a_key_helper_that_fails_is_the_plan_once(self):
+        self.walled(credit={**self.CREDIT_RUN, "key_helper": str(self.fakes / "key-helper")})
+        job, key = self.ask_key()
+        self.rule("credit-reserve", "", "r-5\n")
+        self.rule("key-helper", "", "", rc=1, err="no vault\n")
+        self.claude_ok(result="yes", total_cost_usd=0.2)
+        r = self.jobx("run", key, job=job)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([x["fds"] for x in self.walls()], [{"CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": "tok-1"}])
+        self.assertEqual(self.calls("credit-settle")[0][:2], ["r-5", "0.0000"])
+
+    def test_a_task_has_no_wall(self):
+        self.walled()
+        key = self.submit_and_key("1", in_chain=False)
+        self.claude_ok(result="done\nverdict: pass")
+        self.jobx("run", key, job=1001)
+        self.assertEqual(self.calls("wall"), [])
+        self.assertEqual(len(self.calls("claude")), 1)
 
     def test_ask_on_the_credit_with_tool_ask(self):
         self.set_conf(credit=self.CREDIT_RUN)
